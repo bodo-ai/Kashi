@@ -159,7 +159,14 @@ custom operations and alias-sensitive PyTorch operations. The reconstructed
 graph executes on CUDA. The existing `kashi.backend.compile_fx` continues to
 provide the direct FX-to-MLIR-to-FX round trip.
 
-Set `KASHI_IREE_EXECUTION` before compilation to select the execution mode:
+Set `KASHI_IREE_EXECUTION` before compilation to select the execution mode.
+It is unclear at this time whether direct cuda launching or IREE launching
+is superior.  CUDA launching should have lower overhead as it launches
+asynchronously on the caller's stream and avoids the IREE bridge's segment
+synchronization.  However, IREE may manage work more efficiently within a
+segment such as coalesced allocations.  Kashi doesn't currently create a CUDA
+graph itself but the cuda mode can participate in an external CUDA graph
+capture and replay whereas IREE mode cannot.
 
 - `cuda` (default): launch individual IREE-generated PTX kernels on PyTorch's
   current CUDA stream. Inputs to a kernel must be contiguous and satisfy the
