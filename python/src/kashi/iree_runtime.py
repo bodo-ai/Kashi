@@ -250,7 +250,6 @@ def _export_results(
     index: int,
     stream,
     output_types,
-    *,
     output_aliases,
     source_args,
 ):
