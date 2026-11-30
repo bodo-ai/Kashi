@@ -236,6 +236,57 @@ def _qwen38_dummy_loader():
         yield
 
 
+@contextmanager
+def _qwen38_cpu_attention_profile():
+    """Initialize skipped CPU attention outputs during vLLM's dummy profile run."""
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_cpu():
+        yield
+        return
+
+    from vllm.v1.attention.backends.cpu_attn import CPUAttentionBackendImpl
+
+    original = CPUAttentionBackendImpl.forward
+
+    def forward(
+        self,
+        layer,
+        query,
+        key,
+        value,
+        kv_cache,
+        attn_metadata,
+        output,
+        output_scale=None,
+        output_block_scale=None,
+    ):
+        result = original(
+            self,
+            layer,
+            query,
+            key,
+            value,
+            kv_cache,
+            attn_metadata,
+            output,
+            output_scale,
+            output_block_scale,
+        )
+        if attn_metadata is None:
+            # vLLM's profiling branch skips attention but leaves its output
+            # unwritten. The dummy sampler still consumes the resulting logits;
+            # allocator NaNs make Triton's interpreted argmax raise. Real
+            # attention calls have metadata and retain the original behavior.
+            output.zero_()
+        return result
+
+    # These test engines run in-process, and the original method is restored
+    # even if model loading or inference fails.
+    with patch.object(CPUAttentionBackendImpl, "forward", forward):
+        yield
+
+
 def generate_qwen38(model_dir, compilation_config, *, record_generation=False):
     """Generate fixed-token completions from a two-layer Qwen3.8 model.
 
@@ -247,7 +298,7 @@ def generate_qwen38(model_dir, compilation_config, *, record_generation=False):
     Returns:
         The first completion for each fixed prompt, including log probabilities.
     """
-    with _qwen38_dummy_loader():
+    with _qwen38_dummy_loader(), _qwen38_cpu_attention_profile():
         return generate(
             model_dir,
             compilation_config,

@@ -259,6 +259,10 @@ layer. The original model repeats three Gated DeltaNet layers and one
 full-attention layer; the reduced model fits on smaller test GPUs and does not
 load pretrained weights.
 
+On CPU, the test initializes attention output only when vLLM skips attention
+during its dummy profiling pass. Real prefill and decode use vLLM's normal
+attention implementation.
+
 Captured Triton launches remain driver operations and use PyTorch's
 process-local kernel table; their reconstructed graphs are not portable to a
 different process.
