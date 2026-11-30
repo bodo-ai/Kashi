@@ -1,5 +1,6 @@
 """Execute partitioned IREE functions as FX calls on PyTorch CUDA tensors.
 
+This code is triggered when KASHI_IREE_EXECUTION=iree is set.
 IREE's Python DLPack bindings only exchange memory; they do not establish
 stream dependencies. The synchronous VM export waits for IREE's completion,
 while we explicitly wait for the caller's PyTorch stream before entering it.
@@ -41,16 +42,6 @@ _TENSOR_DTYPES = {
     "bf16": torch.bfloat16,
     "f32": torch.float32,
     "f64": torch.float64,
-}
-_INTEGER_REINTERPRET = {
-    torch.int8: torch.uint8,
-    torch.uint8: torch.int8,
-    torch.int16: torch.uint16,
-    torch.uint16: torch.int16,
-    torch.int32: torch.uint32,
-    torch.uint32: torch.int32,
-    torch.int64: torch.uint64,
-    torch.uint64: torch.int64,
 }
 
 
@@ -205,7 +196,6 @@ class _SegmentTarget:
                 result,
                 device,
                 index,
-                imports,
                 stream,
                 self.output_types,
                 output_aliases=self.output_aliases,
@@ -255,59 +245,14 @@ def _import_argument(value, device, imports):
     raise TypeError(f"Unsupported IREE segment argument: {type(value).__name__}")
 
 
-def _input_alias(result, imports):
-    """Restore a VM result that refers to an imported PyTorch tensor's bytes."""
-    if result.numel() == 0:
-        return None
-    pointer = result.data_ptr()
-    size = result.numel() * result.element_size()
-    for original, packed in imports:
-        start = packed.data_ptr()
-        end = start + packed.numel() * packed.element_size()
-        if pointer + size <= start or pointer >= end:
-            continue
-        if pointer < start or pointer + size > end:
-            raise NotImplementedError(
-                "IREE returned an alias extending beyond an imported tensor view"
-            )
-        offset = pointer - start
-        if (
-            offset == 0
-            and result.dtype == original.dtype
-            and tuple(result.shape) == tuple(original.shape)
-        ):
-            return original
-        # A dense view over a packed tensor aliases the original only if
-        # PyTorch can express that same view without copying. Refuse an
-        # unrepresentable view rather than losing custom-op mutation semantics.
-        try:
-            if (
-                offset == 0
-                and result.dtype == original.dtype
-                and result.numel() == original.numel()
-            ):
-                return original.view(result.shape)
-            flat_bytes = original.view(-1).view(torch.uint8)
-            return (
-                flat_bytes[offset : offset + size].view(result.dtype).view(result.shape)
-            )
-        except RuntimeError as error:
-            raise NotImplementedError(
-                "IREE returned an input alias that cannot be represented as a PyTorch view"
-            ) from error
-    return None
-
-
 def _export_results(
     results,
     device,
     index: int,
-    imports,
     stream,
-    output_types=None,
-    *,
-    output_aliases=None,
-    source_args=None,
+    output_types,
+    output_aliases,
+    source_args,
 ):
     """Export VM results, preserving aliases and safe CUDA allocation lifetime.
 
@@ -316,11 +261,10 @@ def _export_results(
     PyTorch's allocator cannot track asynchronous uses of IREE-owned memory.
     No tensor data passes through host memory.
     """
-    foreign = []
     pooled = []
 
-    def convert(value, dtype, metadata_required):
-        """Convert IREE values to scalars, containers, or foreign tensors."""
+    def convert(value, dtype):
+        """Convert IREE values to scalars, containers, or pending tensor copies."""
         if isinstance(value, rt.VmRef):
             view = value.deref(rt.HalBufferView, True)
             if view is not None:
@@ -330,118 +274,35 @@ def _export_results(
                 if vm_list is None:
                     raise TypeError("Unsupported IREE VM result reference")
                 return [
-                    convert(vm_list.get_variant(i), dtype, metadata_required)
-                    for i in range(len(vm_list))
+                    convert(vm_list.get_variant(i), dtype) for i in range(len(vm_list))
                 ]
         if isinstance(value, rt.DeviceArray):
             value = value._buffer_view
         if isinstance(value, rt.HalBufferView):
-            if output_aliases is not None:
-                # Source SSA identities were resolved above. A fresh result
-                # needs PyTorch-owned storage regardless of IREE's allocator;
-                # pooled CUDA buffers cannot be exported through DLPack at all.
-                if dtype is None:
-                    raise NotImplementedError(
-                        "Missing Torch dtype metadata for IREE tensor result"
-                    )
-                position = len(pooled)
-                pooled.append((value, dtype))
-                return _PooledResult(position)
-            try:
-                capsule = device.create_dlpack_capsule(
-                    value, 2, index
-                )  # DLPack kDLCUDA
-            except RuntimeError as error:
-                # IREE's stream-ordered CUDA pool does not support DLPack
-                # export. Its HAL buffer can still be copied device-to-device
-                # into an imported, PyTorch-owned allocation.
-                if "CUDA buffer type is not supported for export" not in str(error):
-                    raise
-                if dtype is None:
-                    raise NotImplementedError(
-                        "Missing Torch dtype metadata for pooled IREE tensor result"
-                    ) from error
-                position = len(pooled)
-                pooled.append((value, dtype))
-                return _PooledResult(position)
-            tensor = torch.utils.dlpack.from_dlpack(capsule)
-            if dtype is None and metadata_required:
+            # Fresh source results need independent PyTorch-owned storage even
+            # if IREE shares their buffers or cannot export them via DLPack.
+            if dtype is None:
                 raise NotImplementedError(
                     "Missing Torch dtype metadata for IREE tensor result"
                 )
-            if dtype is not None and tensor.dtype != dtype:
-                if _INTEGER_REINTERPRET.get(tensor.dtype) != dtype:
-                    raise TypeError(
-                        f"IREE returned {tensor.dtype} where {dtype} was expected"
-                    )
-                # Signless IREE integers are exported as signed DLPack types.
-                # Reinterpret the same bits for an unsigned Torch result.
-                tensor = tensor.reshape(-1).view(dtype).reshape(tensor.shape)
-            if output_aliases is None:
-                alias = _input_alias(tensor, imports)
-                if alias is not None:
-                    return alias
-            position = len(foreign)
-            foreign.append(tensor)
-            return _ForeignResult(position)
+            position = len(pooled)
+            pooled.append((value, dtype))
+            return _PooledResult(position)
         if isinstance(value, (tuple, list)):
-            return type(value)(
-                convert(item, dtype, metadata_required) for item in value
-            )
+            return type(value)(convert(item, dtype) for item in value)
         if isinstance(value, (int, float, bool)) or value is None:
             return value
         raise TypeError(f"Unsupported IREE result: {type(value).__name__}")
 
-    if output_types is None:
-        dtypes = [None] * len(results)
-    else:
-        dtypes = [_result_dtype(type_text) for type_text in output_types]
+    dtypes = [_result_dtype(type_text) for type_text in output_types]
     converted = []
-    aliases = output_aliases if output_aliases is not None else (None,) * len(results)
-    for result, dtype, alias in zip(results, dtypes, aliases, strict=True):
+    for result, dtype, alias in zip(results, dtypes, output_aliases, strict=True):
         if alias is not None and alias[0] == "input":
             converted.append(source_args[alias[1]])
         elif alias is not None and alias[0] == "output":
             converted.append(converted[alias[1]])
         else:
-            converted.append(convert(result, dtype, output_types is not None))
-    owned = [None] * len(foreign)
-    intervals = []
-    for position, tensor in enumerate(foreign):
-        if tensor.numel() == 0:
-            owned[position] = torch.empty_like(tensor)
-        else:
-            start = tensor.data_ptr()
-            intervals.append(
-                (start, start + tensor.numel() * tensor.element_size(), position)
-            )
-    intervals.sort()
-    groups = []
-    for start, end, position in intervals:
-        if output_aliases is None and groups and start < groups[-1][1]:
-            groups[-1][1] = max(groups[-1][1], end)
-            groups[-1][2].append((start, end, position))
-        else:
-            groups.append([start, end, [(start, end, position)]])
-    copied = False
-    try:
-        for start, end, members in groups:
-            alignment = max(
-                foreign[position].element_size() for _, _, position in members
-            )
-            base = start - start % alignment
-            storage = torch.empty(end - base, dtype=torch.uint8, device=f"cuda:{index}")
-            for member_start, member_end, position in members:
-                tensor = foreign[position]
-                part = storage[member_start - base : member_end - base]
-                part.copy_(tensor.reshape(-1).view(torch.uint8))
-                copied = True
-                owned[position] = part.view(tensor.dtype).view(tensor.shape)
-    finally:
-        if copied:
-            # Keep all foreign buffers alive until even partially enqueued
-            # copies complete, including if view construction fails.
-            stream.synchronize()
+            converted.append(convert(result, dtype))
 
     pooled_outputs = []
     for view, dtype in pooled:
@@ -465,9 +326,7 @@ def _export_results(
         pooled_outputs.append(output)
 
     def replace(value):
-        """Replace foreign-output markers by their PyTorch-owned views."""
-        if isinstance(value, _ForeignResult):
-            return owned[value.position]
+        """Replace pending-output markers by their PyTorch-owned tensors."""
         if isinstance(value, _PooledResult):
             return pooled_outputs[value.position]
         if isinstance(value, (tuple, list)):
@@ -477,16 +336,8 @@ def _export_results(
     return tuple(replace(result) for result in converted)
 
 
-class _ForeignResult:
-    """Mark an IREE result until its overlapping allocation is reconstructed."""
-
-    def __init__(self, position: int):
-        """Record the foreign tensor's position in the conversion batch."""
-        self.position = position
-
-
 class _PooledResult:
-    """Mark an IREE pool allocation until copied into PyTorch-owned storage."""
+    """Mark an IREE tensor result until copied into PyTorch-owned storage."""
 
     def __init__(self, position: int):
         """Record the pooled buffer's position in the conversion batch."""

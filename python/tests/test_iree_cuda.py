@@ -3,9 +3,7 @@
 import json
 
 import pytest
-
-torch = pytest.importorskip("torch")
-
+import torch
 from kashi.iree_cuda import _grid, create_cuda_kernel
 
 

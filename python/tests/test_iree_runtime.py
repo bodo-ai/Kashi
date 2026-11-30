@@ -3,8 +3,8 @@
 import gc
 
 import pytest
+import torch
 
-torch = pytest.importorskip("torch")
 compiler = pytest.importorskip("iree.compiler")
 pytest.importorskip("iree.runtime")
 
@@ -120,8 +120,8 @@ def test_runtime_noncontiguous_passthrough_preserves_mutation(compiled_module):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
-def test_runtime_preserves_overlapping_result_offsets(compiled_module):
-    """Overlapping IREE output ranges remain overlapping PyTorch views."""
+def test_runtime_keeps_fresh_results_independent(compiled_module):
+    """Fresh source results do not alias even when IREE reuses storage."""
     from kashi.iree_runtime import _export_results
 
     path, partition = compiled_module
@@ -133,31 +133,19 @@ def test_runtime_preserves_overlapping_result_offsets(compiled_module):
     stream.synchronize()
     first = device.from_dlpack_capsule(torch.utils.dlpack.to_dlpack(source[2:12]))
     second = device.from_dlpack_capsule(torch.utils.dlpack.to_dlpack(source[7:17]))
-    left, right = _export_results((first, second), device, index, [], stream)
-    assert right.data_ptr() - left.data_ptr() == 5 * source.element_size()
-    left[5:].fill_(42)
-    torch.testing.assert_close(right[:5], torch.full((5,), 42.0, device="cuda"))
-    torch.testing.assert_close(
-        right[5:], torch.arange(12, 17, device="cuda", dtype=torch.float32)
+    left, right = _export_results(
+        (first, second),
+        device,
+        index,
+        stream,
+        ["!torch.vtensor<[10],f32>"] * 2,
+        output_aliases=(None, None),
+        source_args=(),
     )
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
-def test_runtime_preserves_input_alias_offset(compiled_module):
-    """An IREE result that points inside an input remains a view of that input."""
-    from kashi.iree_runtime import _export_results
-
-    path, partition = compiled_module
-    handler = runtime_segment_handlers(path, partition)["segment_0"]
-    index = torch.cuda.current_device()
-    device, _, _ = handler.target.runtime.instance(index)
-    stream = torch.cuda.current_stream(index)
-    source = torch.arange(20, device="cuda", dtype=torch.float32)
-    stream.synchronize()
-    view = device.from_dlpack_capsule(torch.utils.dlpack.to_dlpack(source[4:12]))
-    (result,) = _export_results((view,), device, index, [(source, source)], stream)
-    result.fill_(17)
-    torch.testing.assert_close(source[4:12], torch.full((8,), 17.0, device="cuda"))
+    left[5:].fill_(42)
+    torch.testing.assert_close(
+        right, torch.arange(7, 17, device="cuda", dtype=torch.float32)
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
@@ -174,7 +162,13 @@ def test_runtime_restores_unsigned_tensor_dtype(compiled_module):
     stream.synchronize()
     view = device.from_dlpack_capsule(torch.utils.dlpack.to_dlpack(signed))
     (result,) = _export_results(
-        (view,), device, index, [], stream, ["!torch.vtensor<[3],ui8>"]
+        (view,),
+        device,
+        index,
+        stream,
+        ["!torch.vtensor<[3],ui8>"],
+        output_aliases=(None,),
+        source_args=(),
     )
     assert result.dtype == torch.uint8
     torch.testing.assert_close(
