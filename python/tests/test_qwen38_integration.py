@@ -1,4 +1,4 @@
-"""Exercise the first two full-width Qwen3.8-27B text layers end to end."""
+"""Exercise one full-width Qwen3.8-27B GDN and full-attention layer end to end."""
 
 import os
 import sys
@@ -138,21 +138,24 @@ def test_gpu_child_exits_without_waiting_for_descendant_output(tmp_path, monkeyp
             release.touch()
 
 
-def _assert_two_gdn_layers(*, expect_fp8):
-    """Check both recurrent layers and, when requested, real FP8 weights."""
+def _assert_hybrid_attention_layers(*, expect_fp8):
+    """Check both attention types and, when requested, real FP8 weights."""
     assert len(VLLM_SPY.calls) == 1
     graph, rebuilt = VLLM_SPY.calls[0]
     assert rebuilt is not graph.forward
-    gdn = [
-        node for node in graph.graph.nodes if "gdn_attention_core" in str(node.target)
+    nodes = list(graph.graph.nodes)
+    gdn = [node for node in nodes if "gdn_attention_core" in str(node.target)]
+    full_attention = [
+        node for node in nodes if "unified_attention_with_output" in str(node.target)
     ]
-    assert len(gdn) == 2, f"expected two GDN layers, found {len(gdn)}"
-    layer_names = [node.kwargs.get("layer_name", node.args[-1]) for node in gdn]
-    assert layer_names[0] != layer_names[1]
+    assert len(gdn) == 1, f"expected one GDN layer, found {len(gdn)}"
+    assert len(full_attention) == 1, (
+        f"expected one full-attention layer, found {len(full_attention)}"
+    )
+    assert nodes.index(gdn[0]) < nodes.index(full_attention[0])
     if expect_fp8:
         from vllm.scalar_type import scalar_types
 
-        nodes = list(graph.graph.nodes)
         fp8_tensor = any(
             isinstance(
                 value := node.meta.get("val", node.meta.get("example_value")),
@@ -184,7 +187,7 @@ def _compare(model_dir, compilation_config, *, expect_fp8, rtol=1e-4):
         model_dir,
         CompilationConfig(mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE),
     )
-    _assert_two_gdn_layers(expect_fp8=expect_fp8)
+    _assert_hybrid_attention_layers(expect_fp8=expect_fp8)
     assert_outputs_match(
         compiled,
         reference,

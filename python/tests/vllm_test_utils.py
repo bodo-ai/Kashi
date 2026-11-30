@@ -43,7 +43,7 @@ QWEN_PROMPTS = [
     {"prompt_token_ids": [10, 11, 12, 13, 14, 15, 16, 17, 18]},
 ]
 QWEN_MAX_TOKENS = 4
-_QWEN38_WEIGHT_SEED = 18
+_QWEN38_WEIGHT_SEED = 20
 
 
 @contextmanager

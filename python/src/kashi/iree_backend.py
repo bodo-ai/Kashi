@@ -10,7 +10,7 @@ import torch
 from iree.compiler import ir
 
 from kashi import _native
-from kashi.importer import import_fx
+from kashi.importer import _import_fx
 from kashi.iree_reassembly import (
     IreeKernel,
     _segment_functions,
@@ -196,7 +196,9 @@ def compile_iree_fx(
     mode = os.environ.get("KASHI_IREE_EXECUTION", "cuda")
     if mode not in ("cuda", "iree"):
         raise ValueError(f"KASHI_IREE_EXECUTION must be 'cuda' or 'iree', got {mode!r}")
-    imported = import_fx(gm, decompose_custom_ops=decompose_custom_ops)
+    imported = _import_fx(
+        gm, decompose_custom_ops=decompose_custom_ops, promote_iree_sigmoid=True
+    )
     if not imported.module.operation.verify():
         raise RuntimeError(
             f"Verification failed for imported module:\n{imported.module}"

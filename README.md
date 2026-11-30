@@ -176,6 +176,9 @@ capture and replay whereas IREE mode cannot.
   into PyTorch-owned buffers. It does not support CUDA graph capture; for vLLM,
   set `cudagraph_mode=CUDAGraphMode.NONE`.
 
+For FP16 and BF16 sigmoid, the IREE backend computes in FP32 and casts back
+before consumers, matching PyTorch's intermediate precision and rounding.
+
 ```python
 import torch
 from kashi.iree_backend import compile_iree_backend
@@ -246,6 +249,16 @@ Triton's native CPU JIT. In a Linux CPU Pixi environment, reproduce that test:
 ```sh
 TRITON_INTERPRET=1 pixi run --locked test-python python/tests/test_qwen3_integration.py
 ```
+
+`python/tests/test_qwen38_integration.py` exercises a full-width, two-layer
+Qwen3.8-27B dummy model: one Gated DeltaNet layer followed by one full-attention
+layer. The original model repeats three Gated DeltaNet layers and one
+full-attention layer; the reduced model fits on smaller test GPUs and does not
+load pretrained weights.
+
+Captured Triton launches remain driver operations and use PyTorch's
+process-local kernel table; their reconstructed graphs are not portable to a
+different process.
 
 For native test selection, first run `pixi run test-cpp` to configure and
 build, then use `pixi run ctest --test-dir build/test-cpp -C Debug -R '<test-name>'

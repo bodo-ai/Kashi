@@ -45,7 +45,10 @@ def qwen_model_dir(tmp_path, monkeypatch):
 
 @pytest.fixture
 def qwen38_model_dir(tmp_path, monkeypatch, request):
-    """Provide the pinned 27B configuration with only its first two layers.
+    """Provide a two-layer 27B-width model with GDN and full attention.
+
+    The full model uses three GDN layers per full-attention layer. The reduced
+    model uses one of each with dummy weights so both paths fit in GPU tests.
 
     The BF16 variant is the unquantized base model for CPU hosts without AMX
     FP8 support; GPU parity uses the original block-FP8 configuration.

@@ -20,7 +20,7 @@
     "intermediate_size": 17408,
     "layer_types": [
       "linear_attention",
-      "linear_attention"
+      "full_attention"
     ],
     "linear_conv_kernel_dim": 4,
     "linear_key_head_dim": 128,
@@ -343,13 +343,8 @@
       "model.language_model.layers.1.mlp.shared_expert_gate",
       "model.language_model.layers.1.post_attention_layernorm",
       "model.language_model.layers.1.mlp.gate",
-      "model.language_model.layers.1.linear_attn.A_log",
-      "model.language_model.layers.1.linear_attn.conv1d",
-      "model.language_model.layers.1.linear_attn.dt_bias",
-      "model.language_model.layers.1.linear_attn.in_proj_ba",
-      "model.language_model.layers.1.linear_attn.in_proj_b",
-      "model.language_model.layers.1.linear_attn.in_proj_a",
-      "model.language_model.layers.1.linear_attn.norm",
+      "model.language_model.layers.1.self_attn.k_norm",
+      "model.language_model.layers.1.self_attn.q_norm",
       "model.language_model.layers.2.input_layernorm",
       "model.language_model.layers.2.mlp.shared_expert_gate",
       "model.language_model.layers.2.post_attention_layernorm",

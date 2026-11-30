@@ -58,7 +58,21 @@ def import_fx(
     ATen ops whose MLIR locations name the call they came from (see
     :mod:`kashi.decompose`).
     """
-    normalized = _normalize(gm, decompose_custom_ops=decompose_custom_ops)
+    return _import_fx(gm, decompose_custom_ops=decompose_custom_ops)
+
+
+def _import_fx(
+    gm: torch.fx.GraphModule,
+    *,
+    decompose_custom_ops: bool = False,
+    promote_iree_sigmoid: bool = False,
+) -> ImportedModule:
+    """Import a graph, optionally correcting IREE's low-precision sigmoid lowering."""
+    normalized = _normalize(
+        gm,
+        decompose_custom_ops=decompose_custom_ops,
+        promote_iree_sigmoid=promote_iree_sigmoid,
+    )
     (output,) = normalized.graph.find_nodes(op="output")
     # FxImporter represents FX graph outputs as a sequence of MLIR function results.
     # For example: x, (x,), and [x] all lower to the same `return %x` in MLIR.
@@ -112,7 +126,10 @@ def _use_opaque_types(importer: FxImporter) -> None:
 
 
 def _normalize(
-    gm: torch.fx.GraphModule, *, decompose_custom_ops: bool = False
+    gm: torch.fx.GraphModule,
+    *,
+    decompose_custom_ops: bool = False,
+    promote_iree_sigmoid: bool = False,
 ) -> torch.fx.GraphModule:
     """Normalize a raw Dynamo FX graph into a form supported by FxImporter.
 
@@ -135,10 +152,47 @@ def _normalize(
             _rewrite(graph, node)
     if decompose_custom_ops:
         decompose.decompose_custom_ops(graph)
+    if promote_iree_sigmoid:
+        _promote_iree_sigmoid(graph)
 
     graph.eliminate_dead_code(is_impure_node=_is_impure)
     graph.lint()
     return torch.fx.GraphModule(gm, graph)
+
+
+def _promote_iree_sigmoid(graph: torch.fx.Graph) -> None:
+    """Match PyTorch's FP32 sigmoid calculation for FP16 and BF16 inputs."""
+    for node in list(graph.nodes):
+        if (
+            node.op != "call_function"
+            or node.target is not torch.ops.aten.sigmoid.default
+        ):
+            continue
+        example = node.meta.get("val")
+        if not isinstance(example, torch.Tensor) or example.dtype not in (
+            torch.float16,
+            torch.bfloat16,
+        ):
+            continue
+        source = node.args[0]
+        # IREE expands sigmoid into exp/add/reciprocal in the input dtype,
+        # rounding each step. PyTorch computes them in FP32 and rounds once.
+        # Keep the cast back before consumers so fusion preserves that rounding.
+        with graph.inserting_before(node):
+            promoted = graph.call_function(
+                torch.ops.aten.to.dtype, (source, torch.float32)
+            )
+            sigmoid = graph.call_function(torch.ops.aten.sigmoid.default, (promoted,))
+            result = graph.call_function(
+                torch.ops.aten.to.dtype, (sigmoid, example.dtype)
+            )
+        promoted.meta = dict(source.meta)
+        promoted.meta["val"] = source.meta["val"].to(torch.float32)
+        sigmoid.meta = dict(node.meta)
+        sigmoid.meta["val"] = example.to(torch.float32)
+        result.meta = dict(node.meta)
+        node.replace_all_uses_with(result)
+        graph.erase_node(node)
 
 
 def _is_impure(node: torch.fx.Node) -> bool:
@@ -222,6 +276,15 @@ def _rewrite(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
     """
     target = node.target
     if node.op == "call_function":
+        if (
+            isinstance(target, torch._ops.HigherOrderOperator)
+            and target.name() == "triton_kernel_wrapper_mutation"
+        ):
+            from kashi.triton import _encode_launch
+
+            operands = _encode_launch(node)
+            _replace(graph, node, torch.ops.kashi.triton_launch.default, operands, {})
+            return
         if isinstance(target, torch._ops.OpOverloadPacket):
             _resolve_packet(node)
             target = node.target
@@ -239,8 +302,13 @@ def _rewrite(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
         if target in (operator.add, operator.mul):
             _rewrite_tensor_binary(graph, node)
             return
-        if target is torch.rsqrt:
-            _replace(graph, node, torch.ops.aten.rsqrt.default, node.args, node.kwargs)
+        if target in (torch.rsqrt, torch.sigmoid):
+            op = (
+                torch.ops.aten.rsqrt.default
+                if target is torch.rsqrt
+                else torch.ops.aten.sigmoid.default
+            )
+            _replace(graph, node, op, node.args, node.kwargs)
             return
         if target is torch.nn.functional.silu:
             if len(node.args) != 1 or node.kwargs not in ({}, {"inplace": False}):
@@ -258,6 +326,17 @@ def _rewrite(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
             return
         if target is torch.chunk:
             _rewrite_chunk(graph, node)
+            return
+        if target is torch.empty_like:
+            kwargs = dict(node.kwargs)
+            # ATen's factory has no requires_grad argument; accepting True
+            # would silently lose the autograd semantics of the FX graph.
+            requires_grad = kwargs.pop("requires_grad", None)
+            if requires_grad is not None and requires_grad is not False:
+                raise NotImplementedError(
+                    f"Unsupported allocation requires_grad: {node.format_node()}"
+                )
+            _replace(graph, node, torch.ops.aten.empty_like.default, node.args, kwargs)
             return
         if target in (torch.empty, torch.zeros):
             kwargs = dict(node.kwargs)

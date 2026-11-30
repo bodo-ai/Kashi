@@ -90,6 +90,26 @@ def test_contiguous_channels_last_preserves_memory_format():
     assert result.is_contiguous(memory_format=torch.channels_last)
 
 
+@pytest.mark.parametrize(
+    "kwargs", [{}, {"dtype": torch.bfloat16, "memory_format": torch.contiguous_format}]
+)
+def test_empty_like_preserves_allocation_properties(kwargs):
+    """The rebuilt allocation honors input layout and explicit overrides."""
+    graph = torch.fx.Graph()
+    source = graph.placeholder("source")
+    graph.output(graph.call_function(torch.empty_like, (source,), kwargs))
+    value = torch.arange(24, dtype=torch.float32).reshape(4, 6).t()
+    original, rebuilt = round_trip(graph, value)
+    expected, actual = original(value), rebuilt(value)
+    assert (actual.shape, actual.dtype, actual.device, actual.stride()) == (
+        expected.shape,
+        expected.dtype,
+        expected.device,
+        expected.stride(),
+    )
+    assert actual.untyped_storage().data_ptr() != value.untyped_storage().data_ptr()
+
+
 def test_flatten_method_preserves_values_and_shape():
     graph = torch.fx.Graph()
     source = graph.placeholder("source")
