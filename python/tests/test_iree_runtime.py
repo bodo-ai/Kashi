@@ -3,8 +3,8 @@
 import gc
 
 import pytest
-
 import torch
+
 compiler = pytest.importorskip("iree.compiler")
 pytest.importorskip("iree.runtime")
 

@@ -1,7 +1,6 @@
 """Exercise both IREE execution modes with real CUDA tensors."""
 
 import pytest
-
 import torch
 
 _LIB = torch.library.Library("kashi_iree_execution", "FRAGMENT")

@@ -1,5 +1,6 @@
 """Execute partitioned IREE functions as FX calls on PyTorch CUDA tensors.
 
+This code is triggered when KASHI_IREE_EXECUTION=iree is set.
 IREE's Python DLPack bindings only exchange memory; they do not establish
 stream dependencies. The synchronous VM export waits for IREE's completion,
 while we explicitly wait for the caller's PyTorch stream before entering it.

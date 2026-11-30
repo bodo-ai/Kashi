@@ -3,8 +3,8 @@
 import operator
 
 import pytest
-
 import torch
+
 pytest.importorskip("iree.compiler")
 
 from kashi.iree_reassembly import IreeKernel, flow_segment_handlers

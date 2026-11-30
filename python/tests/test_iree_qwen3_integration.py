@@ -2,6 +2,7 @@
 
 import backend_spy
 import pytest
+import torch
 from backend_spy import VLLM_BACKEND, VLLM_SPY
 from vllm_test_utils import (
     QWEN_MAX_TOKENS,
@@ -9,9 +10,6 @@ from vllm_test_utils import (
     assert_outputs_match,
     generate_qwen,
 )
-
-import torch
-import vllm
 
 pytestmark = pytest.mark.integration
 

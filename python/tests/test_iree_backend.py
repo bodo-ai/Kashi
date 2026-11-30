@@ -5,7 +5,6 @@ import re
 import sys
 
 import pytest
-
 import torch
 from iree.compiler import ir
 from kashi.mlir_to_fx import rebuild_fx

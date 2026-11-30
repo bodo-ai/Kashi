@@ -4,7 +4,6 @@ import json
 
 import pytest
 import torch
-
 from kashi.iree_cuda import _grid, create_cuda_kernel
 
 
