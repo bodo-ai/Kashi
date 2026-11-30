@@ -4,7 +4,7 @@ import operator
 
 import pytest
 
-torch = pytest.importorskip("torch")
+import torch
 pytest.importorskip("iree.compiler")
 
 from kashi.iree_reassembly import IreeKernel, flow_segment_handlers

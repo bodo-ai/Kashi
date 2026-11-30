@@ -10,8 +10,8 @@ from vllm_test_utils import (
     generate_qwen,
 )
 
-torch = pytest.importorskip("torch")
-pytest.importorskip("vllm")
+import torch
+import vllm
 
 pytestmark = pytest.mark.integration
 

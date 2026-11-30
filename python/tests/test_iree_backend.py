@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-torch = pytest.importorskip("torch")
+import torch
 from iree.compiler import ir
 from kashi.mlir_to_fx import rebuild_fx
 from torch._subclasses.fake_tensor import FakeTensorMode

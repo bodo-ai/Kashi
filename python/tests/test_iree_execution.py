@@ -2,7 +2,7 @@
 
 import pytest
 
-torch = pytest.importorskip("torch")
+import torch
 
 _LIB = torch.library.Library("kashi_iree_execution", "FRAGMENT")
 _LIB.define("write(Tensor(a!) out, Tensor value) -> ()")

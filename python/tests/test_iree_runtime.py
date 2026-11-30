@@ -4,7 +4,7 @@ import gc
 
 import pytest
 
-torch = pytest.importorskip("torch")
+import torch
 compiler = pytest.importorskip("iree.compiler")
 pytest.importorskip("iree.runtime")
 
