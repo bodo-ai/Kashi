@@ -200,6 +200,89 @@ def test_cpu_gated_activation_round_trip():
     torch.testing.assert_close(rebuilt(x_value), original(x_value))
 
 
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("meta_key", ["val", "example_value"])
+def test_cpu_rotary_cache_tensor_index_round_trip(dtype, meta_key):
+    """Position tensors select copies of cache rows, including negative indices."""
+    graph = torch.fx.Graph()
+    cache = graph.placeholder("cache")
+    positions = graph.placeholder("positions")
+    graph.output(graph.call_function(operator.getitem, (cache, positions)))
+    values = torch.arange(20, dtype=torch.bfloat16).reshape(5, 4)
+    example = torch.tensor([2, 0, 2], dtype=dtype)
+    _, rebuilt = round_trip(graph, values, example, meta_key=meta_key)
+
+    for positions in (
+        example,
+        torch.tensor([[4, -1], [1, 3]], dtype=dtype),
+        torch.tensor([], dtype=dtype),
+    ):
+        result = rebuilt(values, positions)
+        torch.testing.assert_close(result, values[positions])
+        assert (
+            result.untyped_storage().data_ptr() != values.untyped_storage().data_ptr()
+        )
+
+
+def test_scalar_tensor_index_is_not_silently_copied():
+    """Scalar tensor indexing is a view, unlike ATen's advanced indexing."""
+    graph = torch.fx.Graph()
+    source = graph.placeholder("source")
+    index = graph.placeholder("index")
+    graph.output(graph.call_function(operator.getitem, (source, index)))
+    with pytest.raises(NotImplementedError, match="Unsupported tensor indexing"):
+        round_trip(graph, torch.arange(12).reshape(3, 4), torch.tensor(1))
+
+
+@pytest.mark.parametrize("args", [(5,), (-3, 5), (-3, 5, 2)])
+def test_arange_round_trip_preserves_factory_overloads(args):
+    """Generated channel indices retain their range and integer dtype."""
+    graph = torch.fx.Graph()
+    graph.output(graph.call_function(torch.arange, args, {"dtype": torch.int32}))
+    _, rebuilt = round_trip(graph)
+    torch.testing.assert_close(rebuilt(), torch.arange(*args, dtype=torch.int32))
+
+
+def test_integer_tensor_index_remains_a_view():
+    """Selecting an axis by an integer must keep storage aliasing."""
+    graph = torch.fx.Graph()
+    source = graph.placeholder("source")
+    graph.output(graph.call_function(operator.getitem, (source, -1)))
+    values = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    _, rebuilt = round_trip(graph, values)
+    result = rebuilt(values)
+    torch.testing.assert_close(result, values[-1])
+    result[0] = 123
+    assert values[-1, 0].item() == 123
+
+
+def test_cpu_multimodal_rotary_embedding_round_trip():
+    """The real CPU MRoPE path preserves interleaved query and key rotations."""
+    from kashi.backend import compile_fx
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
+
+    with set_current_vllm_config(VllmConfig()):
+        rotary = MRotaryEmbedding(
+            head_size=8,
+            rotary_dim=8,
+            max_position_embeddings=32,
+            base=10000,
+            is_neox_style=True,
+            dtype=torch.bfloat16,
+            mrope_section=[2, 1, 1],
+            mrope_interleaved=True,
+            positions_factor=1,
+        )
+    positions = torch.tensor([[0, 1, 2], [1, 2, 3], [2, 3, 4]])
+    query = torch.linspace(-1, 1, 48, dtype=torch.bfloat16).reshape(3, 16)
+    key = torch.linspace(-2, 2, 24, dtype=torch.bfloat16).reshape(3, 8)
+    expected = rotary.forward_native(positions, query, key)
+    torch._dynamo.reset()
+    compiled = torch.compile(rotary.forward_native, backend=compile_fx, fullgraph=True)
+    assert_tree_close(compiled(positions, query, key), expected)
+
+
 def test_split_literal_sections_preserve_nested_tuple_output():
     """Fixed split sections preserve tuple outputs nested in other containers."""
     graph = torch.fx.Graph()

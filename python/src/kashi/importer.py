@@ -297,9 +297,17 @@ def _rewrite(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
             if isinstance(source, torch.fx.Node) and isinstance(
                 source.meta.get("val"), torch.Tensor
             ):
-                _rewrite_tensor_slice(graph, node, source, index)
+                _rewrite_tensor_index(graph, node, source, index)
             return
-        if target in (operator.add, operator.mul):
+        if target in (
+            operator.add,
+            operator.sub,
+            operator.mul,
+            operator.mod,
+            operator.eq,
+            operator.lt,
+            operator.and_,
+        ):
             _rewrite_tensor_binary(graph, node)
             return
         if target in (torch.rsqrt, torch.sigmoid):
@@ -326,6 +334,35 @@ def _rewrite(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
             return
         if target is torch.chunk:
             _rewrite_chunk(graph, node)
+            return
+        if target is torch.arange:
+            if not 1 <= len(node.args) <= 3 or "out" in node.kwargs:
+                raise NotImplementedError(f"Unsupported arange: {node.format_node()}")
+            kwargs = dict(node.kwargs)
+            if kwargs.pop("requires_grad", False) not in (False, None):
+                raise NotImplementedError(f"Unsupported arange: {node.format_node()}")
+            op = (
+                torch.ops.aten.arange.default,
+                torch.ops.aten.arange.start,
+                torch.ops.aten.arange.start_step,
+            )[len(node.args) - 1]
+            _replace(graph, node, op, node.args, kwargs)
+            return
+        if target is torch.where and len(node.args) == 3 and not node.kwargs:
+            _replace(graph, node, torch.ops.aten.where.self, node.args, {})
+            return
+        if (
+            target is torch.cat
+            and node.args
+            and isinstance(node.args[0], (list, tuple))
+        ):
+            _replace(
+                graph,
+                node,
+                torch.ops.aten.cat.default,
+                (list(node.args[0]), *node.args[1:]),
+                node.kwargs,
+            )
             return
         if target is torch.empty_like:
             kwargs = dict(node.kwargs)
@@ -404,6 +441,11 @@ def _rewrite(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
         ):
             _replace(
                 graph, node, torch.ops.aten.pow.Tensor_Scalar, node.args, node.kwargs
+            )
+            return
+        if target == "unsqueeze":
+            _replace(
+                graph, node, torch.ops.aten.unsqueeze.default, node.args, node.kwargs
             )
             return
         if target == "mean":
@@ -495,7 +537,15 @@ def _rewrite_tensor_binary(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
         raise NotImplementedError(
             f"Unsupported tensor arithmetic: {node.format_node()}"
         )
-    packet = torch.ops.aten.add if node.target is operator.add else torch.ops.aten.mul
+    packet = {
+        operator.add: torch.ops.aten.add,
+        operator.sub: torch.ops.aten.sub,
+        operator.mul: torch.ops.aten.mul,
+        operator.mod: torch.ops.aten.remainder,
+        operator.eq: torch.ops.aten.eq,
+        operator.lt: torch.ops.aten.lt,
+        operator.and_: torch.ops.aten.bitwise_and,
+    }[node.target]
     if isinstance(right, torch.fx.Node) and isinstance(
         right.meta.get("val"), torch.Tensor
     ):
@@ -509,10 +559,24 @@ def _rewrite_tensor_binary(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
     _replace(graph, node, target, node.args, node.kwargs)
 
 
-def _rewrite_tensor_slice(
+def _rewrite_tensor_index(
     graph: torch.fx.Graph, node: torch.fx.Node, source, index
 ) -> None:
-    """Lower first- or last-dimension tensor slices to ATen without copying."""
+    """Lower supported tensor indexing forms to equivalent ATen operations."""
+    if (
+        isinstance(index, torch.fx.Node)
+        and isinstance(value := index.meta.get("val"), torch.Tensor)
+        and value.dtype in (torch.int32, torch.int64)
+        and value.ndim > 0
+    ):
+        # Non-scalar tensor indexing copies and preserves the index shape and
+        # negative-index semantics. A scalar tensor index instead produces a
+        # view, so it must not be rewritten to this copying ATen operation.
+        _replace(graph, node, torch.ops.aten.index.Tensor, (source, [index]), {})
+        return
+    if type(index) is int or _is_symint(index):
+        _replace(graph, node, torch.ops.aten.select.int, (source, 0, index), {})
+        return
     if isinstance(index, slice):
         dim = 0
     elif (

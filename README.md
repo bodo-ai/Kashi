@@ -149,6 +149,9 @@ The backend runs the rebuilt FX graph in PyTorch.
 The importer supports dtype-only `Tensor.to(dtype)` conversions, including the
 casts captured in CPU Qwen3 graphs; device and tensor overloads are not supported.
 CPU RMS normalization and gated-activation operations are also normalized to ATen.
+Non-scalar integer tensor indexing, used for CPU rotary-embedding caches, is
+normalized to ATen advanced indexing and preserves negative and multidimensional
+indices.
 
 ## Experimental IREE CUDA execution
 
