@@ -1,4 +1,5 @@
 import operator
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -7,6 +8,12 @@ from fx_test_utils import call_targets
 from iree.compiler import ir
 from kashi.mlir_to_fx import rebuild_fx
 from torch.utils import _pytree as pytree
+from vllm.forward_context import override_forward_context
+from vllm.model_executor.layers.mamba.ops.cpu.gdn_attention import (
+    register_cpu_gdn_attention_ops,
+)
+
+register_cpu_gdn_attention_ops()
 
 
 def _parse(body: str) -> ir.Module:
@@ -459,6 +466,69 @@ def test_rebuild_unified_attention_requires_one_result():
     src = ATTENTION.replace("%0 = torch.operator", "torch.operator").replace(
         "!torch.vtensor<[0],f32>) -> !torch.vtensor<[3,2,4],f32>\n  return %0",
         "!torch.vtensor<[0],f32>) -> ()\n  return %arg0",
+    )
+    with pytest.raises(NotImplementedError, match="expected 1 result .*found 0"):
+        rebuild_fx(_parse(src))
+
+
+# --- kashi.cpu_gdn_attention_core expands to vLLM CPU GDN attention. --------
+
+GDN = """
+func.func @main(%arg0: !torch.vtensor<[?,10],f16>, %arg1: !torch.vtensor<[?,2],f16>, %arg2: !torch.vtensor<[?,2],f16>, %arg3: !torch.any, %arg4: !torch.int) -> !torch.vtensor<[?,2,5],f16> {
+  %int2 = torch.constant.int 2
+  %int5 = torch.constant.int 5
+  %0 = torch.prim.ListConstruct %arg4, %int2, %int5 : (!torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.operator "torch.kashi.cpu_gdn_attention_core"(%arg0, %arg1, %arg2, %0, %arg3) : (!torch.vtensor<[?,10],f16>, !torch.vtensor<[?,2],f16>, !torch.vtensor<[?,2],f16>, !torch.list<int>, !torch.any) -> !torch.vtensor<[?,2,5],f16>
+  return %1 : !torch.vtensor<[?,2,5],f16>
+}
+"""
+
+
+def test_rebuild_expands_cpu_gdn_attention():
+    gm = rebuild_fx(_parse(GDN))
+
+    qkv, b, a, layer_name, rows = gm.graph.find_nodes(op="placeholder")
+    zeros, gdn = _call_nodes(gm)
+    assert (zeros.target, zeros.args, zeros.kwargs) == (
+        torch.ops.aten.new_zeros.default,
+        (qkv, [rows, 2, 5]),
+        {},
+    )
+    assert (gdn.target, gdn.args, gdn.kwargs) == (
+        torch.ops.vllm.cpu_gdn_attention_core.default,
+        (qkv, b, a, zeros, layer_name),
+        {},
+    )
+    (output,) = gm.graph.find_nodes(op="output")
+    assert output.args[0] is zeros
+
+
+def test_rebuilt_cpu_gdn_attention_returns_zeros_when_kernel_skips_write():
+    """vLLM's kernel returns without writing when there is no attention
+    metadata (profiling), so the buffer's initial zeros are the result."""
+    gm = rebuild_fx(_parse(GDN))
+    qkv = torch.ones(3, 10, dtype=torch.float16)
+    b = a = torch.ones(3, 2, dtype=torch.float16)
+    context = SimpleNamespace(
+        no_compile_layers={"layer.0": object()}, attn_metadata=None
+    )
+
+    with override_forward_context(context):
+        result = gm(qkv, b, a, "layer.0", 3)
+
+    expected = torch.zeros(3, 2, 5, dtype=torch.float16)
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+def test_rebuild_cpu_gdn_attention_requires_one_result():
+    src = GDN.replace("%1 = torch.operator", "torch.operator").replace(
+        "!torch.any) -> !torch.vtensor<[?,2,5],f16>\n  return %1 : "
+        "!torch.vtensor<[?,2,5],f16>",
+        "!torch.any) -> ()\n  return %arg0 : !torch.vtensor<[?,10],f16>",
+    )
+    src = src.replace(
+        "%arg4: !torch.int) -> !torch.vtensor<[?,2,5],f16>",
+        "%arg4: !torch.int) -> !torch.vtensor<[?,10],f16>",
     )
     with pytest.raises(NotImplementedError, match="expected 1 result .*found 0"):
         rebuild_fx(_parse(src))
