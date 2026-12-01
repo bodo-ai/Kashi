@@ -45,7 +45,7 @@ def qwen_model_dir(tmp_path, monkeypatch):
 
 @pytest.fixture
 def qwen38_model_dir(tmp_path, monkeypatch, request):
-    """Provide a two-layer 27B-width model with GDN and full attention.
+    """Provide a two-layer model with GDN and full attention.
 
     The full model uses three GDN layers per full-attention layer. The reduced
     model uses one of each with dummy weights so both paths fit in GPU tests.
