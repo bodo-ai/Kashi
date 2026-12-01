@@ -1,6 +1,7 @@
 """FX to MLIR importer built on IREE's packaged Torch FX importer."""
 
 import operator
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 
 import torch
@@ -153,20 +154,27 @@ def _normalize(
     if decompose_custom_ops:
         decompose.decompose_custom_ops(graph)
     if promote_iree_sigmoid:
-        _promote_iree_sigmoid(graph)
+        _promote_iree_op(graph)
 
     graph.eliminate_dead_code(is_impure_node=_is_impure)
     graph.lint()
     return torch.fx.GraphModule(gm, graph)
 
 
-def _promote_iree_sigmoid(graph: torch.fx.Graph) -> None:
-    """Match PyTorch's FP32 sigmoid calculation for FP16 and BF16 inputs."""
+def _promote_iree_op(
+    graph: torch.fx.Graph,
+    operations: AbstractSet[torch._ops.OpOverload] = frozenset(
+        {torch.ops.aten.sigmoid.default}
+    ),
+) -> None:
+    """Compute selected low-precision tensor operations in FP32, then cast back.
+
+    Tensor operands with FP16 or BF16 metadata are promoted; other operands and
+    keyword arguments are preserved. Selected operations must support FP32
+    tensor inputs and produce a single floating-point tensor.
+    """
     for node in list(graph.nodes):
-        if (
-            node.op != "call_function"
-            or node.target is not torch.ops.aten.sigmoid.default
-        ):
+        if node.op != "call_function" or node.target not in operations:
             continue
         example = node.meta.get("val")
         if not isinstance(example, torch.Tensor) or example.dtype not in (
@@ -174,22 +182,38 @@ def _promote_iree_sigmoid(graph: torch.fx.Graph) -> None:
             torch.bfloat16,
         ):
             continue
-        source = node.args[0]
-        # IREE expands sigmoid into exp/add/reciprocal in the input dtype,
-        # rounding each step. PyTorch computes them in FP32 and rounds once.
-        # Keep the cast back before consumers so fusion preserves that rounding.
+
+        # Reuse a cast when the same tensor occurs more than once in an op.
+        promoted_inputs = {}
+
+        def promote_input(source, promoted_inputs=promoted_inputs):
+            value = source.meta.get("val")
+            if not isinstance(value, torch.Tensor) or value.dtype not in (
+                torch.float16,
+                torch.bfloat16,
+            ):
+                return source
+            if source not in promoted_inputs:
+                promoted = graph.call_function(
+                    torch.ops.aten.to.dtype, (source, torch.float32)
+                )
+                promoted.meta = dict(source.meta)
+                promoted.meta["val"] = value.to(torch.float32)
+                promoted_inputs[source] = promoted
+            return promoted_inputs[source]
+
+        # IREE may round intermediate arithmetic in the input dtype, whereas
+        # PyTorch calculates some operations in FP32. Keep the cast back before
+        # consumers so subsequent fusion preserves the original rounding point.
         with graph.inserting_before(node):
-            promoted = graph.call_function(
-                torch.ops.aten.to.dtype, (source, torch.float32)
-            )
-            sigmoid = graph.call_function(torch.ops.aten.sigmoid.default, (promoted,))
+            args = torch.fx.node.map_arg(node.args, promote_input)
+            kwargs = torch.fx.node.map_arg(node.kwargs, promote_input)
+            operation = graph.call_function(node.target, args, kwargs)
             result = graph.call_function(
-                torch.ops.aten.to.dtype, (sigmoid, example.dtype)
+                torch.ops.aten.to.dtype, (operation, example.dtype)
             )
-        promoted.meta = dict(source.meta)
-        promoted.meta["val"] = source.meta["val"].to(torch.float32)
-        sigmoid.meta = dict(node.meta)
-        sigmoid.meta["val"] = example.to(torch.float32)
+        operation.meta = dict(node.meta)
+        operation.meta["val"] = example.to(torch.float32)
         result.meta = dict(node.meta)
         node.replace_all_uses_with(result)
         graph.erase_node(node)
