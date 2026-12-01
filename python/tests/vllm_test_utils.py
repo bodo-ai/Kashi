@@ -146,11 +146,15 @@ def generate(
     record_generation=False,
     dtype="float32",
     weights_preinitialized=False,
+    gpu_device=None,
 ):
     """Generate completions from a seeded dummy model and always clean up vLLM."""
     from vllm import LLM, SamplingParams
     from vllm.distributed.parallel_state import cleanup_dist_env_and_memory
 
+    if gpu_device is not None:
+        # vLLM integer IDs use CUDA_VISIBLE_DEVICES-relative ordinals, like torch.
+        engine_options = {**engine_options, "device_ids": [gpu_device]}
     llm = None
     try:
         llm = LLM(
@@ -183,12 +187,26 @@ def generate(
         )
         return [output.outputs[0] for output in outputs]
     finally:
-        del llm
-        gc.collect()
-        cleanup_dist_env_and_memory()
+        try:
+            if llm is not None:
+                # vLLM's bytecode hook registry holds bound model methods and
+                # can pin GPU weights until the engine's weakref finalizer runs.
+                # Invoke that registered finalizer while the model is reachable,
+                # before shutdown drops the runner's model reference.
+                engine = llm.llm_engine
+                finalizer = getattr(engine, "_finalizer", None)
+                if finalizer is not None:
+                    finalizer()
+                engine.engine_core.shutdown()
+        finally:
+            del llm
+            gc.collect()
+            cleanup_dist_env_and_memory()
 
 
-def generate_qwen(model_dir, compilation_config, *, record_generation=False):
+def generate_qwen(
+    model_dir, compilation_config, *, record_generation=False, gpu_device=None
+):
     """Run the offline Qwen3 configuration with fixed seeds and engine options."""
     return generate(
         model_dir,
@@ -216,6 +234,7 @@ def generate_qwen(model_dir, compilation_config, *, record_generation=False):
         },
         generation_options={"use_tqdm": False},
         record_generation=record_generation,
+        gpu_device=gpu_device,
     )
 
 
@@ -287,13 +306,16 @@ def _qwen38_cpu_attention_profile():
         yield
 
 
-def generate_qwen38(model_dir, compilation_config, *, record_generation=False):
+def generate_qwen38(
+    model_dir, compilation_config, *, record_generation=False, gpu_device=None
+):
     """Generate fixed-token completions from a two-layer Qwen3.8 model.
 
     Args:
         model_dir: Offline model configuration directory.
         compilation_config: vLLM compilation mode and backend selection.
         record_generation: Keep backend token counts for request invocations.
+        gpu_device: Visible CUDA ordinal, or None for the platform default.
 
     Returns:
         The first completion for each fixed prompt, including log probabilities.
@@ -327,6 +349,7 @@ def generate_qwen38(model_dir, compilation_config, *, record_generation=False):
             },
             generation_options={"use_tqdm": False},
             record_generation=record_generation,
+            gpu_device=gpu_device,
         )
 
 

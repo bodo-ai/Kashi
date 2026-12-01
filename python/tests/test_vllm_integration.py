@@ -34,12 +34,13 @@ def _vllm_attention_targets(gm):
     )
 
 
-def test_vllm_matches_uncompiled_vllm(simple_vllm_model_dir):
+def test_vllm_matches_uncompiled_vllm(simple_vllm_model_dir, vllm_device):
     from vllm.config import CompilationConfig, CompilationMode
 
     options = {
         "weight_seed": WEIGHT_SEED,
         "weight_scale": WEIGHT_SCALE,
+        "gpu_device": vllm_device,
         "engine_options": {
             "max_model_len": 128,
             "gpu_memory_utilization": 0.5,

@@ -1,8 +1,6 @@
 """Exercise one full-width Qwen3.8-27B GDN and full-attention layer end to end."""
 
-import os
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import gpu_test_utils
@@ -17,7 +15,6 @@ from vllm_test_utils import (
 )
 
 pytestmark = pytest.mark.integration
-_CHILD = "KASHI_QWEN38_TEST_CHILD"
 _MIN_GPU_BYTES = 7 * 1024**3
 _MIN_CPU_BYTES = 10 * 1024**3
 
@@ -64,8 +61,8 @@ def test_cpu_memory_guard_respects_nested_cgroup_limit(tmp_path, monkeypatch):
         test_qwen38_cpu_matches_uncompiled(tmp_path, request)
 
 
-def test_gpu_selection_preserves_visible_mig_identifier_on_ties(monkeypatch):
-    """The selected child inherits the actual visible MIG instance, even on ties."""
+def test_gpu_selection_returns_visible_ordinal_for_mig_devices(monkeypatch):
+    """The ordinal, not the physical MIG identifier, is valid for device_ids."""
     from types import SimpleNamespace
 
     monkeypatch.setattr(torch.version, "cuda", "test")
@@ -81,8 +78,7 @@ def test_gpu_selection_preserves_visible_mig_identifier_on_ties(monkeypatch):
     )
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "MIG-first,MIG-second")
     assert (
-        gpu_test_utils.select_gpu(min_free_bytes=_MIN_GPU_BYTES, min_cuda_major=8)
-        == "MIG-first"
+        gpu_test_utils.select_gpu(min_free_bytes=_MIN_GPU_BYTES, min_cuda_major=8) == 0
     )
 
 
@@ -101,41 +97,44 @@ def test_gpu_selection_respects_vllm_memory_budget(monkeypatch):
     )
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     assert (
-        gpu_test_utils.select_gpu(min_free_bytes=_MIN_GPU_BYTES, min_cuda_major=8)
-        == "1"
+        gpu_test_utils.select_gpu(min_free_bytes=_MIN_GPU_BYTES, min_cuda_major=8) == 1
     )
 
 
-def test_gpu_child_exits_without_waiting_for_descendant_output(tmp_path, monkeypatch):
-    """A descendant holding inherited output must not keep the parent waiting."""
-    executable = tmp_path / "pytest-child"
-    release = tmp_path / "release"
-    grandchild = (
-        "import pathlib,time; "
-        f"release=pathlib.Path({str(release)!r}); "
-        "deadline=time.monotonic()+15; "
-        "exec('while not release.exists() and time.monotonic() < deadline:\\n time.sleep(0.01)')"
+def test_gpu_selection_prefers_a_device_suitable_for_the_large_model(monkeypatch):
+    """A session-stable device should not needlessly skip Qwen3.8 tests."""
+    from types import SimpleNamespace
+
+    gib = 1024**3
+    memory = [(12 * gib, 14 * gib), (8 * gib, 8 * gib)]
+    monkeypatch.setattr(torch.version, "cuda", "test")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda index: memory[index])
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda index: SimpleNamespace(major=(7, 8)[index]),
     )
-    executable.write_text(
-        f"#!{sys.executable}\n"
-        "import subprocess,sys\n"
-        f"subprocess.Popen([sys.executable, '-c', {grandchild!r}])\n"
-    )
-    executable.chmod(0o755)
-    monkeypatch.setattr(sys, "executable", str(executable))
-    monkeypatch.setattr(gpu_test_utils, "select_gpu", lambda **kwargs: "0")
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        child = pool.submit(
-            gpu_test_utils.run_gpu_child,
-            "unused-node-id",
-            child_marker=_CHILD,
-            min_free_bytes=_MIN_GPU_BYTES,
-            min_cuda_major=8,
+    assert (
+        gpu_test_utils.select_gpu(
+            min_free_bytes=gib, preferred_free_bytes=7 * gib, preferred_cuda_major=8
         )
-        try:
-            child.result(timeout=5)
-        finally:
-            release.touch()
+        == 1
+    )
+
+
+def test_gpu_guard_rechecks_the_selected_device(monkeypatch):
+    """A device that lost memory must not run a model that no longer fits."""
+    from types import SimpleNamespace
+
+    gib = 1024**3
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda index: (6 * gib, 8 * gib))
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda index: SimpleNamespace(major=8)
+    )
+    with pytest.raises(pytest.skip.Exception, match="memory"):
+        gpu_test_utils.require_gpu(1, min_free_bytes=7 * gib, min_cuda_major=8)
 
 
 def _assert_hybrid_attention_layers(*, expect_fp8):
@@ -178,14 +177,17 @@ def _assert_hybrid_attention_layers(*, expect_fp8):
     assert any(count in counts for count in range(1, len(QWEN_PROMPTS) + 1))
 
 
-def _compare(model_dir, compilation_config, *, expect_fp8, rtol=1e-4):
+def _compare(model_dir, compilation_config, *, expect_fp8, rtol=1e-4, gpu_device=None):
     """Compare separate engines using the same two prompts and dummy weights."""
     from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
 
-    compiled = generate_qwen38(model_dir, compilation_config, record_generation=True)
+    compiled = generate_qwen38(
+        model_dir, compilation_config, record_generation=True, gpu_device=gpu_device
+    )
     reference = generate_qwen38(
         model_dir,
         CompilationConfig(mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE),
+        gpu_device=gpu_device,
     )
     _assert_hybrid_attention_layers(expect_fp8=expect_fp8)
     assert_outputs_match(
@@ -207,17 +209,12 @@ def _compare(model_dir, compilation_config, *, expect_fp8, rtol=1e-4):
 )
 @pytest.mark.parametrize("mode", ["fx", "cuda", "iree"])
 def test_qwen38_fp8_gpu_matches_uncompiled(
-    request, monkeypatch, tmp_path, mode, reduced_precision
+    request, monkeypatch, tmp_path, mode, reduced_precision, vllm_device
 ):
     """Match 0.6B's FX, direct CUDA, and IREE-runtime parity tests using FP8."""
-    if os.environ.get(_CHILD) != "1":
-        gpu_test_utils.run_gpu_child(
-            request.node.nodeid,
-            child_marker=_CHILD,
-            min_free_bytes=_MIN_GPU_BYTES,
-            min_cuda_major=8,
-        )
-        return
+    gpu_test_utils.require_gpu(
+        vllm_device, min_free_bytes=_MIN_GPU_BYTES, min_cuda_major=8
+    )
 
     import backend_spy
     from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
@@ -285,6 +282,7 @@ def test_qwen38_fp8_gpu_matches_uncompiled(
                 cudagraph_mode=CUDAGraphMode.NONE,
             ),
             expect_fp8=True,
+            gpu_device=vllm_device,
             # FP8 can amplify BF16 rounding across layers. Use one BF16 epsilon
             # for default reduced-precision IREE comparisons; the full-FP32 and
             # FX round-trip comparisons retain the 0.6B test's strict tolerance.
