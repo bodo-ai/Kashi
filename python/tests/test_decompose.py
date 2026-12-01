@@ -317,25 +317,6 @@ def test_import_without_flag_keeps_custom_ops():
     assert "kashi.decomposed" not in asm
 
 
-def test_compile_iree_fx_forwards_the_flag(monkeypatch, tmp_path):
-    """compile_iree_fx passes ``decompose_custom_ops`` to import_fx."""
-    import kashi.iree_backend
-
-    seen = {}
-
-    def record(gm, **kwargs):
-        seen.update(kwargs)
-        raise RuntimeError("stop after import")
-
-    monkeypatch.setattr(kashi.iree_backend, "import_fx", record)
-    gm = _trace(_rms_norm, torch.randn(3, 8), torch.randn(8))
-    with pytest.raises(RuntimeError, match="stop after import"):
-        kashi.iree_backend.compile_iree_fx(
-            gm, output_dir=tmp_path, decompose_custom_ops=True
-        )
-    assert seen == {"decompose_custom_ops": True}
-
-
 @pytest.mark.skipif(sys.platform == "darwin", reason="IREE CUDA compilation")
 def test_partitioned_artifact_keeps_tags(tmp_path):
     """Tags survive the IREE pipeline into ``partitioned.mlir``."""

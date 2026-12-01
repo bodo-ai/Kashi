@@ -14,7 +14,7 @@
 
 ## Non-goals
 
-- Functionalizing any other mutating op, including `unified_kv_cache_update` (it already returns its dependency tensor, and its KV-cache side effect is not on a graph value).
+- Functionalizing any other mutating op (except CPU GDN attention, see [below](#cpu-gdn-attention)), including `unified_kv_cache_update` (it already returns its dependency tensor, and its KV-cache side effect is not on a graph value).
 - Supporting a non-`None` `output_scale` or `output_block_scale` (quantized output).
 - A post-import MLIR rewrite pass.
 - A real kernel for the dummy op.
@@ -35,7 +35,7 @@
 
 ## Design
 
-Everything is specialized to `vllm::unified_attention_with_output` (vLLM 0.33 schema); a generic mechanism for other destination-passing ops is deferred until a second one appears.
+This section is specialized to `vllm::unified_attention_with_output` (vLLM 0.33 schema). The second destination-passing op, [CPU GDN attention](#cpu-gdn-attention), follows the same pattern but differs in its buffer's initial contents, result shape and safety checks, so it has its own rewrite rather than a generic mechanism.
 
 **Dummy op** (`kashi.importer`). `kashi::unified_attention(Tensor query, Tensor key, Tensor value, <opaque> layer_name, Tensor? kv_cache_dummy_dep=None) -> Tensor`, defined when the module loads. Opaque arguments appear as `PyObject` in a schema and cannot be parsed back, so the schema names a kashi-owned opaque type (registered `typ="reference"`); the dispatcher type is still `PyObject`, as in vLLM's op. `output_scale`/`output_block_scale` are omitted because only `None` is supported. The fake impl returns a contiguous `empty_like(query)`; there is no real kernel.
 
@@ -52,6 +52,26 @@ Everything is specialized to `vllm::unified_attention_with_output` (vLLM 0.33 sc
 
 **Spec update.** In `vllm-integration.md`, the non-goal "Functionalization, mutation or aliasing semantics of vLLM ops" gets an exception pointing here. The observed-MLIR example stays as the historical probe.
 
+## CPU GDN attention
+
+`vllm::cpu_gdn_attention_core(mixed_qkv, b, a, core_attn_out, layer_name) -> ()` writes `core_attn_out`, which vLLM allocates with `torch.zeros`. Two things differ from `unified_attention_with_output`:
+
+- **The buffer's initial contents are observable.** The kernel returns without writing when there is no attention metadata (profiling) or there are no actual tokens, and it otherwise writes only the scheduled tokens. The rebuilt buffer must therefore be zeroed.
+- **The result shape cannot be derived from the other operands** (`head_v_dim` is not a dimension of any of them), so the functional op takes it as an operand.
+
+**Dummy op.** `kashi::cpu_gdn_attention_core(Tensor mixed_qkv, Tensor b, Tensor a, SymInt[] size, <opaque> layer_name) -> Tensor`. The fake impl returns `mixed_qkv.new_zeros(size)`; there is no real kernel.
+
+**Importer.** The call is rejected (`NotImplementedError` naming the node) when:
+- `core_attn_out` is not itself the result of `aten.zeros` (`empty`, views, graph inputs and a buffer already written by another call are rejected);
+- `core_attn_out` and `mixed_qkv` differ in dtype or device, which the rebuilt buffer takes from `mixed_qkv`;
+- `core_attn_out` has any use before the call. Such a use could write to the buffer or create another alias, so no separate alias analysis is needed.
+
+Otherwise the call becomes the dummy, with the `zeros` call's size as `size`. All other uses of the buffer read the result, and the dead `zeros` is removed.
+
+**Rebuild.** `torch.operator "torch.kashi.cpu_gdn_attention_core"` (exactly 5 operands and 1 result) becomes `aten.new_zeros(mixed_qkv, size)` followed by `torch.ops.vllm.cpu_gdn_attention_core.default(mixed_qkv, b, a, buffer, layer_name)`; the MLIR result maps to the buffer.
+
+The GDN ops for other devices (e.g. `vllm::qwen_gdn_attention_core`) are not functionalized.
+
 ## Testing
 
 - **Importer** (`test_import_fx.py`): graphs calling the real vLLM ops are captured with Dynamo without running them (real attention needs vLLM's forward context).
@@ -59,6 +79,7 @@ Everything is specialized to `vllm::unified_attention_with_output` (vLLM 0.33 sc
   - Chained layers, and `output` passed as `kv_cache_dummy_dep`, import correctly.
   - Each reject case raises.
 - **Rebuild** (`test_mlir_to_fx.py`, hand-written MLIR): the dummy expands to `empty_like` + the vLLM op, once, with the right binding; the result is the buffer; a dummy without a result is rejected.
+- **CPU GDN attention** (`test_import_fx.py`, `test_mlir_to_fx.py`): import with static and dynamic shapes, chained and unused calls, and each reject case; the dummy expands to `new_zeros` + the vLLM op; running the rebuilt graph without attention metadata returns zeros.
 - **End-to-end** (`test_vllm_integration.py`): the imported MLIR contains `torch.kashi.unified_attention` and no `unified_attention_with_output`; execution still matches uncompiled vLLM.
 
 ## Left to the builder

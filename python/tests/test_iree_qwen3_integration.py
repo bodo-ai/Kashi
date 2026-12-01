@@ -1,6 +1,7 @@
 """Compare executable IREE backends against real vLLM Qwen3 inference."""
 
 import backend_spy
+import gpu_test_utils
 import pytest
 import torch
 from backend_spy import VLLM_BACKEND, VLLM_SPY
@@ -14,14 +15,21 @@ from vllm_test_utils import (
 pytestmark = pytest.mark.integration
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
+@pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="CUDA device required",
+)
 @pytest.mark.parametrize("mode", ["cuda", "iree"])
 def test_iree_qwen3_matches_uncompiled_generation(
-    qwen_model_dir, tmp_path, monkeypatch, mode
+    request, tmp_path, monkeypatch, mode, vllm_device
 ):
     """Both modes preserve prefill, decode, token IDs and selected log-probabilities."""
+    gpu_test_utils.require_gpu(vllm_device, min_free_bytes=1024**3)
+
     from kashi.iree_backend import compile_iree_fx
     from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
+
+    qwen_model_dir = request.getfixturevalue("qwen_model_dir")
 
     monkeypatch.setenv("KASHI_IREE_EXECUTION", mode)
     compiled_graphs = []
@@ -75,10 +83,12 @@ def test_iree_qwen3_matches_uncompiled_generation(
             cudagraph_mode=CUDAGraphMode.NONE,
         ),
         record_generation=True,
+        gpu_device=vllm_device,
     )
     reference = generate_qwen(
         qwen_model_dir,
         CompilationConfig(mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE),
+        gpu_device=vllm_device,
     )
 
     assert len(compiled_graphs) == 1 and compiled_graphs[0].execution_mode == mode

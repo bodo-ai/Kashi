@@ -97,6 +97,38 @@ def test_iree_graph_executes_dynamic_tensors_on_current_stream(
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
 @pytest.mark.parametrize("mode", ["cuda", "iree"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_iree_reduced_precision_sigmoid_matches_torch(
+    tmp_path, monkeypatch, mode, dtype
+):
+    """Sigmoid's intermediate rounding must match PyTorch when fused with a gate."""
+    from kashi.iree_backend import compile_iree_fx
+
+    monkeypatch.setenv("KASHI_IREE_EXECUTION", mode)
+    torch._dynamo.reset()
+
+    def backend(gm, example_inputs):
+        return compile_iree_fx(gm, output_dir=tmp_path).graph.forward
+
+    def model(gate, value):
+        return torch.ops.aten.mul.Tensor(value, torch.ops.aten.sigmoid.default(gate))
+
+    gate = torch.tensor(
+        [0.65234375, -0.0927734375, 0.6875, -0.515625, 1.4765625],
+        device="cuda",
+        dtype=dtype,
+    )
+    value = torch.tensor(
+        [-1.0078125, -0.11669921875, 0.05322265625, -0.02490234375, -0.416015625],
+        device="cuda",
+        dtype=dtype,
+    )
+    actual = torch.compile(model, backend=backend, fullgraph=True)(gate, value)
+    torch.testing.assert_close(actual, model(gate, value), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
+@pytest.mark.parametrize("mode", ["cuda", "iree"])
 def test_iree_graph_preserves_mutating_custom_boundary(tmp_path, monkeypatch, mode):
     """Both modes must preserve writes consumed by later compiled segments."""
     from kashi.iree_backend import compile_iree_fx
@@ -292,3 +324,31 @@ def test_iree_graph_preserves_unsigned_dtype(monkeypatch, mode):
     x = torch.tensor([0, 127, 254, 255], dtype=torch.uint8, device="cuda")
     result = torch.compile(model, backend=compile_iree_backend, fullgraph=True)(x)
     torch.testing.assert_close(result, model(x))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
+@pytest.mark.parametrize("mode", ["cuda", "iree"])
+def test_iree_zero_buffer_preserves_partial_mutation(monkeypatch, mode):
+    """A GDN-like custom op writes only part of its zero-initialized buffer."""
+    from kashi.iree_backend import compile_iree_backend
+
+    monkeypatch.setenv("KASHI_IREE_EXECUTION", mode)
+    torch._dynamo.reset()
+
+    def model(source):
+        output = torch.zeros(
+            (source.shape[0], 4), dtype=source.dtype, device=source.device
+        )
+        torch.ops.kashi_iree_execution.increment.default(output[..., :2])
+        return torch.ops.aten.add.Tensor(output, source)
+
+    compiled = torch.compile(
+        model, backend=compile_iree_backend, dynamic=True, fullgraph=True
+    )
+    for rows in (3, 5):
+        source = torch.arange(rows * 4, device="cuda", dtype=torch.float32).reshape(
+            rows, 4
+        )
+        expected = source.clone()
+        expected[:, :2] += 3
+        torch.testing.assert_close(compiled(source), expected)

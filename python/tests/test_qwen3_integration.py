@@ -1,5 +1,6 @@
 """Exercise real Qwen3 prefill and decode through the kashi vLLM backend."""
 
+import gpu_test_utils
 import pytest
 from backend_spy import VLLM_BACKEND, VLLM_SPY
 from vllm_test_utils import (
@@ -12,8 +13,11 @@ from vllm_test_utils import (
 pytestmark = pytest.mark.integration
 
 
-def test_qwen3_generation_matches_uncompiled_vllm(qwen_model_dir):
+def test_qwen3_generation_matches_uncompiled_vllm(qwen_model_dir, vllm_device):
     """Compare compiled and eager Qwen3 token IDs and selected log-probabilities."""
+    if vllm_device is not None:
+        gpu_test_utils.require_gpu(vllm_device, min_free_bytes=1024**3)
+
     from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
 
     compiled = generate_qwen(
@@ -25,6 +29,7 @@ def test_qwen3_generation_matches_uncompiled_vllm(qwen_model_dir):
             cudagraph_mode=CUDAGraphMode.NONE,
         ),
         record_generation=True,
+        gpu_device=vllm_device,
     )
     reference = generate_qwen(
         qwen_model_dir,
@@ -32,6 +37,7 @@ def test_qwen3_generation_matches_uncompiled_vllm(qwen_model_dir):
             mode=CompilationMode.NONE,
             cudagraph_mode=CUDAGraphMode.NONE,
         ),
+        gpu_device=vllm_device,
     )
 
     assert len(VLLM_SPY.calls) == 1

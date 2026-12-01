@@ -149,6 +149,9 @@ The backend runs the rebuilt FX graph in PyTorch.
 The importer supports dtype-only `Tensor.to(dtype)` conversions, including the
 casts captured in CPU Qwen3 graphs; device and tensor overloads are not supported.
 CPU RMS normalization and gated-activation operations are also normalized to ATen.
+Non-scalar integer tensor indexing, used for CPU rotary-embedding caches, is
+normalized to ATen advanced indexing and preserves negative and multidimensional
+indices.
 
 ## Experimental IREE CUDA execution
 
@@ -175,6 +178,9 @@ capture and replay whereas IREE mode cannot.
   synchronizes the calling stream and copies fresh results device-to-device
   into PyTorch-owned buffers. It does not support CUDA graph capture; for vLLM,
   set `cudagraph_mode=CUDAGraphMode.NONE`.
+
+For FP16 and BF16 sigmoid, the IREE backend computes in FP32 and casts back
+before consumers, matching PyTorch's intermediate precision and rounding.
 
 ```python
 import torch
@@ -208,10 +214,13 @@ compiled graph call, including request prefill and decode. The assertions in
 `python/tests/test_iree_qwen3_integration.py` and `assert_outputs_match` in
 `python/tests/vllm_test_utils.py` compare generated token IDs exactly and the
 selected-token log-probabilities with `rtol=1e-4`, `atol=1e-5`. Pytest reports
-pass or failure; it does not print the compared values. This is coverage for
-that test model and those inputs, not a proof for every model or checkpoint.
-Without CUDA the cases are skipped. To test individual operations and mutation
-semantics against eager PyTorch, run:
+pass or failure; it does not print the compared values. The vLLM tests run in
+the pytest process and share one session-selected GPU within
+`CUDA_VISIBLE_DEVICES`; vLLM receives its visible ordinal via `device_ids`.
+This is coverage for that test model and those inputs, not a proof for every
+model or checkpoint. Without CUDA or sufficient free GPU memory the cases are
+skipped. To test individual
+operations and mutation semantics against eager PyTorch, run:
 
 ```sh
 pixi run --locked test-python -v python/tests/test_iree_execution.py
@@ -244,6 +253,20 @@ Triton's native CPU JIT. In a Linux CPU Pixi environment, reproduce that test:
 ```sh
 TRITON_INTERPRET=1 pixi run --locked test-python python/tests/test_qwen3_integration.py
 ```
+
+`python/tests/test_qwen38_integration.py` exercises a full-width, two-layer
+Qwen3.8-27B dummy model: one Gated DeltaNet layer followed by one full-attention
+layer. The original model repeats three Gated DeltaNet layers and one
+full-attention layer; the reduced model fits on smaller test GPUs and does not
+load pretrained weights.
+
+On CPU, the test initializes attention output only when vLLM skips attention
+during its dummy profiling pass. Real prefill and decode use vLLM's normal
+attention implementation.
+
+Captured Triton launches remain driver operations and use PyTorch's
+process-local kernel table; their reconstructed graphs are not portable to a
+different process.
 
 For native test selection, first run `pixi run test-cpp` to configure and
 build, then use `pixi run ctest --test-dir build/test-cpp -C Debug -R '<test-name>'
@@ -283,6 +306,9 @@ modified executable lines must be covered across `python/src/kashi/`,
 `python/src/kashi/iree_cuda.py` and `python/src/kashi/iree_runtime.py` from this
 gate; both files remain visible in the full coverage report and require CUDA
 tests for execution coverage. The summary names any excluded changed files.
+Linux CPU CI sets `TRITON_INTERPRET=1` to exercise Triton-launch reconstruction
+and checks reduced-precision sigmoid lowering with IREE's LLVM CPU backend;
+neither replaces the CUDA execution tests.
 All other changed source files must have coverage data. Lines are compared
 against the PR base; test-only changes do not affect the percentage. Push runs
 report coverage without enforcing it.

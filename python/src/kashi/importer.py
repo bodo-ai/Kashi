@@ -1,6 +1,7 @@
 """FX to MLIR importer built on IREE's packaged Torch FX importer."""
 
 import operator
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 
 import torch
@@ -17,7 +18,11 @@ from kashi import decompose
 # value-semantic MLIR cannot express. ``import_fx`` replaces it with the
 # functional ``kashi::unified_attention``, which returns the result, and
 # ``rebuild_fx`` expands that back into the vLLM op writing a fresh buffer.
+# vLLM's CPU GDN attention, which writes ``core_attn_out``, is handled the same
+# way through ``kashi::cpu_gdn_attention_core``. Its result shape cannot be
+# derived from its other operands, so the functional op takes it as ``size``.
 _VLLM_ATTENTION = "vllm::unified_attention_with_output"
+_VLLM_CPU_GDN_ATTENTION = "vllm::cpu_gdn_attention_core"
 _LIB = torch.library.Library("kashi", "FRAGMENT")
 
 
@@ -39,6 +44,17 @@ def _(query, key, value, layer_name, kv_cache_dummy_dep=None):
     return torch.empty_like(query, memory_format=torch.contiguous_format)
 
 
+_LIB.define(
+    "cpu_gdn_attention_core(Tensor mixed_qkv, Tensor b, Tensor a, SymInt[] size, "
+    f"{get_opaque_type_name(_LayerName)} layer_name) -> Tensor"
+)
+
+
+@torch.library.register_fake("kashi::cpu_gdn_attention_core", lib=_LIB)
+def _(mixed_qkv, b, a, size, layer_name):
+    return mixed_qkv.new_zeros(size)
+
+
 @dataclass(frozen=True)
 class ImportedModule:
     """A Torch-dialect module and the pytree structure of the graph output,
@@ -58,7 +74,21 @@ def import_fx(
     ATen ops whose MLIR locations name the call they came from (see
     :mod:`kashi.decompose`).
     """
-    normalized = _normalize(gm, decompose_custom_ops=decompose_custom_ops)
+    return _import_fx(gm, decompose_custom_ops=decompose_custom_ops)
+
+
+def _import_fx(
+    gm: torch.fx.GraphModule,
+    *,
+    decompose_custom_ops: bool = False,
+    promote_iree_sigmoid: bool = False,
+) -> ImportedModule:
+    """Import a graph, optionally correcting IREE's low-precision sigmoid lowering."""
+    normalized = _normalize(
+        gm,
+        decompose_custom_ops=decompose_custom_ops,
+        promote_iree_sigmoid=promote_iree_sigmoid,
+    )
     (output,) = normalized.graph.find_nodes(op="output")
     # FxImporter represents FX graph outputs as a sequence of MLIR function results.
     # For example: x, (x,), and [x] all lower to the same `return %x` in MLIR.
@@ -112,7 +142,10 @@ def _use_opaque_types(importer: FxImporter) -> None:
 
 
 def _normalize(
-    gm: torch.fx.GraphModule, *, decompose_custom_ops: bool = False
+    gm: torch.fx.GraphModule,
+    *,
+    decompose_custom_ops: bool = False,
+    promote_iree_sigmoid: bool = False,
 ) -> torch.fx.GraphModule:
     """Normalize a raw Dynamo FX graph into a form supported by FxImporter.
 
@@ -135,10 +168,70 @@ def _normalize(
             _rewrite(graph, node)
     if decompose_custom_ops:
         decompose.decompose_custom_ops(graph)
+    if promote_iree_sigmoid:
+        _promote_iree_op(graph)
 
     graph.eliminate_dead_code(is_impure_node=_is_impure)
     graph.lint()
     return torch.fx.GraphModule(gm, graph)
+
+
+def _promote_iree_op(
+    graph: torch.fx.Graph,
+    operations: AbstractSet[torch._ops.OpOverload] = frozenset(
+        {torch.ops.aten.sigmoid.default}
+    ),
+) -> None:
+    """Compute selected low-precision tensor operations in FP32, then cast back.
+
+    Tensor operands with FP16 or BF16 metadata are promoted; other operands and
+    keyword arguments are preserved. Selected operations must support FP32
+    tensor inputs and produce a single floating-point tensor.
+    """
+    for node in list(graph.nodes):
+        if node.op != "call_function" or node.target not in operations:
+            continue
+        example = node.meta.get("val")
+        if not isinstance(example, torch.Tensor) or example.dtype not in (
+            torch.float16,
+            torch.bfloat16,
+        ):
+            continue
+
+        # Reuse a cast when the same tensor occurs more than once in an op.
+        promoted_inputs = {}
+
+        def promote_input(source, promoted_inputs=promoted_inputs):
+            value = source.meta.get("val")
+            if not isinstance(value, torch.Tensor) or value.dtype not in (
+                torch.float16,
+                torch.bfloat16,
+            ):
+                return source
+            if source not in promoted_inputs:
+                promoted = graph.call_function(
+                    torch.ops.aten.to.dtype, (source, torch.float32)
+                )
+                promoted.meta = dict(source.meta)
+                promoted.meta["val"] = value.to(torch.float32)
+                promoted_inputs[source] = promoted
+            return promoted_inputs[source]
+
+        # IREE may round intermediate arithmetic in the input dtype, whereas
+        # PyTorch calculates some operations in FP32. Keep the cast back before
+        # consumers so subsequent fusion preserves the original rounding point.
+        with graph.inserting_before(node):
+            args = torch.fx.node.map_arg(node.args, promote_input)
+            kwargs = torch.fx.node.map_arg(node.kwargs, promote_input)
+            operation = graph.call_function(node.target, args, kwargs)
+            result = graph.call_function(
+                torch.ops.aten.to.dtype, (operation, example.dtype)
+            )
+        operation.meta = dict(node.meta)
+        operation.meta["val"] = example.to(torch.float32)
+        result.meta = dict(node.meta)
+        node.replace_all_uses_with(result)
+        graph.erase_node(node)
 
 
 def _is_impure(node: torch.fx.Node) -> bool:
@@ -222,25 +315,49 @@ def _rewrite(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
     """
     target = node.target
     if node.op == "call_function":
+        if (
+            isinstance(target, torch._ops.HigherOrderOperator)
+            and target.name() == "triton_kernel_wrapper_mutation"
+        ):
+            from kashi.triton import _encode_launch
+
+            operands = _encode_launch(node)
+            _replace(graph, node, torch.ops.kashi.triton_launch.default, operands, {})
+            return
         if isinstance(target, torch._ops.OpOverloadPacket):
             _resolve_packet(node)
             target = node.target
         if isinstance(target, torch._ops.OpOverload):
             if target._schema.name == _VLLM_ATTENTION:
                 _functionalize_attention(graph, node)
+            elif target._schema.name == _VLLM_CPU_GDN_ATTENTION:
+                _functionalize_cpu_gdn_attention(graph, node)
             return
         if target is operator.getitem:
             source, index = node.args
             if isinstance(source, torch.fx.Node) and isinstance(
                 source.meta.get("val"), torch.Tensor
             ):
-                _rewrite_tensor_slice(graph, node, source, index)
+                _rewrite_tensor_index(graph, node, source, index)
             return
-        if target in (operator.add, operator.mul):
+        if target in (
+            operator.add,
+            operator.sub,
+            operator.mul,
+            operator.mod,
+            operator.eq,
+            operator.lt,
+            operator.and_,
+        ):
             _rewrite_tensor_binary(graph, node)
             return
-        if target is torch.rsqrt:
-            _replace(graph, node, torch.ops.aten.rsqrt.default, node.args, node.kwargs)
+        if target in (torch.rsqrt, torch.sigmoid):
+            op = (
+                torch.ops.aten.rsqrt.default
+                if target is torch.rsqrt
+                else torch.ops.aten.sigmoid.default
+            )
+            _replace(graph, node, op, node.args, node.kwargs)
             return
         if target is torch.nn.functional.silu:
             if len(node.args) != 1 or node.kwargs not in ({}, {"inplace": False}):
@@ -259,8 +376,72 @@ def _rewrite(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
         if target is torch.chunk:
             _rewrite_chunk(graph, node)
             return
-        if target is torch.empty:
-            size = node.args[0] if len(node.args) == 1 else node.args
+        if target is torch.arange:
+            if not 1 <= len(node.args) <= 3 or "out" in node.kwargs:
+                raise NotImplementedError(f"Unsupported arange: {node.format_node()}")
+            kwargs = dict(node.kwargs)
+            if kwargs.pop("requires_grad", False) not in (False, None):
+                raise NotImplementedError(f"Unsupported arange: {node.format_node()}")
+            op = (
+                torch.ops.aten.arange.default,
+                torch.ops.aten.arange.start,
+                torch.ops.aten.arange.start_step,
+            )[len(node.args) - 1]
+            _replace(graph, node, op, node.args, kwargs)
+            return
+        if target is torch.where and len(node.args) == 3 and not node.kwargs:
+            _replace(graph, node, torch.ops.aten.where.self, node.args, {})
+            return
+        if (
+            target is torch.cat
+            and node.args
+            and isinstance(node.args[0], (list, tuple))
+        ):
+            _replace(
+                graph,
+                node,
+                torch.ops.aten.cat.default,
+                (list(node.args[0]), *node.args[1:]),
+                node.kwargs,
+            )
+            return
+        if target is torch.empty_like:
+            kwargs = dict(node.kwargs)
+            # ATen's factory has no requires_grad argument; accepting True
+            # would silently lose the autograd semantics of the FX graph.
+            requires_grad = kwargs.pop("requires_grad", None)
+            if requires_grad is not None and requires_grad is not False:
+                raise NotImplementedError(
+                    f"Unsupported allocation requires_grad: {node.format_node()}"
+                )
+            _replace(graph, node, torch.ops.aten.empty_like.default, node.args, kwargs)
+            return
+        if target in (torch.empty, torch.zeros):
+            kwargs = dict(node.kwargs)
+            if "out" in kwargs:
+                # The functional ATen allocation cannot represent an out= write.
+                raise NotImplementedError(
+                    f"Unsupported allocation out=: {node.format_node()}"
+                )
+            # ATen's functional factory has no requires_grad argument. Silently
+            # dropping True would return a tensor that cannot participate in backward.
+            requires_grad = kwargs.pop("requires_grad", None)
+            if requires_grad is not None and requires_grad is not False:
+                raise NotImplementedError(
+                    f"Unsupported allocation requires_grad: {node.format_node()}"
+                )
+            if "size" in kwargs:
+                if node.args:
+                    raise NotImplementedError(
+                        f"Duplicate allocation size: {node.format_node()}"
+                    )
+                size = kwargs.pop("size")
+            elif node.args:
+                size = node.args[0] if len(node.args) == 1 else node.args
+            else:
+                raise NotImplementedError(
+                    f"Missing allocation size: {node.format_node()}"
+                )
             # A size() result is already a runtime list; an individual
             # symbolic dimension instead needs to be wrapped as a list.
             if not _is_shape_list_node(size):
@@ -268,9 +449,11 @@ def _rewrite(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
             _replace(
                 graph,
                 node,
-                torch.ops.aten.empty.memory_format,
+                torch.ops.aten.empty.memory_format
+                if target is torch.empty
+                else torch.ops.aten.zeros.default,
                 (size,),
-                node.kwargs,
+                kwargs,
             )
             return
         if target is torch.Size:
@@ -284,14 +467,13 @@ def _rewrite(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
             if isinstance(dtype, torch.dtype):
                 _replace(graph, node, torch.ops.aten.to.dtype, node.args, node.kwargs)
                 return
-        if target == "long":
+        if target in ("long", "float"):
             if len(node.args) != 1 or node.kwargs:
                 raise NotImplementedError(
-                    f"Unsupported Tensor.long: {node.format_node()}"
+                    f"Unsupported Tensor.{target}: {node.format_node()}"
                 )
-            _replace(
-                graph, node, torch.ops.aten.to.dtype, (node.args[0], torch.int64), {}
-            )
+            dtype = torch.int64 if target == "long" else torch.float32
+            _replace(graph, node, torch.ops.aten.to.dtype, (node.args[0], dtype), {})
             return
         if (
             target == "pow"
@@ -302,6 +484,11 @@ def _rewrite(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
                 graph, node, torch.ops.aten.pow.Tensor_Scalar, node.args, node.kwargs
             )
             return
+        if target == "unsqueeze":
+            _replace(
+                graph, node, torch.ops.aten.unsqueeze.default, node.args, node.kwargs
+            )
+            return
         if target == "mean":
             _rewrite_mean(graph, node)
             return
@@ -310,6 +497,50 @@ def _rewrite(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
             return
         if target == "split":
             _rewrite_split(graph, node)
+            return
+        if target == "permute":
+            if not node.args or node.kwargs:
+                raise NotImplementedError(
+                    f"Unsupported Tensor.permute: {node.format_node()}"
+                )
+            source, *dims = node.args
+            # Tensor.permute accepts either positional dimensions or one tuple.
+            if len(dims) == 1 and isinstance(dims[0], (list, tuple)):
+                dims = list(dims[0])
+            _replace(graph, node, torch.ops.aten.permute.default, (source, dims), {})
+            return
+        if target == "contiguous":
+            if (
+                len(node.args) != 1
+                or set(node.kwargs) - {"memory_format"}
+                or (
+                    "memory_format" in node.kwargs
+                    and not isinstance(
+                        node.kwargs["memory_format"], torch.memory_format
+                    )
+                )
+            ):
+                raise NotImplementedError(
+                    f"Unsupported Tensor.contiguous: {node.format_node()}"
+                )
+            _replace(
+                graph, node, torch.ops.aten.contiguous.default, node.args, node.kwargs
+            )
+            return
+        if target == "flatten":
+            if (
+                not node.args
+                or len(node.args) > 3
+                or set(node.kwargs) - {"start_dim", "end_dim"}
+                or (len(node.args) > 1 and "start_dim" in node.kwargs)
+                or (len(node.args) > 2 and "end_dim" in node.kwargs)
+            ):
+                raise NotImplementedError(
+                    f"Unsupported Tensor.flatten: {node.format_node()}"
+                )
+            _replace(
+                graph, node, torch.ops.aten.flatten.using_ints, node.args, node.kwargs
+            )
             return
         if target in ("view", "reshape"):
             if not node.args or node.kwargs:
@@ -347,7 +578,15 @@ def _rewrite_tensor_binary(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
         raise NotImplementedError(
             f"Unsupported tensor arithmetic: {node.format_node()}"
         )
-    packet = torch.ops.aten.add if node.target is operator.add else torch.ops.aten.mul
+    packet = {
+        operator.add: torch.ops.aten.add,
+        operator.sub: torch.ops.aten.sub,
+        operator.mul: torch.ops.aten.mul,
+        operator.mod: torch.ops.aten.remainder,
+        operator.eq: torch.ops.aten.eq,
+        operator.lt: torch.ops.aten.lt,
+        operator.and_: torch.ops.aten.bitwise_and,
+    }[node.target]
     if isinstance(right, torch.fx.Node) and isinstance(
         right.meta.get("val"), torch.Tensor
     ):
@@ -361,10 +600,24 @@ def _rewrite_tensor_binary(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
     _replace(graph, node, target, node.args, node.kwargs)
 
 
-def _rewrite_tensor_slice(
+def _rewrite_tensor_index(
     graph: torch.fx.Graph, node: torch.fx.Node, source, index
 ) -> None:
-    """Lower first- or last-dimension tensor slices to ATen without copying."""
+    """Lower supported tensor indexing forms to equivalent ATen operations."""
+    if (
+        isinstance(index, torch.fx.Node)
+        and isinstance(value := index.meta.get("val"), torch.Tensor)
+        and value.dtype in (torch.int32, torch.int64)
+        and value.ndim > 0
+    ):
+        # Non-scalar tensor indexing copies and preserves the index shape and
+        # negative-index semantics. A scalar tensor index instead produces a
+        # view, so it must not be rewritten to this copying ATen operation.
+        _replace(graph, node, torch.ops.aten.index.Tensor, (source, [index]), {})
+        return
+    if type(index) is int or _is_symint(index):
+        _replace(graph, node, torch.ops.aten.select.int, (source, 0, index), {})
+        return
     if isinstance(index, slice):
         dim = 0
     elif (
@@ -412,6 +665,10 @@ def _resolve_packet(node: torch.fx.Node) -> None:
     operators such as vllm.unified_kv_cache_update.
     """
     packet = node.target
+    # numpy_T's default and `a` overloads have identical view signatures.
+    if packet is torch.ops.aten.numpy_T:
+        node.target = packet.default
+        return
     overloads = packet.overloads()
     if len(overloads) != 1:
         raise NotImplementedError(
@@ -486,6 +743,48 @@ def _derived_before(base: torch.fx.Node, call: torch.fx.Node, node_order) -> set
                 found.add(user)
                 stack.append(user)
     return found
+
+
+def _functionalize_cpu_gdn_attention(
+    graph: torch.fx.Graph, node: torch.fx.Node
+) -> None:
+    """Replace vLLM's ``cpu_gdn_attention_core`` call with equivalent functional
+    version ``kashi.cpu_gdn_attention_core`` (a dummy without implementation).
+
+    The kernel can leave all or part of ``core_attn_out`` unwritten (e.g. it
+    returns early during profiling), so the buffer's initial contents are
+    observable. Only safe when they are known to be zeros, which ``rebuild_fx``
+    recreates: ``core_attn_out`` must come directly from ``zeros`` and have no
+    earlier use, which could write to it or create another alias.
+    """
+
+    def reject(reason):
+        raise NotImplementedError(
+            f"Cannot functionalize CPU GDN attention, {reason}: {node.format_node()}"
+        )
+
+    bound = torch.fx.operator_schemas.normalize_function(
+        node.target, node.args, node.kwargs, normalize_to_only_use_kwargs=True
+    ).kwargs
+    output, mixed_qkv = bound["core_attn_out"], bound["mixed_qkv"]
+    if output.target is not torch.ops.aten.zeros.default:
+        reject(f"core_attn_out is not a fresh zeros buffer (it is {output.name})")
+    out, qkv = output.meta["val"], mixed_qkv.meta["val"]
+    if (out.dtype, out.device) != (qkv.dtype, qkv.device):
+        reject("core_attn_out and mixed_qkv differ in dtype or device")
+    node_order = {n: i for i, n in enumerate(graph.nodes)}
+    if any(node_order[user] < node_order[node] for user in output.users):
+        reject("core_attn_out is used before the call")
+
+    (size,) = output.args
+    with graph.inserting_before(node):
+        result = graph.call_function(
+            torch.ops.kashi.cpu_gdn_attention_core.default,
+            (mixed_qkv, bound["b"], bound["a"], size, bound["layer_name"]),
+        )
+    result.meta = dict(output.meta)
+    graph.erase_node(node)
+    output.replace_all_uses_with(result)
 
 
 def _is_shape_list_node(value) -> bool:

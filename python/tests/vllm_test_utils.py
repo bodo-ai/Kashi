@@ -4,9 +4,11 @@ import gc
 import math
 from contextlib import contextmanager
 from functools import partial
+from unittest.mock import patch
 
 import torch
 from backend_spy import VLLM_SPY
+from gpu_test_utils import GPU_MEMORY_UTILIZATION
 
 # Local configs and token IDs avoid downloading a model or tokenizer. A head
 # size of 64 is supported by both vLLM's CPU and GPU attention backends.
@@ -41,6 +43,7 @@ QWEN_PROMPTS = [
     {"prompt_token_ids": [10, 11, 12, 13, 14, 15, 16, 17, 18]},
 ]
 QWEN_MAX_TOKENS = 4
+_QWEN38_WEIGHT_SEED = 20
 
 
 @contextmanager
@@ -95,6 +98,40 @@ def fill_weights(model, *, seed, scale, norm_scale=None):
             param.copy_(values)
 
 
+def fill_qwen38_weights(model, *, seed=_QWEN38_WEIGHT_SEED):
+    """Initialize distinct layer weights and valid scales before vLLM packs them.
+
+    vLLM's dummy loader repeats its seed for each tensor. Distinct seeds make
+    erroneous cross-layer weight reuse observable. Initializing scales before
+    kernel processing also preserves transformations such as Marlin's bias.
+    The seed avoids tied top-token scores for the fixed prompts on the tested
+    GPUs with both full and reduced-precision BF16 reductions.
+
+    Args:
+        model: vLLM model whose parameters have already been loaded.
+        seed: Base seed for deterministic per-parameter generators.
+    """
+    from vllm.model_executor.model_loader.weight_utils import (
+        initialize_single_dummy_weight,
+    )
+
+    generators = {}
+    with torch.no_grad():
+        for index, (name, param) in enumerate(sorted(model.named_parameters())):
+            if name.endswith("weight_scale_inv"):
+                param.fill_(0.01)
+            elif name.endswith(("embed_tokens.weight", "lm_head.weight")):
+                if param.device not in generators:
+                    generators[param.device] = torch.Generator(
+                        device=param.device
+                    ).manual_seed(seed)
+                param.uniform_(-0.02, 0.02, generator=generators[param.device])
+            elif param.dtype == torch.float8_e4m3fn or (
+                "layers." in name and name.endswith(".weight")
+            ):
+                initialize_single_dummy_weight(param, seed=seed + index, name=name)
+
+
 def generate(
     model_dir,
     compilation_config,
@@ -107,18 +144,24 @@ def generate(
     sampling_options,
     generation_options=None,
     record_generation=False,
+    dtype="float32",
+    weights_preinitialized=False,
+    gpu_device=None,
 ):
     """Generate completions from a seeded dummy model and always clean up vLLM."""
     from vllm import LLM, SamplingParams
     from vllm.distributed.parallel_state import cleanup_dist_env_and_memory
 
+    if gpu_device is not None:
+        # vLLM integer IDs use CUDA_VISIBLE_DEVICES-relative ordinals, like torch.
+        engine_options = {**engine_options, "device_ids": [gpu_device]}
     llm = None
     try:
         llm = LLM(
             model=str(model_dir),
             skip_tokenizer_init=True,
             load_format="dummy",
-            dtype="float32",
+            dtype=dtype,
             kv_cache_memory_bytes=64 * 1024 * 1024,
             compilation_config=compilation_config,
             # The startup warmup compiles a random sampler that can abort in Triton
@@ -126,14 +169,15 @@ def generate(
             kernel_config={"enable_jit_warmup": False},
             **engine_options,
         )
-        llm.apply_model(
-            partial(
-                fill_weights,
-                seed=weight_seed,
-                scale=weight_scale,
-                norm_scale=norm_scale,
+        if not weights_preinitialized:
+            llm.apply_model(
+                partial(
+                    fill_weights,
+                    seed=weight_seed,
+                    scale=weight_scale,
+                    norm_scale=norm_scale,
+                )
             )
-        )
         if record_generation:
             # Exclude vLLM's startup/profile calls: these counts must come from
             # the actual requests, not warmup of the compiled graph.
@@ -143,12 +187,26 @@ def generate(
         )
         return [output.outputs[0] for output in outputs]
     finally:
-        del llm
-        gc.collect()
-        cleanup_dist_env_and_memory()
+        try:
+            if llm is not None:
+                # vLLM's bytecode hook registry holds bound model methods and
+                # can pin GPU weights until the engine's weakref finalizer runs.
+                # Invoke that registered finalizer while the model is reachable,
+                # before shutdown drops the runner's model reference.
+                engine = llm.llm_engine
+                finalizer = getattr(engine, "_finalizer", None)
+                if finalizer is not None:
+                    finalizer()
+                engine.engine_core.shutdown()
+        finally:
+            del llm
+            gc.collect()
+            cleanup_dist_env_and_memory()
 
 
-def generate_qwen(model_dir, compilation_config, *, record_generation=False):
+def generate_qwen(
+    model_dir, compilation_config, *, record_generation=False, gpu_device=None
+):
     """Run the offline Qwen3 configuration with fixed seeds and engine options."""
     return generate(
         model_dir,
@@ -161,6 +219,7 @@ def generate_qwen(model_dir, compilation_config, *, record_generation=False):
             "max_model_len": 64,
             "max_num_batched_tokens": 64,
             "max_num_seqs": 2,
+            "gpu_memory_utilization": GPU_MEMORY_UTILIZATION,
             "enable_chunked_prefill": False,
             "enable_prefix_caching": False,
             "async_scheduling": False,
@@ -175,7 +234,123 @@ def generate_qwen(model_dir, compilation_config, *, record_generation=False):
         },
         generation_options={"use_tqdm": False},
         record_generation=record_generation,
+        gpu_device=gpu_device,
     )
+
+
+@contextmanager
+def _qwen38_dummy_loader():
+    """Initialize raw checkpoint-format tensors before vLLM's kernel packing."""
+    from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
+
+    original = DummyModelLoader.load_weights
+
+    def load_weights(loader, model, model_config):
+        original(loader, model, model_config)
+        fill_qwen38_weights(model)
+
+    # These integration engines disable multiprocessing, so the patch is
+    # local to the model load and is restored even if initialization fails.
+    with patch.object(DummyModelLoader, "load_weights", load_weights):
+        yield
+
+
+@contextmanager
+def _qwen38_cpu_attention_profile():
+    """Initialize skipped CPU attention outputs during vLLM's dummy profile run."""
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_cpu():
+        yield
+        return
+
+    from vllm.v1.attention.backends.cpu_attn import CPUAttentionBackendImpl
+
+    original = CPUAttentionBackendImpl.forward
+
+    def forward(
+        self,
+        layer,
+        query,
+        key,
+        value,
+        kv_cache,
+        attn_metadata,
+        output,
+        output_scale=None,
+        output_block_scale=None,
+    ):
+        result = original(
+            self,
+            layer,
+            query,
+            key,
+            value,
+            kv_cache,
+            attn_metadata,
+            output,
+            output_scale,
+            output_block_scale,
+        )
+        if attn_metadata is None:
+            # vLLM's profiling branch skips attention but leaves its output
+            # unwritten. The dummy sampler still consumes the resulting logits;
+            # allocator NaNs make Triton's interpreted argmax raise. Real
+            # attention calls have metadata and retain the original behavior.
+            output.zero_()
+        return result
+
+    # These test engines run in-process, and the original method is restored
+    # even if model loading or inference fails.
+    with patch.object(CPUAttentionBackendImpl, "forward", forward):
+        yield
+
+
+def generate_qwen38(
+    model_dir, compilation_config, *, record_generation=False, gpu_device=None
+):
+    """Generate fixed-token completions from a two-layer Qwen3.8 model.
+
+    Args:
+        model_dir: Offline model configuration directory.
+        compilation_config: vLLM compilation mode and backend selection.
+        record_generation: Keep backend token counts for request invocations.
+        gpu_device: Visible CUDA ordinal, or None for the platform default.
+
+    Returns:
+        The first completion for each fixed prompt, including log probabilities.
+    """
+    with _qwen38_dummy_loader(), _qwen38_cpu_attention_profile():
+        return generate(
+            model_dir,
+            compilation_config,
+            QWEN_PROMPTS,
+            weight_seed=_QWEN38_WEIGHT_SEED,
+            weight_scale=0.15,
+            dtype="bfloat16",
+            weights_preinitialized=True,
+            engine_options={
+                "language_model_only": True,
+                "max_model_len": 64,
+                "max_num_batched_tokens": 64,
+                "max_num_seqs": 2,
+                "gpu_memory_utilization": GPU_MEMORY_UTILIZATION,
+                "enable_chunked_prefill": False,
+                "enable_prefix_caching": False,
+                "async_scheduling": False,
+                "seed": 42,
+            },
+            sampling_options={
+                "max_tokens": QWEN_MAX_TOKENS,
+                "temperature": 0,
+                "seed": 42,
+                "logprobs": 5,
+                "ignore_eos": True,
+            },
+            generation_options={"use_tqdm": False},
+            record_generation=record_generation,
+            gpu_device=gpu_device,
+        )
 
 
 def assert_outputs_match(
