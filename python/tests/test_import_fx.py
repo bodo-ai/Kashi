@@ -3,8 +3,12 @@ import re
 
 import pytest
 import torch
-import vllm.model_executor.layers.attention.attention  # noqa: F401 (torch.ops.vllm)
+import vllm._custom_ops
+import vllm.model_executor.layers.attention.attention
+import vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn
+import vllm.model_executor.layers.rotary_embedding.mrope  # noqa: F401
 from kashi.importer import import_fx
+from kashi.mlir_to_fx import rebuild_fx
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.utils import _pytree as pytree
 from vllm.model_executor.layers.mamba.ops.cpu.gdn_attention import (
@@ -470,30 +474,37 @@ def test_import_fx_rejects_unsafe_attention(body, extra, match):
         import_fx(gm)
 
 
-# --- vLLM CPU GDN attention is imported in functional form. -----------------
+# --- vLLM GDN attention (CPU and Qwen) is imported in functional form. -------
 
-GDN = torch.ops.vllm.cpu_gdn_attention_core
+GDN_OPS = ["cpu_gdn_attention_core", "qwen_gdn_attention_core"]
+
+
+def _capture_gdn(op_name, body, *extra, dynamic=None):
+    """Capture ``body(op, qkv, b, a, layer_name, *extra)``."""
+    op = getattr(torch.ops.vllm, op_name)
+    return _capture_attention(lambda *args: body(op, *args), *extra, dynamic=dynamic)
 
 
 def _gdn_lines(text):
-    return [l for l in text.splitlines() if "cpu_gdn_attention_core" in l]
+    return [l for l in text.splitlines() if "gdn_attention_core" in l]
 
 
-def _gdn(qkv, b, a, name):
+def _gdn(op, qkv, b, a, name):
     out = torch.zeros((qkv.size(0), 2, 5), dtype=qkv.dtype, device=qkv.device)
-    GDN(qkv, b, a, out, name)
+    op(qkv, b, a, out, name)
     return out.view(-1, 10)
 
 
+@pytest.mark.parametrize("op_name", GDN_OPS)
 @pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
-def test_import_fx_functionalizes_cpu_gdn_attention(dynamic):
-    gm = _capture_attention(_gdn, dynamic=dynamic)
+def test_import_fx_functionalizes_gdn_attention(op_name, dynamic):
+    gm = _capture_gdn(op_name, _gdn, dynamic=dynamic)
     result = import_fx(gm)
     text = str(result.module)
 
     assert result.module.operation.verify()
     (line,) = _gdn_lines(text)
-    assert '"torch.kashi.cpu_gdn_attention_core"' in line
+    assert f'"torch.kashi.{op_name}"' in line
     rows = "?" if dynamic else "3"
     assert line.rstrip().endswith(f"-> !torch.vtensor<[{rows},2,5],f32>")
     # mixed_qkv, b, a, size, layer_name
@@ -504,81 +515,86 @@ def test_import_fx_functionalizes_cpu_gdn_attention(dynamic):
     # The zeros that fed core_attn_out are dead once the op returns its result.
     assert "torch.aten.zeros" not in text
     # The input graph is untouched.
-    assert gm.graph.find_nodes(op="call_function", target=GDN)
+    assert gm.graph.find_nodes(
+        op="call_function", target=getattr(torch.ops.vllm, op_name)
+    )
 
 
-def _two_gdn_layers(qkv, b, a, name):
+def _two_gdn_layers(op, qkv, b, a, name):
     first = torch.zeros(3, 2, 4)
-    GDN(qkv, b, a, first, name)
+    op(qkv, b, a, first, name)
     second = torch.zeros(3, 2, 4)
-    GDN(first, b, a, second, name)
+    op(first, b, a, second, name)
     return second
 
 
-def test_import_fx_functionalizes_each_cpu_gdn_call():
-    text = str(import_fx(_capture_attention(_two_gdn_layers)).module)
+@pytest.mark.parametrize("op_name", GDN_OPS)
+def test_import_fx_functionalizes_each_gdn_call(op_name):
+    text = str(import_fx(_capture_gdn(op_name, _two_gdn_layers)).module)
 
     first, second = _gdn_lines(text)
     assert _ssa_operands(second)[0] == _result(first)
     assert _returned(text) == _result(second)
 
 
-def _unused_gdn(qkv, b, a, name):
-    GDN(qkv, b, a, torch.zeros(3, 2, 4), name)
+def _unused_gdn(op, qkv, b, a, name):
+    op(qkv, b, a, torch.zeros(3, 2, 4), name)
     return qkv
 
 
-def test_import_fx_keeps_unused_cpu_gdn_call():
-    text = str(import_fx(_capture_attention(_unused_gdn)).module)
+@pytest.mark.parametrize("op_name", GDN_OPS)
+def test_import_fx_keeps_unused_gdn_call(op_name):
+    text = str(import_fx(_capture_gdn(op_name, _unused_gdn)).module)
 
     # The op also updates the layer's recurrent state.
     (line,) = _gdn_lines(text)
-    assert '"torch.kashi.cpu_gdn_attention_core"' in line
+    assert f'"torch.kashi.{op_name}"' in line
 
 
-def _gdn_graph_input(qkv, b, a, name, buf):
-    GDN(qkv, b, a, buf, name)
+def _gdn_graph_input(op, qkv, b, a, name, buf):
+    op(qkv, b, a, buf, name)
     return buf
 
 
-def _gdn_empty(qkv, b, a, name):
+def _gdn_empty(op, qkv, b, a, name):
     out = torch.empty(3, 2, 4)
-    GDN(qkv, b, a, out, name)
+    op(qkv, b, a, out, name)
     return out
 
 
-def _gdn_view(qkv, b, a, name):
+def _gdn_view(op, qkv, b, a, name):
     base = torch.zeros(6, 4)
-    GDN(qkv, b, a, base.view(3, 2, 4), name)
+    op(qkv, b, a, base.view(3, 2, 4), name)
     return base
 
 
-def _gdn_reused_buffer(qkv, b, a, name):
+def _gdn_reused_buffer(op, qkv, b, a, name):
     out = torch.zeros(3, 2, 4)
-    GDN(qkv, b, a, out, name)
-    GDN(qkv, b, a, out, name)
+    op(qkv, b, a, out, name)
+    op(qkv, b, a, out, name)
     return out
 
 
-def _gdn_alias_before(qkv, b, a, name):
+def _gdn_alias_before(op, qkv, b, a, name):
     out = torch.zeros(3, 2, 4)
     alias = out.view(6, 4)
-    GDN(qkv, b, a, out, name)
+    op(qkv, b, a, out, name)
     return alias
 
 
-def _gdn_wrong_dtype(qkv, b, a, name):
+def _gdn_wrong_dtype(op, qkv, b, a, name):
     out = torch.zeros(3, 2, 4, dtype=torch.float64)
-    GDN(qkv, b, a, out, name)
+    op(qkv, b, a, out, name)
     return out
 
 
-def _gdn_wrong_device(qkv, b, a, name):
+def _gdn_wrong_device(op, qkv, b, a, name):
     out = torch.zeros(3, 2, 4, device="meta")
-    GDN(qkv, b, a, out, name)
+    op(qkv, b, a, out, name)
     return out
 
 
+@pytest.mark.parametrize("op_name", GDN_OPS)
 @pytest.mark.parametrize(
     "body, extra, match",
     [
@@ -592,7 +608,312 @@ def _gdn_wrong_device(qkv, b, a, name):
     ],
     ids=["graph-input", "empty", "view", "reused", "alias", "dtype", "device"],
 )
-def test_import_fx_rejects_unsafe_cpu_gdn_attention(body, extra, match):
-    gm = _capture_attention(body, *extra)
+def test_import_fx_rejects_unsafe_gdn_attention(op_name, body, extra, match):
+    gm = _capture_gdn(op_name, body, *extra)
+    with pytest.raises(NotImplementedError, match=match):
+        import_fx(gm)
+
+
+def _qwen_gdn_aiter(op, qkvz, ba, unused, name):
+    out, z = torch.empty(3, 2, 4), torch.empty(3, 2, 4)
+    op(qkvz, ba, z, out, layer_name=name, use_aiter=True)
+    return out, z
+
+
+def test_import_fx_keeps_aiter_qwen_gdn_attention():
+    """With ``use_aiter`` the op writes two buffers. It is not functionalized,
+    and is rebuilt as the same call."""
+    gm = _capture_gdn("qwen_gdn_attention_core", _qwen_gdn_aiter)
+    result = import_fx(gm)
+    assert result.module.operation.verify()
+    (line,) = _gdn_lines(str(result.module))
+    assert '"torch.vllm.qwen_gdn_attention_core"' in line
+    assert line.rstrip().endswith("-> ()")
+
+    rebuilt = rebuild_fx(result.module, result.out_spec)
+    (gdn,) = rebuilt.graph.find_nodes(
+        op="call_function", target=torch.ops.vllm.qwen_gdn_attention_core.default
+    )
+    _, _, z, out, _, use_aiter = gdn.args
+    assert use_aiter is True
+    empty = torch.ops.aten.empty.memory_format
+    assert z is not out and z.target is out.target is empty
+    (output,) = rebuilt.graph.find_nodes(op="output")
+    assert tuple(output.args[0]) == (out, z)
+
+
+# --- vLLM silu_and_mul is imported in functional form. ----------------------
+
+SILU_AND_MUL = torch.ops._C.silu_and_mul
+
+
+def _capture(body, *inputs, dynamic=None):
+    """Capture ``body(*inputs)`` with Dynamo without running it."""
+    return _capture_attention(
+        lambda q, k, v, name, *args: body(*args), *inputs, dynamic=dynamic
+    )
+
+
+def _silu_empty(x):
+    out = torch.empty((x.size(0), 4), dtype=x.dtype, device=x.device)
+    SILU_AND_MUL(out, x)
+    return out
+
+
+def _silu_new_empty(x):
+    out = torch.ops.aten.new_empty.default(x, [x.size(0), 4])
+    SILU_AND_MUL(out, x)
+    return out
+
+
+@pytest.mark.parametrize("body", [_silu_empty, _silu_new_empty])
+@pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
+def test_import_fx_functionalizes_silu_and_mul(body, dynamic):
+    gm = _capture(body, torch.randn(3, 8), dynamic=dynamic)
+    result = import_fx(gm)
+    text = str(result.module)
+
+    assert result.module.operation.verify()
+    assert "_C.silu_and_mul" not in text
+    (line,) = (l for l in text.splitlines() if '"torch.kashi.silu_and_mul"' in l)
+    rows = "?" if dynamic else "3"
+    assert line.rstrip().endswith(f"-> !torch.vtensor<[{rows},4],f32>")
+    # input, size
+    _, size = _ssa_operands(line)
+    assert re.search(rf"{re.escape(size)} = torch\.prim\.ListConstruct", text)
+    assert _returned(text) == _result(line)
+    # The buffer is dead once the op returns its result.
+    assert "torch.aten.empty" not in text and "torch.aten.new_empty" not in text
+    # The input graph is untouched.
+    assert gm.graph.find_nodes(op="call_function", target=SILU_AND_MUL)
+
+
+def _silu_graph_input(x, buf):
+    SILU_AND_MUL(buf, x)
+    return buf
+
+
+def _silu_view(x):
+    base = torch.empty(12)
+    SILU_AND_MUL(base.view(3, 4), x)
+    return base
+
+
+def _silu_used_before(x):
+    out = torch.empty(3, 4)
+    alias = out.view(12)
+    SILU_AND_MUL(out, x)
+    return alias
+
+
+def _silu_wrong_dtype(x):
+    out = torch.empty(3, 4, dtype=torch.float64)
+    SILU_AND_MUL(out, x)
+    return out
+
+
+@pytest.mark.parametrize(
+    "body, extra, match",
+    [
+        (_silu_graph_input, (torch.empty(3, 4),), "not a fresh"),
+        (_silu_view, (), "not a fresh"),
+        (_silu_used_before, (), "used before the call"),
+        (_silu_wrong_dtype, (), "dtype or device"),
+    ],
+    ids=["graph-input", "view", "used-before", "dtype"],
+)
+def test_import_fx_rejects_unsafe_silu_and_mul(body, extra, match):
+    gm = _capture(body, torch.randn(3, 8), *extra)
+    with pytest.raises(NotImplementedError, match=match):
+        import_fx(gm)
+
+
+# --- vLLM mrope, which rotates its inputs in place, is imported in functional
+# form. ----------------------------------------------------------------------
+
+MROPE = torch.ops.vllm.mrope
+# head_size, rotary_dim, mrope_section (t, h, w), mrope_interleaved, is_neox_style
+MROPE_CONFIG = (8, 8, 2, 1, 1, True, True)
+
+
+def _mrope_inputs():
+    positions = torch.tensor([[0, 1, 2], [1, 2, 3], [2, 3, 4]])
+    return positions, torch.randn(3, 16), torch.randn(3, 8), torch.randn(32, 8)
+
+
+def _mrope_lines(text):
+    return [l for l in text.splitlines() if '"torch.kashi.mrope"' in l]
+
+
+def _mrope(positions, q, k, cache):
+    q, k = q * 2, k * 2
+    before = q + 1
+    q_shape, k_shape = q.shape, k.shape
+    MROPE(positions, q, k, cache, *MROPE_CONFIG)
+    return before, q.reshape(q_shape), k.reshape(k_shape)
+
+
+@pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
+def test_import_fx_functionalizes_mrope(dynamic):
+    gm = _capture(_mrope, *_mrope_inputs(), dynamic=dynamic)
+    result = import_fx(gm)
+    text = str(result.module)
+
+    assert result.module.operation.verify()
+    assert '"torch.vllm.mrope"' not in text
+    (line,) = _mrope_lines(text)
+    query, key = ("?,?", "?,?") if dynamic else ("3,16", "3,8")
+    assert line.rstrip().endswith(
+        f"-> (!torch.vtensor<[{query}],f32>, !torch.vtensor<[{key}],f32>)"
+    )
+    operands = _ssa_operands(line)
+    assert len(operands) == 11
+    results = _result(line).removesuffix(":2")
+    reshapes = [l for l in text.splitlines() if "torch.aten.reshape" in l]
+    assert [l.split("torch.aten.reshape ")[1].split(",")[0] for l in reshapes] == [
+        f"{results}#0",
+        f"{results}#1",
+    ]
+    # The read before the call still sees the unrotated query.
+    (add,) = (l for l in text.splitlines() if "torch.aten.add.Scalar" in l)
+    assert f"torch.aten.add.Scalar {operands[1]}," in add
+    # The input graph is untouched.
+    assert gm.graph.find_nodes(op="call_function", target=MROPE)
+
+
+def _mrope_unused(positions, q, k, cache):
+    MROPE(positions, q * 2, k * 2, cache, *MROPE_CONFIG)
+    return q
+
+
+def _mrope_query_only(positions, q, k, cache):
+    q = q * 2
+    MROPE(positions, q, k * 2, cache, *MROPE_CONFIG)
+    return q
+
+
+@pytest.mark.parametrize("body", [_mrope_unused, _mrope_query_only])
+def test_import_fx_keeps_mrope_with_unused_results(body):
+    text = str(import_fx(_capture(body, *_mrope_inputs())).module)
+
+    (line,) = _mrope_lines(text)
+    assert _result(line).endswith(":2")
+
+
+def _mrope_graph_input(positions, q, k, cache):
+    MROPE(positions, q, k * 2, cache, *MROPE_CONFIG)
+    return q
+
+
+def _mrope_noop_to(positions, q, k, cache):
+    q = q.to(q.dtype)
+    MROPE(positions, q, k * 2, cache, *MROPE_CONFIG)
+    return q
+
+
+def _mrope_reshaped_input(positions, q, k, cache):
+    q = q.reshape(3, 16)
+    MROPE(positions, q, k * 2, cache, *MROPE_CONFIG)
+    return q
+
+
+def _mrope_same_query_and_key(positions, q, k, cache):
+    q = q * 2
+    MROPE(positions, q, q, cache, *MROPE_CONFIG)
+    return q
+
+
+def _mrope_split(positions, q, k, cache):
+    """As in vLLM's attention without query/key norms."""
+    query, key = (q * 2).split([8, 8], dim=-1)
+    MROPE(positions, query, key, cache, *MROPE_CONFIG)
+    return query, key
+
+
+def _mrope_chunk_views(positions, q, k, cache):
+    query, key = (q * 2).chunk(2, dim=-1)
+    query, key = query.view(-1, 8), key.view(-1, 8)
+    MROPE(positions, query, key, cache, *MROPE_CONFIG)
+    return query, key
+
+
+@pytest.mark.parametrize("body", [_mrope_split, _mrope_chunk_views])
+@pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
+def test_import_fx_keeps_mrope_of_split_pieces(body, dynamic):
+    """Different pieces of one split: the call is not functionalized, and is
+    rebuilt as the same call."""
+    result = import_fx(_capture(body, *_mrope_inputs(), dynamic=dynamic))
+    text = str(result.module)
+
+    assert result.module.operation.verify()
+    assert not _mrope_lines(text)
+    (line,) = (l for l in text.splitlines() if '"torch.vllm.mrope"' in l)
+    assert line.rstrip().endswith("-> ()")
+
+    rebuilt = rebuild_fx(result.module, result.out_spec)
+    (mrope,) = rebuilt.graph.find_nodes(op="call_function", target=MROPE.default)
+    (output,) = rebuilt.graph.find_nodes(op="output")
+    assert tuple(output.args[0]) == mrope.args[1:3]
+
+
+def _mrope_same_split_piece(positions, q, k, cache):
+    piece, _ = (q * 2).split([8, 8], dim=-1)
+    query, key = piece.view(3, 8), piece.view(-1, 8)
+    MROPE(positions, query, key, cache, *MROPE_CONFIG)
+    return query, key
+
+
+def _mrope_one_split_piece(positions, q, k, cache):
+    base = q * 2
+    query, _ = base.split([8, 8], dim=-1)
+    MROPE(positions, query, k * 2, cache, *MROPE_CONFIG)
+    return query, base + 1
+
+
+def _mrope_different_splits(positions, q, k, cache):
+    base = q * 2
+    query, _ = base.split([8, 8], dim=-1)
+    _, key = base.split([8, 8], dim=-1)
+    MROPE(positions, query, key, cache, *MROPE_CONFIG)
+    return query, key
+
+
+def _mrope_base_read_after(positions, q, k, cache):
+    base = q * 2
+    MROPE(positions, base.view(3, 16), k * 2, cache, *MROPE_CONFIG)
+    return base + 1
+
+
+def _mrope_type_as_base_read_after(positions, q, k, cache):
+    base = q * 2
+    query = torch.ops.aten.type_as.default(base, base)
+    MROPE(positions, query, k * 2, cache, *MROPE_CONFIG)
+    return query, base
+
+
+def _mrope_unsafe_split_base_read_after(positions, q, k, cache):
+    base = q * 2
+    (query,) = torch.ops.aten.unsafe_split.Tensor(base, 3, 0)
+    MROPE(positions, query, k * 2, cache, *MROPE_CONFIG)
+    return query, base
+
+
+@pytest.mark.parametrize(
+    "body, match",
+    [
+        (_mrope_graph_input, "graph input"),
+        (_mrope_type_as_base_read_after, "alias"),
+        (_mrope_unsafe_split_base_read_after, "alias"),
+        (_mrope_noop_to, "graph input"),
+        (_mrope_reshaped_input, "graph input"),
+        (_mrope_same_query_and_key, "shares storage"),
+        (_mrope_same_split_piece, "shares storage"),
+        (_mrope_different_splits, "shares storage"),
+        (_mrope_one_split_piece, "alias"),
+        (_mrope_base_read_after, "alias"),
+    ],
+)
+def test_import_fx_rejects_unsafe_mrope(body, match):
+    gm = _capture(body, *_mrope_inputs())
     with pytest.raises(NotImplementedError, match=match):
         import_fx(gm)

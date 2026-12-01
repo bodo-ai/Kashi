@@ -13,16 +13,23 @@ from torch._opaque_base import OpaqueBase
 from torch.utils import _pytree as pytree
 
 from kashi import decompose
+from kashi.aliasing import check_in_place, view_sources
 
 # vLLM's attention writes its result into ``output`` and returns nothing, which
 # value-semantic MLIR cannot express. ``import_fx`` replaces it with the
 # functional ``kashi::unified_attention``, which returns the result, and
 # ``rebuild_fx`` expands that back into the vLLM op writing a fresh buffer.
-# vLLM's CPU GDN attention, which writes ``core_attn_out``, is handled the same
-# way through ``kashi::cpu_gdn_attention_core``. Its result shape cannot be
-# derived from its other operands, so the functional op takes it as ``size``.
+# vLLM's GDN attention ops, which write ``core_attn_out``, are handled the same
+# way through ``kashi`` ops of the same name. Their result shape cannot be
+# derived from their other operands, so the functional ops take it as ``size``.
+# vLLM's ``silu_and_mul``, which writes its first argument, is handled like them.
+# vLLM's ``mrope`` rotates its inputs ``query`` and ``key`` in place. The
+# functional ``kashi::mrope`` returns them, and ``rebuild_fx`` restores the
+# in-place call, without copies, after checking that nothing reads the old ones.
 _VLLM_ATTENTION = "vllm::unified_attention_with_output"
-_VLLM_CPU_GDN_ATTENTION = "vllm::cpu_gdn_attention_core"
+_GDN_OPS = frozenset({"vllm::cpu_gdn_attention_core", "vllm::qwen_gdn_attention_core"})
+_VLLM_SILU_AND_MUL = "_C::silu_and_mul"
+_VLLM_MROPE = "vllm::mrope"
 _LIB = torch.library.Library("kashi", "FRAGMENT")
 
 
@@ -44,15 +51,38 @@ def _(query, key, value, layer_name, kv_cache_dummy_dep=None):
     return torch.empty_like(query, memory_format=torch.contiguous_format)
 
 
+def _fake_gdn(mixed_qkv, b, a, size, layer_name):
+    return mixed_qkv.new_zeros(size)
+
+
+for _name in sorted(_GDN_OPS):
+    _name = _name.removeprefix("vllm::")
+    _LIB.define(
+        f"{_name}(Tensor mixed_qkv, Tensor b, Tensor a, SymInt[] size, "
+        f"{get_opaque_type_name(_LayerName)} layer_name) -> Tensor"
+    )
+    torch.library.register_fake(f"kashi::{_name}", _fake_gdn, lib=_LIB)
+
+
+_LIB.define("silu_and_mul(Tensor input, SymInt[] size) -> Tensor")
+
+
+@torch.library.register_fake("kashi::silu_and_mul", lib=_LIB)
+def _(input, size):
+    return input.new_empty(size)
+
+
 _LIB.define(
-    "cpu_gdn_attention_core(Tensor mixed_qkv, Tensor b, Tensor a, SymInt[] size, "
-    f"{get_opaque_type_name(_LayerName)} layer_name) -> Tensor"
+    "mrope(Tensor positions, Tensor query, Tensor key, Tensor cos_sin_cache, "
+    "SymInt head_size, SymInt rotary_dim, SymInt mrope_section_t, "
+    "SymInt mrope_section_h, SymInt mrope_section_w, bool mrope_interleaved, "
+    "bool is_neox_style) -> (Tensor, Tensor)"
 )
 
 
-@torch.library.register_fake("kashi::cpu_gdn_attention_core", lib=_LIB)
-def _(mixed_qkv, b, a, size, layer_name):
-    return mixed_qkv.new_zeros(size)
+@torch.library.register_fake("kashi::mrope", lib=_LIB)
+def _(positions, query, key, *args):
+    return torch.empty_like(query), torch.empty_like(key)
 
 
 @dataclass(frozen=True)
@@ -155,7 +185,8 @@ def _normalize(
 
     This function makes the minimal changes required for compatibility with FxImporter,
     including rewriting operators to their ATen equivalents and normalizing node
-    metadata. It does not perform functionalization.
+    metadata. Of the operators that write to their arguments, it functionalizes only
+    specific vLLM ones, before any decomposition.
     """
     graph = torch.fx.Graph()
     output = graph.graph_copy(gm.graph, {})
@@ -330,8 +361,12 @@ def _rewrite(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
         if isinstance(target, torch._ops.OpOverload):
             if target._schema.name == _VLLM_ATTENTION:
                 _functionalize_attention(graph, node)
-            elif target._schema.name == _VLLM_CPU_GDN_ATTENTION:
-                _functionalize_cpu_gdn_attention(graph, node)
+            elif target._schema.name in _GDN_OPS:
+                _functionalize_gdn(graph, node)
+            elif target._schema.name == _VLLM_SILU_AND_MUL:
+                _functionalize_silu_and_mul(graph, node)
+            elif target._schema.name == _VLLM_MROPE:
+                _functionalize_mrope(graph, node)
             return
         if target is operator.getitem:
             source, index = node.args
@@ -745,46 +780,140 @@ def _derived_before(base: torch.fx.Node, call: torch.fx.Node, node_order) -> set
     return found
 
 
-def _functionalize_cpu_gdn_attention(
-    graph: torch.fx.Graph, node: torch.fx.Node
-) -> None:
-    """Replace vLLM's ``cpu_gdn_attention_core`` call with equivalent functional
-    version ``kashi.cpu_gdn_attention_core`` (a dummy without implementation).
+def _fresh_buffer_size(graph, node, output, source, factories, reject):
+    """Return the size of ``output``, a buffer ``node`` writes, after checking
+    that a new buffer with ``source``'s dtype and device can replace it.
 
-    The kernel can leave all or part of ``core_attn_out`` unwritten (e.g. it
+    ``output`` must come directly from one of ``factories``, which maps each
+    accepted allocation to the index of its size argument, and have no earlier
+    use, which could write to it or create another alias.
+    """
+    if output.target not in factories:
+        names = " or ".join(
+            target._schema.name.removeprefix("aten::") for target in factories
+        )
+        reject(f"the output is not a fresh {names} buffer (it is {output.name})")
+    out, src = output.meta["val"], source.meta["val"]
+    if (out.dtype, out.device) != (src.dtype, src.device):
+        reject(f"the output and {source.name} differ in dtype or device")
+    node_order = {n: i for i, n in enumerate(graph.nodes)}
+    if any(node_order[user] < node_order[node] for user in output.users):
+        reject("the output is used before the call")
+    return output.args[factories[output.target]]
+
+
+def _functionalize_gdn(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
+    """Replace a vLLM GDN attention call (see ``_GDN_OPS``) with the functional
+    version of the same name in ``kashi`` (a dummy without implementation).
+
+    The kernel can leave all or part of its output buffer unwritten (e.g. it
     returns early during profiling), so the buffer's initial contents are
     observable. Only safe when they are known to be zeros, which ``rebuild_fx``
-    recreates: ``core_attn_out`` must come directly from ``zeros`` and have no
-    earlier use, which could write to it or create another alias.
+    recreates.
+
+    Calls with ``use_aiter``, which write a second buffer, are left unchanged:
+    the MLIR does not model their writes.
     """
 
     def reject(reason):
         raise NotImplementedError(
-            f"Cannot functionalize CPU GDN attention, {reason}: {node.format_node()}"
+            f"Cannot functionalize GDN attention, {reason}: {node.format_node()}"
         )
 
-    bound = torch.fx.operator_schemas.normalize_function(
-        node.target, node.args, node.kwargs, normalize_to_only_use_kwargs=True
-    ).kwargs
-    output, mixed_qkv = bound["core_attn_out"], bound["mixed_qkv"]
-    if output.target is not torch.ops.aten.zeros.default:
-        reject(f"core_attn_out is not a fresh zeros buffer (it is {output.name})")
-    out, qkv = output.meta["val"], mixed_qkv.meta["val"]
-    if (out.dtype, out.device) != (qkv.dtype, qkv.device):
-        reject("core_attn_out and mixed_qkv differ in dtype or device")
-    node_order = {n: i for i, n in enumerate(graph.nodes)}
-    if any(node_order[user] < node_order[node] for user in output.users):
-        reject("core_attn_out is used before the call")
-
-    (size,) = output.args
+    # The ops name their arguments differently. Only the Qwen op has use_aiter;
+    # without it, vLLM's schema still marks ``a`` as written, but it is not.
+    qkv, b, a, output, layer_name, *use_aiter = decompose.bind_arguments(node)
+    if any(use_aiter):
+        return
+    size = _fresh_buffer_size(
+        graph, node, output, qkv, {torch.ops.aten.zeros.default: 0}, reject
+    )
+    name = node.target._schema.name.removeprefix("vllm::")
     with graph.inserting_before(node):
         result = graph.call_function(
-            torch.ops.kashi.cpu_gdn_attention_core.default,
-            (mixed_qkv, bound["b"], bound["a"], size, bound["layer_name"]),
+            getattr(torch.ops.kashi, name).default, (qkv, b, a, size, layer_name)
         )
     result.meta = dict(output.meta)
     graph.erase_node(node)
     output.replace_all_uses_with(result)
+
+
+def _functionalize_silu_and_mul(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
+    """Replace vLLM's ``silu_and_mul`` call with equivalent functional version
+    ``kashi.silu_and_mul`` (a dummy without implementation).
+
+    The kernel writes its whole output buffer, so the buffer's initial contents
+    do not matter.
+    """
+
+    def reject(reason):
+        raise NotImplementedError(
+            f"Cannot functionalize silu_and_mul, {reason}: {node.format_node()}"
+        )
+
+    # The output buffer's name differs between vLLM builds.
+    output, source = decompose.bind_arguments(node)
+    factories = {
+        torch.ops.aten.empty.memory_format: 0,
+        torch.ops.aten.new_empty.default: 1,
+    }
+    size = _fresh_buffer_size(graph, node, output, source, factories, reject)
+    with graph.inserting_before(node):
+        result = graph.call_function(
+            torch.ops.kashi.silu_and_mul.default, (source, size)
+        )
+    result.meta = dict(output.meta)
+    graph.erase_node(node)
+    output.replace_all_uses_with(result)
+
+
+def _split_piece(node: torch.fx.Node) -> tuple[torch.fx.Node, int] | None:
+    """The split (or chunk) and the index of its piece that ``node`` is, or is
+    a view of, if any."""
+    while sources := view_sources(node):
+        if node.target is operator.getitem:
+            split, index = node.args
+            return (split, index) if type(index) is int and index >= 0 else None
+        (node,) = sources
+    return None
+
+
+def _functionalize_mrope(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
+    """Replace vLLM's ``mrope`` call, which rotates ``query`` and ``key`` in
+    place, with equivalent functional version ``kashi.mrope`` (a dummy without
+    implementation), which returns them.
+
+    Only safe when nothing else can observe the writes (see ``check_in_place``).
+
+    Calls whose ``query`` and ``key`` are different pieces of one split (attention
+    without query/key norms) are left unchanged: the MLIR does not model their
+    writes. The checks cannot tell that the pieces do not overlap.
+    """
+    args = decompose.bind_arguments(node)
+    mutated = args[1:3]
+    query_piece, key_piece = (_split_piece(operand) for operand in mutated)
+    if query_piece and key_piece:
+        (query_split, query_index), (key_split, key_index) = query_piece, key_piece
+        if query_split is key_split and query_index != key_index:
+            return
+    node_order = {n: i for i, n in enumerate(graph.nodes)}
+    with graph.inserting_before(node):
+        result = graph.call_function(torch.ops.kashi.mrope.default, tuple(args))
+        rotated = [
+            graph.call_function(operator.getitem, (result, i))
+            for i in range(len(mutated))
+        ]
+    result.meta = {**node.meta, "val": [old.meta["val"] for old in mutated]}
+    for old, new in zip(mutated, rotated, strict=True):
+        new.meta = dict(old.meta)
+        for user in list(old.users):
+            # The new nodes have no position; they read the old values.
+            if node_order.get(user, -1) > node_order[node]:
+                user.replace_input_with(old, new)
+    # Later nodes are not normalized yet, so a view made by one of them counts
+    # as a read. That can only reject more graphs.
+    check_in_place(graph, node, mutated, "vllm.mrope")
+    graph.erase_node(node)
 
 
 def _is_shape_list_node(value) -> bool:

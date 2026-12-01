@@ -11,6 +11,9 @@ from iree.compiler.extras.fx_importer import (
 )
 from torch.utils import _pytree as pytree
 
+from kashi import importer  # noqa: F401 (registers torch.ops.kashi)
+from kashi.aliasing import check_in_place
+
 # --- Adapter: private PyTorch APIs used for schema-driven binding. ----------
 
 
@@ -127,8 +130,16 @@ def rebuild_fx(
             qualified = ir.StringAttr(op.attributes["name"]).value
             if qualified == "torch.kashi.unified_attention":
                 results = _expand_attention(graph, op, operands)
-            elif qualified == "torch.kashi.cpu_gdn_attention_core":
-                results = _expand_cpu_gdn_attention(graph, op, operands)
+            elif qualified in (
+                "torch.kashi.cpu_gdn_attention_core",
+                "torch.kashi.qwen_gdn_attention_core",
+            ):
+                original = qualified.replace("torch.kashi.", "torch.vllm.")
+                results = _expand_gdn(graph, op, operands, original)
+            elif qualified == "torch.kashi.silu_and_mul":
+                results = _expand_silu_and_mul(graph, op, operands)
+            elif qualified == "torch.kashi.mrope":
+                results = _build_mrope(graph, op, operands)
             else:
                 results = _call(graph, op, qualified, operands, max_results=1)
         elif name == "func.call" and segment_handlers is not None:
@@ -146,6 +157,7 @@ def rebuild_fx(
         for result, value in zip(op.results, results, strict=True):
             values[result] = value
 
+    _restore_mrope(graph)
     graph.lint()
     return torch.fx.GraphModule(torch.nn.Module(), graph)
 
@@ -243,11 +255,11 @@ def _expand_attention(graph, op, operands):
     return [output]
 
 
-def _expand_cpu_gdn_attention(graph, op, operands):
-    """Expand ``kashi.cpu_gdn_attention_core`` (see ``import_fx``) back into
-    vLLM's op writing a fresh buffer, the result. The buffer must be zeroed
-    because the kernel can leave all or part of it unwritten."""
-    target = _resolve(op, "torch.vllm.cpu_gdn_attention_core")
+def _expand_gdn(graph, op, operands, name):
+    """Expand a functional GDN attention op (see ``import_fx``) back into the
+    vLLM op ``name`` writing a fresh buffer, the result. The buffer must be
+    zeroed because the kernel can leave all or part of it unwritten."""
+    target = _resolve(op, name)
     if len(op.results) != 1 or len(operands) != 5:
         raise _error(
             op,
@@ -258,6 +270,58 @@ def _expand_cpu_gdn_attention(graph, op, operands):
     output = graph.call_function(torch.ops.aten.new_zeros.default, (mixed_qkv, size))
     graph.call_function(target, (mixed_qkv, b, a, output, layer_name))
     return [output]
+
+
+def _expand_silu_and_mul(graph, op, operands):
+    """Expand ``kashi.silu_and_mul`` (see ``import_fx``) back into vLLM's op
+    writing a fresh buffer, the result."""
+    target = _resolve(op, "torch._C.silu_and_mul")
+    if len(op.results) != 1 or len(operands) != 2:
+        raise _error(
+            op,
+            f"expected 1 result and 2 operands, found {len(op.results)} "
+            f"and {len(operands)}",
+        )
+    source, size = operands
+    output = graph.call_function(torch.ops.aten.new_empty.default, (source, size))
+    graph.call_function(target, (output, source))
+    return [output]
+
+
+def _build_mrope(graph, op, operands):
+    """Build ``kashi.mrope`` (see ``import_fx``) and its two results, which
+    ``_restore_mrope`` replaces once the graph is complete."""
+    _resolve(op, "torch.vllm.mrope")
+    if len(op.results) != 2 or len(operands) != 11:
+        raise _error(
+            op,
+            f"expected 2 results and 11 operands, found {len(op.results)} "
+            f"and {len(operands)}",
+        )
+    rotated = graph.call_function(torch.ops.kashi.mrope.default, tuple(operands))
+    return [graph.call_function(operator.getitem, (rotated, i)) for i in range(2)]
+
+
+def _restore_mrope(graph):
+    """Replace each ``kashi.mrope`` with vLLM's op, which rotates ``query`` and
+    ``key`` in place. The results become those operands, without copies.
+
+    Restoring a call makes its old and new values the same nodes, so reads of
+    the old ones must be rejected first, while they are still distinct. Calls
+    are restored in graph order: if one rotates the results of another, its
+    check also finds later reads of those results.
+    """
+    for node in graph.find_nodes(
+        op="call_function", target=torch.ops.kashi.mrope.default
+    ):
+        mutated = node.args[1:3]
+        check_in_place(graph, node, mutated, "vllm.mrope")
+        with graph.inserting_before(node):
+            graph.call_function(torch.ops.vllm.mrope.default, node.args)
+        for result in list(node.users):
+            result.replace_all_uses_with(mutated[result.args[1]])
+            graph.erase_node(result)
+        graph.erase_node(node)
 
 
 def _output(op, operands, out_spec):
