@@ -305,6 +305,9 @@ modified executable lines must be covered across `python/src/kashi/`,
 `python/src/kashi/iree_cuda.py` and `python/src/kashi/iree_runtime.py` from this
 gate; both files remain visible in the full coverage report and require CUDA
 tests for execution coverage. The summary names any excluded changed files.
+Linux CPU CI sets `TRITON_INTERPRET=1` to exercise Triton-launch reconstruction
+and checks reduced-precision sigmoid lowering with IREE's LLVM CPU backend;
+neither replaces the CUDA execution tests.
 All other changed source files must have coverage data. Lines are compared
 against the PR base; test-only changes do not affect the percentage. Push runs
 report coverage without enforcing it.

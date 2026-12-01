@@ -110,6 +110,18 @@ def test_empty_like_preserves_allocation_properties(kwargs):
     assert actual.untyped_storage().data_ptr() != value.untyped_storage().data_ptr()
 
 
+def test_empty_like_rejects_requires_grad_instead_of_dropping_it():
+    """The ATen allocation cannot silently discard a requested gradient."""
+    graph = torch.fx.Graph()
+    source = graph.placeholder("source")
+    graph.output(
+        graph.call_function(torch.empty_like, (source,), {"requires_grad": True})
+    )
+    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+    with pytest.raises(NotImplementedError, match="requires_grad"):
+        import_fx(gm)
+
+
 def test_flatten_method_preserves_values_and_shape():
     graph = torch.fx.Graph()
     source = graph.placeholder("source")
@@ -241,6 +253,23 @@ def test_arange_round_trip_preserves_factory_overloads(args):
     graph.output(graph.call_function(torch.arange, args, {"dtype": torch.int32}))
     _, rebuilt = round_trip(graph)
     torch.testing.assert_close(rebuilt(), torch.arange(*args, dtype=torch.int32))
+
+
+@pytest.mark.parametrize("kind", ["out", "requires_grad"])
+def test_arange_rejects_unsupported_effects(kind):
+    """An out write or requested autograd must never be silently discarded."""
+    graph = torch.fx.Graph()
+    if kind == "out":
+        output = graph.placeholder("output")
+        result = graph.call_function(torch.arange, (5,), {"out": output})
+    else:
+        result = graph.call_function(
+            torch.arange, (5,), {"dtype": torch.float32, "requires_grad": True}
+        )
+    graph.output(result)
+    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+    with pytest.raises(NotImplementedError, match="Unsupported arange"):
+        import_fx(gm)
 
 
 def test_integer_tensor_index_remains_a_view():
