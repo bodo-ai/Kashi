@@ -5,6 +5,7 @@ import os
 import backend_spy
 import gpu_test_utils
 import pytest
+import torch
 from backend_spy import VLLM_BACKEND, VLLM_SPY
 from vllm_test_utils import (
     QWEN_MAX_TOKENS,
@@ -12,9 +13,6 @@ from vllm_test_utils import (
     assert_outputs_match,
     generate_qwen,
 )
-
-torch = pytest.importorskip("torch")
-pytest.importorskip("vllm")
 
 pytestmark = pytest.mark.integration
 _CHILD = "KASHI_QWEN3_IREE_TEST_CHILD"
