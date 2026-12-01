@@ -99,6 +99,8 @@ The default Pixi environment selects a locked platform based on the host. GPU va
 
 All variants use vLLM 0.33.0 and IREE compiler/runtime 3.14.0. Python 3.12 and the shared Linux glibc requirement avoid a [Pixi lock validation bug](https://github.com/prefix-dev/pixi/issues/7040) with differing rich-platform wheel tags. ROCm uses PyTorch 2.13 to match its upstream vLLM wheel. Pixi detects AMD GPU presence but does not check ROCm driver compatibility or guarantee that the wheel supports the detected GPU; consult the [vLLM GPU requirements](https://docs.vllm.ai/en/v0.33.0/getting_started/installation/gpu/). Upstream macOS CPU support in vLLM is experimental.
 
+On ROCm, vLLM also loads FlyDSL, whose MLIR Python bindings conflict with IREE's. Importing `kashi` makes later `iree.compiler` imports use a compatible copy of IREE's bindings, cached in `~/.cache/kashi/iree-libs` (or `$XDG_CACHE_HOME/kashi/iree-libs`). Import `kashi` before `iree.compiler`; if FlyDSL is installed, the opposite order raises an `ImportError`.
+
 Use `pixi info` to inspect the selected platform. To select a specific compatible variant, pass `--platform`, for example `pixi run --locked --platform linux-64-cpu test-python`.
 
 ## Formatting and linting
