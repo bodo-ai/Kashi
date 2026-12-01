@@ -127,6 +127,8 @@ def rebuild_fx(
             qualified = ir.StringAttr(op.attributes["name"]).value
             if qualified == "torch.kashi.unified_attention":
                 results = _expand_attention(graph, op, operands)
+            elif qualified == "torch.kashi.cpu_gdn_attention_core":
+                results = _expand_cpu_gdn_attention(graph, op, operands)
             else:
                 results = _call(graph, op, qualified, operands, max_results=1)
         elif name == "func.call" and segment_handlers is not None:
@@ -238,6 +240,23 @@ def _expand_attention(graph, op, operands):
     graph.call_function(
         target, (query, key, value, output, layer_name), {"kv_cache_dummy_dep": dep}
     )
+    return [output]
+
+
+def _expand_cpu_gdn_attention(graph, op, operands):
+    """Expand ``kashi.cpu_gdn_attention_core`` (see ``import_fx``) back into
+    vLLM's op writing a fresh buffer, the result. The buffer must be zeroed
+    because the kernel can leave all or part of it unwritten."""
+    target = _resolve(op, "torch.vllm.cpu_gdn_attention_core")
+    if len(op.results) != 1 or len(operands) != 5:
+        raise _error(
+            op,
+            f"expected 1 result and 5 operands, found {len(op.results)} "
+            f"and {len(operands)}",
+        )
+    mixed_qkv, b, a, size, layer_name = operands
+    output = graph.call_function(torch.ops.aten.new_zeros.default, (mixed_qkv, size))
+    graph.call_function(target, (mixed_qkv, b, a, output, layer_name))
     return [output]
 
 

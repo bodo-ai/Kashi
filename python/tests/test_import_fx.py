@@ -7,6 +7,11 @@ import vllm.model_executor.layers.attention.attention  # noqa: F401 (torch.ops.v
 from kashi.importer import import_fx
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.utils import _pytree as pytree
+from vllm.model_executor.layers.mamba.ops.cpu.gdn_attention import (
+    register_cpu_gdn_attention_ops,
+)
+
+register_cpu_gdn_attention_ops()
 
 
 @pytest.mark.parametrize(
@@ -287,7 +292,7 @@ class _StopCapture(Exception):
     pass
 
 
-def _capture_attention(body, *extra):
+def _capture_attention(body, *extra, dynamic=None):
     """Capture ``body(q, k, v, layer_name, *extra)`` with Dynamo without running
     it: real vLLM attention needs vLLM's forward context."""
     from vllm.utils.torch_utils import LayerName
@@ -309,7 +314,9 @@ def _capture_attention(body, *extra):
     torch._dynamo.reset()
     q, k, v = (torch.randn(3, 2, 4) for _ in range(3))
     with pytest.raises(Exception, match="_StopCapture"):
-        torch.compile(Model(), backend=backend, fullgraph=True)(q, k, v, *extra)
+        torch.compile(Model(), backend=backend, fullgraph=True, dynamic=dynamic)(
+            q, k, v, *extra
+        )
     (gm,) = graphs
     return gm
 
@@ -458,6 +465,134 @@ def _scaled(q, k, v, name):
     ids=["graph-input", "chunk", "aliased-base", "shape", "strided", "scaled"],
 )
 def test_import_fx_rejects_unsafe_attention(body, extra, match):
+    gm = _capture_attention(body, *extra)
+    with pytest.raises(NotImplementedError, match=match):
+        import_fx(gm)
+
+
+# --- vLLM CPU GDN attention is imported in functional form. -----------------
+
+GDN = torch.ops.vllm.cpu_gdn_attention_core
+
+
+def _gdn_lines(text):
+    return [l for l in text.splitlines() if "cpu_gdn_attention_core" in l]
+
+
+def _gdn(qkv, b, a, name):
+    out = torch.zeros((qkv.size(0), 2, 5), dtype=qkv.dtype, device=qkv.device)
+    GDN(qkv, b, a, out, name)
+    return out.view(-1, 10)
+
+
+@pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
+def test_import_fx_functionalizes_cpu_gdn_attention(dynamic):
+    gm = _capture_attention(_gdn, dynamic=dynamic)
+    result = import_fx(gm)
+    text = str(result.module)
+
+    assert result.module.operation.verify()
+    (line,) = _gdn_lines(text)
+    assert '"torch.kashi.cpu_gdn_attention_core"' in line
+    rows = "?" if dynamic else "3"
+    assert line.rstrip().endswith(f"-> !torch.vtensor<[{rows},2,5],f32>")
+    # mixed_qkv, b, a, size, layer_name
+    size = _ssa_operands(line)[3]
+    assert len(_ssa_operands(line)) == 5
+    assert re.search(rf"{re.escape(size)} = torch\.prim\.ListConstruct", text)
+    assert re.search(rf"torch\.aten\.view {re.escape(_result(line))},", text)
+    # The zeros that fed core_attn_out are dead once the op returns its result.
+    assert "torch.aten.zeros" not in text
+    # The input graph is untouched.
+    assert gm.graph.find_nodes(op="call_function", target=GDN)
+
+
+def _two_gdn_layers(qkv, b, a, name):
+    first = torch.zeros(3, 2, 4)
+    GDN(qkv, b, a, first, name)
+    second = torch.zeros(3, 2, 4)
+    GDN(first, b, a, second, name)
+    return second
+
+
+def test_import_fx_functionalizes_each_cpu_gdn_call():
+    text = str(import_fx(_capture_attention(_two_gdn_layers)).module)
+
+    first, second = _gdn_lines(text)
+    assert _ssa_operands(second)[0] == _result(first)
+    assert _returned(text) == _result(second)
+
+
+def _unused_gdn(qkv, b, a, name):
+    GDN(qkv, b, a, torch.zeros(3, 2, 4), name)
+    return qkv
+
+
+def test_import_fx_keeps_unused_cpu_gdn_call():
+    text = str(import_fx(_capture_attention(_unused_gdn)).module)
+
+    # The op also updates the layer's recurrent state.
+    (line,) = _gdn_lines(text)
+    assert '"torch.kashi.cpu_gdn_attention_core"' in line
+
+
+def _gdn_graph_input(qkv, b, a, name, buf):
+    GDN(qkv, b, a, buf, name)
+    return buf
+
+
+def _gdn_empty(qkv, b, a, name):
+    out = torch.empty(3, 2, 4)
+    GDN(qkv, b, a, out, name)
+    return out
+
+
+def _gdn_view(qkv, b, a, name):
+    base = torch.zeros(6, 4)
+    GDN(qkv, b, a, base.view(3, 2, 4), name)
+    return base
+
+
+def _gdn_reused_buffer(qkv, b, a, name):
+    out = torch.zeros(3, 2, 4)
+    GDN(qkv, b, a, out, name)
+    GDN(qkv, b, a, out, name)
+    return out
+
+
+def _gdn_alias_before(qkv, b, a, name):
+    out = torch.zeros(3, 2, 4)
+    alias = out.view(6, 4)
+    GDN(qkv, b, a, out, name)
+    return alias
+
+
+def _gdn_wrong_dtype(qkv, b, a, name):
+    out = torch.zeros(3, 2, 4, dtype=torch.float64)
+    GDN(qkv, b, a, out, name)
+    return out
+
+
+def _gdn_wrong_device(qkv, b, a, name):
+    out = torch.zeros(3, 2, 4, device="meta")
+    GDN(qkv, b, a, out, name)
+    return out
+
+
+@pytest.mark.parametrize(
+    "body, extra, match",
+    [
+        (_gdn_graph_input, (torch.zeros(3, 2, 4),), "not a fresh zeros"),
+        (_gdn_empty, (), "not a fresh zeros"),
+        (_gdn_view, (), "not a fresh zeros"),
+        (_gdn_reused_buffer, (), "not a fresh zeros"),
+        (_gdn_alias_before, (), "used before the call"),
+        (_gdn_wrong_dtype, (), "dtype or device"),
+        (_gdn_wrong_device, (), "dtype or device"),
+    ],
+    ids=["graph-input", "empty", "view", "reused", "alias", "dtype", "device"],
+)
+def test_import_fx_rejects_unsafe_cpu_gdn_attention(body, extra, match):
     gm = _capture_attention(body, *extra)
     with pytest.raises(NotImplementedError, match=match):
         import_fx(gm)

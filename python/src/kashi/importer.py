@@ -18,7 +18,11 @@ from kashi import decompose
 # value-semantic MLIR cannot express. ``import_fx`` replaces it with the
 # functional ``kashi::unified_attention``, which returns the result, and
 # ``rebuild_fx`` expands that back into the vLLM op writing a fresh buffer.
+# vLLM's CPU GDN attention, which writes ``core_attn_out``, is handled the same
+# way through ``kashi::cpu_gdn_attention_core``. Its result shape cannot be
+# derived from its other operands, so the functional op takes it as ``size``.
 _VLLM_ATTENTION = "vllm::unified_attention_with_output"
+_VLLM_CPU_GDN_ATTENTION = "vllm::cpu_gdn_attention_core"
 _LIB = torch.library.Library("kashi", "FRAGMENT")
 
 
@@ -38,6 +42,17 @@ _LIB.define(
 @torch.library.register_fake("kashi::unified_attention", lib=_LIB)
 def _(query, key, value, layer_name, kv_cache_dummy_dep=None):
     return torch.empty_like(query, memory_format=torch.contiguous_format)
+
+
+_LIB.define(
+    "cpu_gdn_attention_core(Tensor mixed_qkv, Tensor b, Tensor a, SymInt[] size, "
+    f"{get_opaque_type_name(_LayerName)} layer_name) -> Tensor"
+)
+
+
+@torch.library.register_fake("kashi::cpu_gdn_attention_core", lib=_LIB)
+def _(mixed_qkv, b, a, size, layer_name):
+    return mixed_qkv.new_zeros(size)
 
 
 @dataclass(frozen=True)
@@ -315,6 +330,8 @@ def _rewrite(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
         if isinstance(target, torch._ops.OpOverload):
             if target._schema.name == _VLLM_ATTENTION:
                 _functionalize_attention(graph, node)
+            elif target._schema.name == _VLLM_CPU_GDN_ATTENTION:
+                _functionalize_cpu_gdn_attention(graph, node)
             return
         if target is operator.getitem:
             source, index = node.args
@@ -726,6 +743,48 @@ def _derived_before(base: torch.fx.Node, call: torch.fx.Node, node_order) -> set
                 found.add(user)
                 stack.append(user)
     return found
+
+
+def _functionalize_cpu_gdn_attention(
+    graph: torch.fx.Graph, node: torch.fx.Node
+) -> None:
+    """Replace vLLM's ``cpu_gdn_attention_core`` call with equivalent functional
+    version ``kashi.cpu_gdn_attention_core`` (a dummy without implementation).
+
+    The kernel can leave all or part of ``core_attn_out`` unwritten (e.g. it
+    returns early during profiling), so the buffer's initial contents are
+    observable. Only safe when they are known to be zeros, which ``rebuild_fx``
+    recreates: ``core_attn_out`` must come directly from ``zeros`` and have no
+    earlier use, which could write to it or create another alias.
+    """
+
+    def reject(reason):
+        raise NotImplementedError(
+            f"Cannot functionalize CPU GDN attention, {reason}: {node.format_node()}"
+        )
+
+    bound = torch.fx.operator_schemas.normalize_function(
+        node.target, node.args, node.kwargs, normalize_to_only_use_kwargs=True
+    ).kwargs
+    output, mixed_qkv = bound["core_attn_out"], bound["mixed_qkv"]
+    if output.target is not torch.ops.aten.zeros.default:
+        reject(f"core_attn_out is not a fresh zeros buffer (it is {output.name})")
+    out, qkv = output.meta["val"], mixed_qkv.meta["val"]
+    if (out.dtype, out.device) != (qkv.dtype, qkv.device):
+        reject("core_attn_out and mixed_qkv differ in dtype or device")
+    node_order = {n: i for i, n in enumerate(graph.nodes)}
+    if any(node_order[user] < node_order[node] for user in output.users):
+        reject("core_attn_out is used before the call")
+
+    (size,) = output.args
+    with graph.inserting_before(node):
+        result = graph.call_function(
+            torch.ops.kashi.cpu_gdn_attention_core.default,
+            (mixed_qkv, bound["b"], bound["a"], size, bound["layer_name"]),
+        )
+    result.meta = dict(output.meta)
+    graph.erase_node(node)
+    output.replace_all_uses_with(result)
 
 
 def _is_shape_list_node(value) -> bool:
