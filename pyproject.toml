@@ -93,6 +93,8 @@ lint = { depends-on = ["check-format-python", "lint-python", "check-format-cpp",
 
 [tool.coverage.run]
 data_file = "build/coverage/.coverage"
+# Some tests (e.g. test_iree_libs.py) need a fresh interpreter; measure those too.
+patch = ["subprocess"]
 
 [tool.pixi.feature.cpp-coverage]
 platforms = ["linux-64-cpu"]
