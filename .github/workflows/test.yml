@@ -92,8 +92,9 @@ jobs:
           # vLLM's Triton CPU sampler can SIGILL on Zen2 GitHub runners.
           # Interpret Triton while retaining the real vLLM parity tests.
           TRITON_INTERPRET: "1"
+          COVERAGE_FILE: build/coverage/python.cpu
         # Show where an unusually slow test is blocked without aborting it.
-        run: pixi run --locked coverage-python -vv -o faulthandler_timeout=1000
+        run: pixi run --locked test-python --cov --cov-report= -vv -o faulthandler_timeout=1000
       - name: Reclaim editable build space before native coverage
         if: runner.os == 'Linux'
         # Python coverage is complete; native coverage builds its own test binary.
@@ -106,47 +107,17 @@ jobs:
       - name: Native tests with coverage
         if: runner.os == 'Linux'
         run: pixi run --locked --no-install -e cpp-coverage coverage-cpp
-      - name: Require more than 90% changed-line coverage
-        if: runner.os == 'Linux' && github.event_name == 'pull_request'
-        shell: bash
-        env:
-          DIFF_BASE: ${{ github.event.pull_request.base.sha }}
-        run: python3 scripts/check_diff_coverage.py --exclude-gpu "$DIFF_BASE" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Summarize coverage
-        if: ${{ !cancelled() && runner.os == 'Linux' && steps.pixi.outcome == 'success' }}
-        run: |
-          python3 - >> "$GITHUB_STEP_SUMMARY" <<'PY'
-          from pathlib import Path
-          from xml.etree import ElementTree
-
-          reports = Path('build/coverage')
-          print('## Python coverage\n')
-          xml = reports / 'python.xml'
-          if not xml.is_file():
-              print('No Python coverage report was generated.')
-          elif ElementTree.parse(xml).getroot().get('lines-valid') == '0':
-              print('No executable Python statements to measure.')
-          else:
-              print((reports / 'python.md').read_text())
-
-          print('\n## C++ coverage\n')
-          native = reports / 'cpp.txt'
-          if native.is_file():
-              print('```text\n' + native.read_text() + '```')
-          else:
-              print('No C++ coverage report was generated.')
-          PY
-      - name: Upload coverage reports
-        if: ${{ !cancelled() && runner.os == 'Linux' && steps.pixi.outcome == 'success' }}
+      - name: Upload Linux coverage data
+        if: runner.os == 'Linux'
         uses: actions/upload-artifact@v4
         with:
-          name: coverage-reports
+          name: linux-coverage-data
           path: |
-            build/coverage/python.xml
+            build/coverage/python.cpu
             build/coverage/cpp.txt
             build/coverage/cpp.json
             build/coverage/cpp.lcov
-          if-no-files-found: warn
+          if-no-files-found: error
 
   pantheonsim:
     name: PantheonSim CUDA (H100)
@@ -179,12 +150,20 @@ jobs:
           run-install: false
       - name: Install locked CUDA environment
         run: pixi install --locked --platform linux-64-cuda
-      - name: Python CUDA tests
+      - name: Python CUDA tests with coverage
+        env:
+          COVERAGE_FILE: build/coverage/python.cuda
         run: |
           # The CUDA wheel otherwise loads its bundled cudart before the shim.
           pixi run --locked --no-install vgpu run env \
             LD_PRELOAD="$VGPU_SHIM_DIR/libcudart.so.13" \
-            python -m pytest -q -m cuda python/tests/test_iree_cuda.py
+            python -m pytest -q -m cuda --cov --cov-report= python/tests/test_iree_cuda.py
+      - name: Upload CUDA coverage data
+        uses: actions/upload-artifact@v4
+        with:
+          name: cuda-coverage-data
+          path: build/coverage/python.cuda
+          if-no-files-found: error
 
   pantheonsim-rocm:
     name: PantheonSim ROCm (MI300X)
@@ -196,3 +175,55 @@ jobs:
     steps:
       - name: Check MI300X profile
         run: vgpu info --gpu "$VGPU_GPU"
+
+  coverage:
+    name: Changed-line coverage
+    needs: [test, pantheonsim]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          pixi-version: v0.82.0
+          run-install: false
+      - name: Install coverage tool
+        run: pixi install --locked --platform linux-64-cpu --only coverage
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-coverage-data
+          path: build/coverage
+      - uses: actions/download-artifact@v4
+        with:
+          name: cuda-coverage-data
+          path: build/coverage
+      - name: Combine Python coverage and summarize
+        run: |
+          pixi run --locked --no-install coverage combine build/coverage/python.cpu build/coverage/python.cuda
+          pixi run --locked --no-install coverage xml -o build/coverage/python.xml
+          pixi run --locked --no-install coverage report --format=markdown > build/coverage/python.md
+          {
+            printf '## Python coverage (CPU + CUDA)\n\n'
+            cat build/coverage/python.md
+            printf '\n## C++ coverage\n\n```text\n'
+            cat build/coverage/cpp.txt
+            printf '\n```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Require more than 90% changed-line coverage
+        shell: bash
+        env:
+          DIFF_BASE: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/check_diff_coverage.py "$DIFF_BASE" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload coverage reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-reports
+          path: |
+            build/coverage/python.xml
+            build/coverage/cpp.txt
+            build/coverage/cpp.json
+            build/coverage/cpp.lcov
+          if-no-files-found: warn

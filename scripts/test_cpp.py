@@ -58,11 +58,15 @@ def report_coverage(profile_dir: Path, build_dir: Path) -> None:
     print(summary, end="")
     (REPORT_DIR / "cpp.txt").write_text(summary)
     (REPORT_DIR / "cpp.json").write_text(exported)
-    (REPORT_DIR / "cpp.lcov").write_bytes(
-        subprocess.check_output(
-            ["llvm-cov", "export", "--format=lcov", *args], cwd=ROOT
-        )
+    lcov = subprocess.check_output(
+        ["llvm-cov", "export", "--format=lcov", *args], cwd=ROOT
     )
+    source_prefix = b"SF:" + os.fsencode(ROOT) + os.fsencode(os.sep)
+    with (REPORT_DIR / "cpp.lcov").open("wb") as report:
+        for line in lcov.splitlines(keepends=True):
+            if line.startswith(source_prefix):
+                line = b"SF:" + line[len(source_prefix) :]
+            report.write(line)
 
 
 def main() -> int:
