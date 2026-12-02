@@ -24,6 +24,7 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Diagnostics.h"
 #include "llvm/Support/JSON.h"
+#include "llvm/Support/Program.h"
 
 namespace {
 namespace fs = std::filesystem;
@@ -419,6 +420,27 @@ TEST_CASE("Compiler errors identify an unwritable diagnostic log") {
 #endif
 
 #ifdef KASHI_TEST_CUDA_CODEGEN
+TEST_CASE("Kashi GPU smoke", "[cuda][pantheonsim]") {
+  Artifacts artifacts;
+  // The pinned IREE compiler has no sm_90 target; H100 executes sm_80 PTX.
+  try {
+    kashi::compileIree(fixture,
+                       {artifacts.directory, IreeBackend::CUDA, "sm_80"});
+  } catch (const std::runtime_error &error) {
+    FAIL(error.what() << '\n' << artifacts.read("iree-compile.log"));
+  }
+  REQUIRE(fs::file_size(artifacts.directory / "module.vmfb") > 0);
+
+  auto runner = llvm::sys::findProgramByName("iree-run-module");
+  REQUIRE(static_cast<bool>(runner));
+  const auto module =
+      "--module=" + (artifacts.directory / "module.vmfb").string();
+  REQUIRE(llvm::sys::ExecuteAndWait(
+              *runner,
+              {*runner, module, "--device=cuda", "--function=segment_0",
+               "--input=1024xf32=2", "--expected_output=1024xf32=-2"}) == 0);
+}
+
 // Colliding local names must link to distinct entries.
 TEST_CASE("CUDA checkpoints preserve colliding Flow export identities") {
   Artifacts split;

@@ -204,6 +204,8 @@ def _compare(model_dir, compilation_config, *, expect_fp8, rtol=1e-4, gpu_device
     )
 
 
+@pytest.mark.cuda
+@pytest.mark.usefixtures("require_cuda")
 @pytest.mark.parametrize(
     "reduced_precision", [False, True], ids=["fp32-accum", "default-bf16"]
 )
