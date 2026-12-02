@@ -24,3 +24,4 @@ Register Python markers and use strict marker validation. CPU test and coverage 
 - Use separate Linux GitHub Actions jobs for H100 and MI300X with the same digest-pinned [PantheonSim image](https://github.com/pantheongpu/pantheonsim/blob/main/docs/docker.md). Do not pass GPU devices into the container.
 - The H100 job runs the CUDA cases in `python/tests/test_iree_cuda.py` under `vgpu run` and uses the simulator's shared CUDA runtime. The MI300X job checks the profile only until Kashi's ROCm backend is available.
 - Existing CPU test, coverage, and mutation jobs keep their CPU selections. Production dependency locks remain unchanged.
+- Combine Linux CPU and H100 Python line and branch coverage before applying the changed-line gate. Include GPU execution code in the gate; use the Linux native report for C++.

@@ -70,7 +70,7 @@ tabulate = "*"
 
 [tool.pixi.tasks]
 test-python = "python -m pytest -m 'not cuda and not rocm'"
-coverage-python = "python -m pytest -m 'not cuda and not rocm' --cov=kashi --cov-branch --cov-report=term-missing --cov-report=xml:build/coverage/python.xml --cov-report=markdown:build/coverage/python.md"
+coverage-python = "python -m pytest -m 'not cuda and not rocm' --cov --cov-report=term-missing --cov-report=xml:build/coverage/python.xml --cov-report=markdown:build/coverage/python.md"
 test-cpp = "python scripts/test_cpp.py"
 test-mutation = "python scripts/test_mutation.py"
 format-python = "ruff format python scripts"
@@ -94,6 +94,9 @@ cmake --build "$build_dir"'
 lint = { depends-on = ["check-format-python", "lint-python", "check-format-cpp", "lint-cpp"] }
 
 [tool.coverage.run]
+branch = true
+relative_files = true
+source = ["python/src/kashi"]
 data_file = "build/coverage/.coverage"
 
 [tool.pixi.feature.cpp-coverage]

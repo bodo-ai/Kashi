@@ -299,26 +299,22 @@ leave room for the separate native build.
 
 Reports are written to `build/coverage/`: `python.xml` and `python.md` for
 Python, `cpp.txt` and (when coverage is available) `cpp.json` and `cpp.lcov` for C++. GitHub
-Actions posts a summary and uploads the machine-readable reports and native
-summary as `coverage-reports`. On pull requests, more than 90% of added or
-modified executable lines must be covered across `python/src/kashi/`,
-`cpp/lib/`, and `cpp/include/`. Linux CPU-only CI explicitly excludes
-`python/src/kashi/iree_cuda.py` and `python/src/kashi/iree_runtime.py` from this
-gate; both files remain visible in the full coverage report and require CUDA
-tests for execution coverage. The summary names any excluded changed files.
+Actions combines Linux CPU and PantheonSim CUDA Python line and branch coverage,
+then uploads the merged Python XML and native reports as `coverage-reports`.
+On pull requests, more than 90% of added or modified executable lines must be
+covered across `python/src/kashi/`, `cpp/lib/`, and `cpp/include/`, including
+GPU execution code.
 Linux CPU CI sets `TRITON_INTERPRET=1` to exercise Triton-launch reconstruction
 and checks reduced-precision sigmoid lowering with IREE's LLVM CPU backend;
 neither replaces the CUDA execution tests.
-All other changed source files must have coverage data. Lines are compared
-against the PR base; test-only changes do not affect the percentage. Push runs
-report coverage without enforcing it.
+Lines are compared against the PR base; test-only changes do not affect the
+percentage.
 Missing coverage data fails the check for changed C++ translation units and
 Python files. With a native report present, headers without LLVM line records
 contribute no executable lines.
 
-For a local GPU-inclusive changed-line check, run the coverage tasks above,
-then run `python scripts/check_diff_coverage.py <base-commit>` without
-`--exclude-gpu`.
+To check local reports against a base commit, run
+`python scripts/check_diff_coverage.py <base-commit>`.
 
 
 ## Native mutation testing
