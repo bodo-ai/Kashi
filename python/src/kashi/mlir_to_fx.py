@@ -302,19 +302,37 @@ def _build_mrope(graph, op, operands):
     return [graph.call_function(operator.getitem, (rotated, i)) for i in range(2)]
 
 
-def _mrope_writes(node):
-    """``vllm.mrope`` for ``kashi.mrope``, and the operands it writes."""
-    return torch.ops.vllm.mrope.default, node.args, node.args[1:3]
+def _mrope_writes(graph, node):
+    """``vllm.mrope`` for ``kashi.mrope``: the in-place call, its arguments,
+    the values of the results, and the operands it writes."""
+    written = list(node.args[1:3])
+    return torch.ops.vllm.mrope.default, node.args, written, written
 
 
-def _triton_writes(node):
-    """``kashi.triton_launch`` for ``kashi.triton_launch_functional``, and the
-    operands it writes."""
-    tensors, integers, template, written = node.args
+def _triton_writes(graph, node):
+    """``kashi.triton_launch`` for ``kashi.triton_launch_functional``. The
+    buffers the functional op allocates are allocated before ``node``."""
+    tensors, integers, sizes, template, allocations, written = node.args
+
+    def allocate(size, dtype, device, zero):
+        factory = (
+            torch.ops.aten.zeros.default if zero else torch.ops.aten.empty.memory_format
+        )
+        return graph.call_function(factory, (size,), {"dtype": dtype, "device": device})
+
+    with graph.inserting_before(node):
+        launch_tensors = triton.insert_allocations(
+            tensors, sizes, allocations, allocate
+        )
     return (
         torch.ops.kashi.triton_launch.default,
-        (tensors, integers, template),
-        [tensors[index] for index in written],
+        (launch_tensors, integers, template),
+        [launch_tensors[index] for index in written],
+        [
+            launch_tensors[index]
+            for index in written
+            if launch_tensors[index] in tensors
+        ],
     )
 
 
@@ -353,8 +371,8 @@ def _restore_in_place(graph):
         if node.op != "call_function" or node.target not in _IN_PLACE:
             continue
         tag, writes = _IN_PLACE[node.target]
-        target, args, mutated = writes(node)
-        check_in_place(graph, node, mutated, tag)
+        target, args, results, written_operands = writes(graph, node)
+        check_in_place(graph, node, written_operands, tag)
         with graph.inserting_before(node):
             graph.call_function(target, args)
         for result in list(node.users):
@@ -362,7 +380,7 @@ def _restore_in_place(graph):
                 raise NotImplementedError(
                     f"{tag} result is used whole by {result.format_node()}"
                 )
-            result.replace_all_uses_with(mutated[result.args[1]])
+            result.replace_all_uses_with(results[result.args[1]])
             graph.erase_node(result)
         graph.erase_node(node)
 

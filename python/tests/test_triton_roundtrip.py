@@ -116,7 +116,8 @@ def _fresh_output_graph(*, alias_read=False):
     x = graph.placeholder("x")
     source = graph.call_function(torch.ops.aten.mul.Tensor, (x, 1))
     output = graph.call_function(torch.ops.aten.empty_like.default, (x,))
-    view = graph.call_function(torch.ops.aten.view.default, (output, [-1]))
+    if alias_read:
+        view = graph.call_function(torch.ops.aten.view.default, (output, [-1]))
     count = graph.call_function(torch.ops.aten.sym_size.int, (x, 0))
     _add_one_launch(graph, source, output, count)
     result = graph.call_function(torch.ops.aten.sigmoid.default, (output,))
@@ -137,14 +138,17 @@ def test_triton_launch_writing_fresh_buffer_is_functional(monkeypatch, precise):
     assert '"torch.kashi.triton_launch_functional"' in mlir
     assert '"torch.kashi.triton_launch"' not in mlir
     assert "-> ()" not in mlir
+    # The functional op allocates the buffer.
+    assert "empty" not in mlir
     assert call_targets(
         rebuilt,
         {
             torch.ops.kashi.triton_launch.default,
             torch.ops.kashi.triton_launch_functional.default,
             torch.ops.aten.clone.default,
+            torch.ops.aten.empty.memory_format,
         },
-    ) == [torch.ops.kashi.triton_launch.default]
+    ) == [torch.ops.aten.empty.memory_format, torch.ops.kashi.triton_launch.default]
     for size in (47, 85):
         x = torch.linspace(-2, 2, size)
         torch.testing.assert_close(rebuilt(x), torch.sigmoid(x + 1))
@@ -181,6 +185,82 @@ def test_triton_launch_writing_graph_input_is_unchanged():
 
     assert '"torch.kashi.triton_launch"' in mlir
     assert "triton_launch_functional" not in mlir
+
+
+def _buffer_graph(make_buffer):
+    """``x + 1`` written by a launch over the first ``valid.numel()`` elements
+    into the buffer ``make_buffer(graph, x, size)`` returns, where ``size`` is
+    ``x``'s."""
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    valid = graph.placeholder("valid")
+    size = graph.call_function(torch.ops.aten.sym_size.int, (x, 0))
+    count = graph.call_function(torch.ops.aten.sym_size.int, (valid, 0))
+    output = make_buffer(graph, x, size)
+    _add_one_launch(graph, x, output, count)
+    graph.output(output)
+    return graph
+
+
+@requires_interpreter
+def test_triton_launch_allocates_zeros_buffer(monkeypatch):
+    """The part of a ``zeros`` buffer the kernel does not write stays zero."""
+    monkeypatch.setattr(kashi_triton, "_written_tensors", lambda node, _: [1])
+
+    def zeros(graph, x, size):
+        return graph.call_function(
+            torch.ops.aten.zeros.default, ([size],), {"dtype": torch.float32}
+        )
+
+    mlir, rebuilt = _import(_buffer_graph(zeros), torch.zeros(47), torch.zeros(20))
+
+    assert "torch.aten.zeros" not in mlir
+    for size, count in ((47, 20), (86, 43)):
+        x = torch.linspace(1, 2, size)
+        expected = torch.zeros(size)
+        expected[:count] = x[:count] + 1
+        torch.testing.assert_close(rebuilt(x, torch.zeros(count)), expected)
+
+
+@requires_interpreter
+def test_triton_launch_allocates_buffer_made_like_another(monkeypatch):
+    """A buffer made like another allocation takes that allocation's size,
+    and the other allocation, now unused, is removed."""
+    monkeypatch.setattr(kashi_triton, "_written_tensors", lambda node, _: [1])
+
+    def like(graph, x, size):
+        first = graph.call_function(
+            torch.ops.aten.empty.memory_format, ([size],), {"dtype": torch.float32}
+        )
+        return graph.call_function(torch.ops.aten.empty_like.default, (first,))
+
+    mlir, rebuilt = _import(_buffer_graph(like), torch.zeros(47), torch.zeros(20))
+
+    assert "empty" not in mlir
+    assert call_targets(rebuilt, {torch.ops.aten.empty.memory_format}) == [
+        torch.ops.aten.empty.memory_format
+    ]
+    x = torch.linspace(1, 2, 86)
+    torch.testing.assert_close(rebuilt(x, torch.zeros(43))[:43], x[:43] + 1)
+
+
+@requires_interpreter
+def test_triton_launch_keeps_buffer_used_before_call(monkeypatch):
+    """A buffer used before the launch stays an operand; its write is
+    checked like any other."""
+    monkeypatch.setattr(kashi_triton, "_written_tensors", lambda node, _: [1])
+
+    def used(graph, x, size):
+        buffer = graph.call_function(torch.ops.aten.empty_like.default, (x,))
+        graph.call_function(torch.ops.aten.sym_size.int, (buffer, 0))
+        return buffer
+
+    mlir, rebuilt = _import(_buffer_graph(used), torch.zeros(47), torch.zeros(20))
+
+    assert "torch.aten.empty_like" in mlir
+    assert '"torch.kashi.triton_launch_functional"' in mlir
+    x = torch.linspace(1, 2, 86)
+    torch.testing.assert_close(rebuilt(x, torch.zeros(43))[:43], x[:43] + 1)
 
 
 @requires_interpreter
@@ -220,8 +300,9 @@ def test_triton_launch_preserves_mutation_and_dynamic_grid(tmp_path, monkeypatch
 
 
 @requires_interpreter
-def test_triton_launch_functional_returns_copies():
-    """Run eagerly, the functional op leaves its operands unchanged."""
+def test_triton_launch_functional_runs_eagerly():
+    """Run eagerly, the functional op leaves its operands unchanged and
+    allocates the buffers it is asked to."""
     graph = torch.fx.Graph()
     x = graph.placeholder("x")
     output = graph.placeholder("output")
@@ -241,15 +322,26 @@ def test_triton_launch_functional_returns_copies():
     tensors = [node.meta["val"] for node in tensors]
     integers = [node.meta["val"] for node in integers]
 
-    (written,) = torch.ops.kashi.triton_launch_functional(
-        tensors, integers, template, [1]
+    sizes, allocations = kashi_triton.encode_allocations(
+        {1: ([5], torch.float32, torch.device("cpu"), True)}
     )
 
-    torch.testing.assert_close(written, x_value + 1)
+    copied, allocated = torch.ops.kashi.triton_launch_functional(
+        tensors, integers, [], template, "[]", [1, 0]
+    )
+    (new,) = torch.ops.kashi.triton_launch_functional(
+        tensors[:1], integers, sizes, template, allocations, [1]
+    )
+
+    torch.testing.assert_close(copied, x_value + 1)
+    torch.testing.assert_close(new, x_value + 1)
+    torch.testing.assert_close(allocated, x_value)
     torch.testing.assert_close(output_value, torch.zeros(5))
     with FakeTensorMode() as mode:
         fake = [mode.from_tensor(tensor) for tensor in tensors]
         (result,) = torch.ops.kashi.triton_launch_functional(
-            fake, integers, template, [1]
+            fake[:1], integers, sizes, template, allocations, [1]
         )
     assert (result.shape, result.stride()) == (output_value.shape, (1,))
+    with pytest.raises(ValueError, match="2 sizes"):
+        kashi_triton.decode_allocations([5, 5], allocations)

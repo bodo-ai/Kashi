@@ -7,8 +7,10 @@ when the reconstructed FX graph executes.
 
 The importer replaces a launch with the functional ``triton_launch_functional``,
 which returns the tensors the kernel writes, when nothing else can observe the
-writes. ``rebuild_fx`` restores the in-place ``triton_launch`` without copies.
-Other launches stay ``triton_launch``, whose writes the MLIR does not model.
+writes. Written buffers that are only allocated for the launch are not its
+operands: the functional op allocates them. ``rebuild_fx`` restores the
+allocations and the in-place ``triton_launch``, without copies. Other launches
+stay ``triton_launch``, whose writes the MLIR does not model.
 """
 
 import json
@@ -22,10 +24,14 @@ _LIB = torch.library.Library("kashi", "FRAGMENT")
 _LIB.define(
     "triton_launch(Tensor(a!)[] tensors, SymInt[] integers, str template) -> ()"
 )
-# Returns new values for ``tensors[i]`` for each ``i`` in ``written``.
+# The launch's tensors are ``tensors`` with new contiguous buffers inserted.
+# ``allocations`` is JSON: for each buffer, ``[index, rank, dtype, device,
+# zero]``, where ``index`` is its position among the launch's tensors and
+# ``zero`` whether it starts as zeros. ``sizes`` holds their sizes, in order.
+# Returns new values for the launch's tensor ``i`` for each ``i`` in ``written``.
 _LIB.define(
-    "triton_launch_functional(Tensor[] tensors, SymInt[] integers, str template, "
-    "int[] written) -> Tensor[]"
+    "triton_launch_functional(Tensor[] tensors, SymInt[] integers, SymInt[] sizes, "
+    "str template, str allocations, int[] written) -> Tensor[]"
 )
 
 
@@ -127,14 +133,56 @@ def _launch(tensors, integers, template):
 _LIB.impl("triton_launch", _launch, "CompositeExplicitAutograd")
 
 
-def _launch_functional(tensors, integers, template, written):
-    """Launch on copies of the written tensors and return the copies.
-    ``rebuild_fx`` restores the in-place launch instead of calling this."""
+def encode_allocations(allocations):
+    """``allocations`` maps the index of each buffer among the launch's tensors
+    to its size, dtype, device and whether it starts as zeros. Returns the
+    ``sizes`` and ``allocations`` operands of ``triton_launch_functional``."""
+    sizes, specs = [], []
+    for index, (size, dtype, device, zero) in sorted(allocations.items()):
+        sizes.extend(size)
+        dtype_name = str(dtype).removeprefix("torch.")
+        specs.append([index, len(size), dtype_name, str(device), zero])
+    return sizes, json.dumps(specs, separators=(",", ":"))
+
+
+def decode_allocations(sizes, allocations):
+    """Inverse of ``encode_allocations``: ``(index, size, dtype, device, zero)``
+    for each buffer, in index order."""
+    decoded, start = [], 0
+    for index, rank, dtype_name, device, zero in _parse_template(allocations):
+        size = list(sizes[start : start + rank])
+        start += rank
+        dtype = getattr(torch, dtype_name)
+        decoded.append((index, size, dtype, torch.device(device), zero))
+    if start != len(sizes):
+        raise ValueError(f"{len(sizes)} sizes for allocations {allocations}")
+    return decoded
+
+
+def insert_allocations(tensors, sizes, allocations, allocate):
+    """The launch's tensors: ``tensors`` with a buffer from ``allocate(size,
+    dtype, device, zero)`` inserted for each of ``allocations``."""
+    tensors = list(tensors)
+    for index, size, dtype, device, zero in decode_allocations(sizes, allocations):
+        tensors.insert(index, allocate(size, dtype, device, zero))
+    return tensors
+
+
+def _allocate(size, dtype, device, zero):
+    factory = torch.zeros if zero else torch.empty
+    return factory(size, dtype=dtype, device=device)
+
+
+def _launch_functional(tensors, integers, sizes, template, allocations, written):
+    """Launch on new buffers and copies of the written tensors, and return
+    them. ``rebuild_fx`` restores the in-place launch instead of calling this."""
     from torch._prims_common import clone_preserve_strides
 
-    tensors = list(tensors)
+    allocated = {index for index, *_ in decode_allocations(sizes, allocations)}
+    tensors = insert_allocations(tensors, sizes, allocations, _allocate)
     for index in written:
-        tensors[index] = clone_preserve_strides(tensors[index])
+        if index not in allocated:
+            tensors[index] = clone_preserve_strides(tensors[index])
     _launch(tensors, integers, template)
     return [tensors[index] for index in written]
 
@@ -143,8 +191,9 @@ _LIB.impl("triton_launch_functional", _launch_functional, "CompositeExplicitAuto
 
 
 @torch.library.register_fake("kashi::triton_launch_functional", lib=_LIB)
-def _fake_launch_functional(tensors, integers, template, written):
+def _fake_launch_functional(tensors, integers, sizes, template, allocations, written):
     """New tensors with the layout of the written ones."""
+    tensors = insert_allocations(tensors, sizes, allocations, _allocate)
     return [
         tensors[index].new_empty_strided(tensors[index].size(), tensors[index].stride())
         for index in written
