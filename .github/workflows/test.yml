@@ -113,8 +113,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     container:
-      # PantheonSim 0.2.1, CUDA 13.0; the image also contains the HIP shims.
-      image: &pantheonsim-image ghcr.io/pantheongpu/pantheonsim@sha256:6fc89030484d0fd102cdea1a78fdb79e7421684b744f11b17c10b4e1dec50fc4
+      # PantheonSim 0.2.1, CUDA 13.0.
+      image: ghcr.io/pantheongpu/pantheonsim@sha256:6fc89030484d0fd102cdea1a78fdb79e7421684b744f11b17c10b4e1dec50fc4
     defaults:
       run:
         shell: bash
@@ -158,34 +158,66 @@ jobs:
   pantheonsim-rocm:
     name: PantheonSim ROCm (MI300X)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    container:
-      image: *pantheonsim-image
+    # No published IREE SDK includes ROCm codegen; a cold editable build builds it from source.
+    timeout-minutes: 120
     env:
-      VGPU_GPU: amd/mi300x
-      PYTHONPATH: python/src
+      CONDA_OVERRIDE_AMDGPU: '0'
+      KASHI_DISABLE_CUDA: '1'
+      CMAKE_ARGS: -DKASHI_ENABLE_ROCM=ON
       COVERAGE_FILE: build/coverage/python.rocm
     steps:
-      - name: Install checkout and download tools
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl git
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - *sccache
+      - *mold
+      - uses: actions/checkout@v6
+        with:
+          repository: pantheongpu/pantheonsim
+          ref: d91a876715890676e77a723797bf97b2426c80ad # v0.2.1
+          path: .github/actions/pantheonsim
+          persist-credentials: false
+      - name: Apply HIPK support before hashing simulator sources
+        run: git -C .github/actions/pantheonsim apply "$GITHUB_WORKSPACE/.github/patches/pantheonsim-hipk.patch"
+      - uses: ./.github/actions/pantheonsim
+        with:
+          gpu: amd/mi300x
+          cuda-toolkit: none
+          rocm: none
+          library-path: 'false'
+          prebuilt: 'false'
+          huge-pages: 'false'
       - uses: prefix-dev/setup-pixi@v0.11.3
         with:
           pixi-version: v0.82.0
           run-install: false
-      - name: Install Python test dependencies
-        # PyTorch constructs the FX graph on the host; IREE executes it on HIP.
-        run: >-
-          pixi install --locked --platform linux-64-cpu
-          --only torch --only pytest-cov --only iree-base-compiler --only iree-base-runtime
+      - name: Install locked ROCm environment
+        run: pixi install --locked --platform linux-64-rocm
       - name: Python ROCm tests with coverage
+        env:
+          PYTEST_ADDOPTS: --cov --cov-report= --cov-context=test
         run: >-
-          pixi run --locked --no-install vgpu run
-          python -m pytest -q -m rocm --cov --cov-report= python/tests/test_iree_sigmoid.py
+          pixi run --locked --no-install python scripts/test_gpu_simulator.py
+          --backend rocm --mode simulator
+          --test 'python/tests/test_iree_sigmoid.py::test_iree_sigmoid_gate_matches_pytorch[float16-mi300x]'
+          --test 'python/tests/test_iree_sigmoid.py::test_iree_sigmoid_gate_matches_pytorch[float32-mi300x]'
+          --test python/tests/test_iree_hip.py::test_direct_hsaco_on_current_stream_and_graph
+          --test python/tests/test_embedded_iree.py::test_rocm_compiler_emits_hsaco_without_system_rocm
+      - name: Verify direct HIP launch branch coverage
+        run: |
+          pixi run --locked --no-install coverage debug data
+          pixi run --locked --no-install python - <<'PY'
+          import os
+
+          from coverage import CoverageData
+
+          data = CoverageData(basename=os.environ['COVERAGE_FILE'])
+          data.read()
+          data.set_query_contexts([r'test_direct_hsaco_on_current_stream_and_graph\|run$'])
+          path = 'python/src/kashi/iree_hip.py'
+          if not data.has_arcs() or not data.arcs(path):
+              raise SystemExit(f'No branch coverage of {path} from the direct HIP test')
+          PY
       - name: Upload ROCm coverage data
         uses: actions/upload-artifact@v4
         with:

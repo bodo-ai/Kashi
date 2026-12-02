@@ -1,6 +1,7 @@
 """Integration tests for the opt-in IREE compilation and graph reassembly path."""
 
 import json
+import os
 import re
 import sys
 
@@ -73,6 +74,23 @@ def _depends_on(node, source):
     return isinstance(node, torch.fx.Node) and any(
         _depends_on(parent, source) for parent in node.all_input_nodes
     )
+
+
+@pytest.mark.skipif(
+    not torch.version.hip and os.environ.get("KASHI_TEST_ROCM_COMPILER") != "1",
+    reason="ROCm-enabled embedded compiler required",
+)
+def test_rocm_backend_finds_bundled_lld(tmp_path, monkeypatch):
+    """ROCm compilation finds IREE's packaged linker even with an empty PATH."""
+    from kashi.iree_backend import compile_iree_fx
+
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setenv("KASHI_IREE_EXECUTION", "native")
+    result = compile_iree_fx(
+        _graph_with_mutating_boundary(), output_dir=tmp_path, rocm_target="gfx942"
+    )
+    assert result.hsaco_files
+    assert os.environ["PATH"] == ""
 
 
 @pytest.mark.skipif(
@@ -155,18 +173,27 @@ module {
     assert devices == [torch.device("cuda:2")]
 
 
-@pytest.mark.parametrize("mode", ["cuda", "iree"])
-def test_alias_only_graph_executes_without_iree_segments(tmp_path, monkeypatch, mode):
-    """A graph containing only alias-sensitive operations needs no VMFB."""
+@pytest.mark.parametrize(
+    ("mode", "rocm"),
+    [("cuda", False), ("iree", False), ("native", True), ("iree", True)],
+)
+def test_alias_only_graph_executes_without_iree_segments(
+    tmp_path, monkeypatch, mode, rocm
+):
+    """Driver-only graphs need no GPU target, including on ROCm builds."""
     from kashi.iree_backend import compile_iree_fx
 
     monkeypatch.setenv("KASHI_IREE_EXECUTION", mode)
+    if rocm:
+        monkeypatch.setattr(torch.version, "hip", "7.15")
+        monkeypatch.delenv("IREE_ROCM_TARGET", raising=False)
     monkeypatch.delenv("IREE_CUDA_TARGET", raising=False)
 
     def no_cuda(*args):
         raise RuntimeError("no CUDA device available")
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", no_cuda)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", no_cuda)
     gm = _alias_only_graph()
     compiled = compile_iree_fx(gm, output_dir=tmp_path)
     source = torch.arange(4.0)

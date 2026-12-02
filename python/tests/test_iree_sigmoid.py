@@ -22,7 +22,9 @@ from torch._subclasses.fake_tensor import FakeTensorMode
     ],
     ids=["cpu", "h100", "mi300x"],
 )
-@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.float32], ids=["float16", "float32"]
+)
 def test_iree_sigmoid_gate_matches_pytorch(dtype, driver, backend, target):
     """The sigmoid must round to the input dtype before its consumer multiplies."""
     # The first pair differs by one FP16 step when IREE computes sigmoid in FP16.

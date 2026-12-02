@@ -1,6 +1,8 @@
-"""Exercise the runtime segment bridge with compiled CUDA VM functions."""
+"""Exercise the runtime segment bridge with compiled CUDA and HIP VM functions."""
 
+import ctypes
 import gc
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -8,6 +10,7 @@ import torch
 compiler = pytest.importorskip("iree.compiler")
 pytest.importorskip("iree.runtime")
 
+from kashi import iree_runtime
 from kashi.iree_runtime import runtime_segment_handlers
 
 MODULE = r"""
@@ -43,12 +46,15 @@ def compiled_module(tmp_path_factory):
     """Compile a real VMFB with dynamic tensors and multiple result types."""
     from iree.compiler import ir
 
-    major, minor = torch.cuda.get_device_capability()
+    if torch.version.hip:
+        arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName
+        arch = arch.split(":", 1)[0]
+        backend, flags = "rocm", [f"--iree-rocm-target={arch}"]
+    else:
+        major, minor = torch.cuda.get_device_capability()
+        backend, flags = "cuda", [f"--iree-cuda-target=sm_{major}{minor}"]
     blob = compiler.compile_str(
-        MODULE,
-        input_type="none",
-        target_backends=["cuda"],
-        extra_args=[f"--iree-cuda-target=sm_{major}{minor}"],
+        MODULE, input_type="none", target_backends=[backend], extra_args=flags
     )
     path = tmp_path_factory.mktemp("runtime") / "module.vmfb"
     path.write_bytes(blob)
@@ -78,11 +84,239 @@ def _build_graph(handler, arity):
     return torch.fx.GraphModule(torch.nn.Module(), graph)
 
 
-@pytest.mark.cuda
-@pytest.mark.skipif(
-    not torch.version.cuda or not torch.cuda.is_available(),
-    reason="CUDA device required",
+def _mock_runtime(monkeypatch, devices):
+    """Keep device selection real while replacing IREE's external resources."""
+
+    class Driver:
+        def __init__(self):
+            self.created = []
+
+        def query_available_devices(self):
+            return devices
+
+        def create_device(self, info, params=None):
+            self.created.append(info)
+            return object()
+
+    from kashi import iree_hip
+
+    monkeypatch.setattr(
+        iree_hip, "_hip_library", lambda: SimpleNamespace(_name="libamdhip64.so.6")
+    )
+    driver = Driver()
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda index: SimpleNamespace()
+    )
+    requested = []
+    monkeypatch.setattr(
+        iree_runtime.rt, "get_driver", lambda name: requested.append(name) or driver
+    )
+    monkeypatch.setattr(
+        iree_runtime.rt._binding,
+        "create_hal_driver",
+        lambda name: requested.append(name) or driver,
+    )
+    monkeypatch.setattr(
+        iree_runtime.rt, "Config", lambda device: SimpleNamespace(vm_instance=object())
+    )
+    monkeypatch.setattr(
+        iree_runtime.rt, "VmModule", SimpleNamespace(mmap=lambda *_: object())
+    )
+    monkeypatch.setattr(
+        iree_runtime.rt, "load_vm_module", lambda *_, **__: {"segment": object()}
+    )
+    return driver, requested
+
+
+def test_hip_iree_driver_uses_pytorch_library(monkeypatch):
+    """IREE must not import PyTorch memory into a different system HIP runtime."""
+    import os
+
+    from kashi import iree_hip
+
+    monkeypatch.setattr(torch.version, "hip", "7.15")
+    monkeypatch.setenv("IREE_HIP_DYLIB_PATH", "previous")
+    monkeypatch.setattr(
+        iree_runtime,
+        "_hip_device_uuid",
+        lambda index: "00112233445566778899aabbccddeeff",
+    )
+    driver, _ = _mock_runtime(
+        monkeypatch, [{"path": "GPU-00112233-4455-6677-8899-aabbccddeeff"}]
+    )
+    monkeypatch.setattr(
+        iree_hip, "_hip_library", lambda: SimpleNamespace(_name="libamdhip64.so.7")
+    )
+    selected = []
+
+    def create(name):
+        selected.append((name, os.environ.get("IREE_HIP_DYLIB_PATH")))
+        return driver
+
+    monkeypatch.setattr(iree_runtime.rt._binding, "create_hal_driver", create)
+    iree_runtime._RuntimeModule("module.vmfb", None, ()).instance(0)
+    assert selected == [("hip", "file:libamdhip64.so.7")]
+    assert os.environ["IREE_HIP_DYLIB_PATH"] == "previous"
+
+
+def test_hip_matches_logical_device_uuid_not_iree_order(monkeypatch):
+    """Masked/reordered HIP ordinals must not select the same-position IREE device."""
+    monkeypatch.setattr(torch.version, "hip", "6.2")
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "3,1")
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "4,3,2,1")
+    expected = {"path": "hip://GPU-00112233-4455-6677-8899-aabbccddeeff"}
+    other = {"path": "GPU-ffeeddcc-bbaa-9988-7766-554433221100"}
+    driver, requested = _mock_runtime(monkeypatch, [other, expected])
+    seen = []
+
+    def hip_uuid(index):
+        seen.append(index)
+        return (
+            "00112233445566778899aabbccddeeff"
+            if index == 0
+            else "ffeeddccbbaa99887766554433221100"
+        )
+
+    monkeypatch.setattr(iree_runtime, "_hip_device_uuid", hip_uuid)
+    runtime = iree_runtime._RuntimeModule("module.vmfb", None, ("segment",))
+    first = runtime.instance(0)
+    assert runtime.instance(0) is first
+    assert runtime.instance(1) is not first
+    assert requested == ["hip", "hip"]
+    assert driver.created == [expected, other]
+    assert seen == [0, 1]
+
+
+@pytest.mark.parametrize(
+    "paths", [[], ["GPU-00112233-4455-6677-8899-aabbccddeeff"] * 2]
 )
+def test_hip_rejects_missing_or_ambiguous_device_match(monkeypatch, paths):
+    monkeypatch.setattr(torch.version, "hip", "6.2")
+    monkeypatch.setattr(
+        iree_runtime,
+        "_hip_device_uuid",
+        lambda index: "00112233445566778899aabbccddeeff",
+    )
+    driver, _ = _mock_runtime(monkeypatch, [{"path": path} for path in paths])
+    with pytest.raises(RuntimeError, match="uniquely match"):
+        iree_runtime._RuntimeModule("module.vmfb", None, ()).instance(1)
+    assert not driver.created
+
+
+def test_hip_rejects_disagreement_with_torch_uuid(monkeypatch):
+    monkeypatch.setattr(torch.version, "hip", "6.2")
+    monkeypatch.setattr(
+        iree_runtime,
+        "_hip_device_uuid",
+        lambda index: "00112233445566778899aabbccddeeff",
+    )
+    driver, _ = _mock_runtime(monkeypatch, [])
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda index: SimpleNamespace(uuid="GPU-ffeeddcc-bbaa-9988-7766-554433221100"),
+    )
+    with pytest.raises(RuntimeError, match="UUIDs disagree"):
+        iree_runtime._RuntimeModule("module.vmfb", None, ()).instance(0)
+    assert not driver.created
+
+
+def test_hip_accepts_matching_torch_uuid(monkeypatch):
+    monkeypatch.setattr(torch.version, "hip", "6.2")
+    monkeypatch.setattr(
+        iree_runtime,
+        "_hip_device_uuid",
+        lambda index: "00112233445566778899aabbccddeeff",
+    )
+    expected = {"path": "GPU-00112233-4455-6677-8899-aabbccddeeff"}
+    driver, _ = _mock_runtime(monkeypatch, [expected])
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda index: SimpleNamespace(uuid="GPU-00112233-4455-6677-8899-AABBCCDDEEFF"),
+    )
+    iree_runtime._RuntimeModule("module.vmfb", None, ()).instance(0)
+    assert driver.created == [expected]
+
+
+def test_cuda_still_matches_torch_uuid(monkeypatch):
+    monkeypatch.setattr(torch.version, "hip", None)
+    expected = {"path": "00112233-4455-6677-8899-aabbccddeeff"}
+    driver, requested = _mock_runtime(monkeypatch, [expected])
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda index: SimpleNamespace(uuid="GPU-00112233-4455-6677-8899-AABBCCDDEEFF"),
+    )
+    iree_runtime._RuntimeModule("module.vmfb", None, ()).instance(0)
+    assert requested == ["cuda"]
+    assert driver.created == [expected]
+
+
+def test_cuda_requires_torch_uuid(monkeypatch):
+    monkeypatch.setattr(torch.version, "hip", None)
+    driver, _ = _mock_runtime(monkeypatch, [])
+    with pytest.raises(RuntimeError, match="did not report a UUID"):
+        iree_runtime._RuntimeModule("module.vmfb", None, ()).instance(0)
+    assert not driver.created
+
+
+class _HipFunction:
+    def __init__(self, func):
+        self.func = func
+
+    def __call__(self, *args):
+        return self.func(*args)
+
+
+def test_hip_uuid_uses_logical_ordinal_and_native_handle(monkeypatch):
+    """Do not rely on a PyTorch UUID property or visible-device strings."""
+    monkeypatch.setattr(torch.version, "hip", "7.15")
+
+    def get_device(output, ordinal):
+        assert ordinal == 1
+        ctypes.cast(output, ctypes.POINTER(ctypes.c_int))[0] = 7
+        return 0
+
+    def get_uuid(output, device):
+        assert device.value == 7
+        ctypes.memmove(output, bytes.fromhex("00112233445566778899aabbccddeeff"), 16)
+        return 0
+
+    library = SimpleNamespace(
+        hipDeviceGet=_HipFunction(get_device), hipDeviceGetUuid=_HipFunction(get_uuid)
+    )
+    monkeypatch.setattr(iree_runtime.ctypes, "CDLL", lambda name: library)
+    assert iree_runtime._hip_device_uuid(1) == "00112233445566778899aabbccddeeff"
+
+
+@pytest.mark.parametrize("operation", ["hipDeviceGet", "hipDeviceGetUuid"])
+def test_hip_uuid_propagates_native_errors(monkeypatch, operation):
+    monkeypatch.setattr(torch.version, "hip", "7.15")
+
+    def status(name):
+        return _HipFunction(lambda *_: 23 if operation == name else 0)
+
+    library = SimpleNamespace(
+        hipDeviceGet=status("hipDeviceGet"), hipDeviceGetUuid=status("hipDeviceGetUuid")
+    )
+    monkeypatch.setattr(iree_runtime.ctypes, "CDLL", lambda name: library)
+    with pytest.raises(RuntimeError, match=operation + ".*23"):
+        iree_runtime._hip_device_uuid(1)
+
+
+def test_hip_uuid_reports_missing_library(monkeypatch):
+    monkeypatch.setattr(torch.version, "hip", "7.15")
+
+    def missing_library(name):
+        raise OSError("not found")
+
+    monkeypatch.setattr(iree_runtime.ctypes, "CDLL", missing_library)
+    with pytest.raises(RuntimeError, match="requires .*amdhip64"):
+        iree_runtime._hip_device_uuid(0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
 def test_runtime_dynamic_results_alias_and_lifetime(compiled_module):
     """Dynamic results, input aliases, and retained IREE storage survive the call."""
     path, partition = compiled_module
