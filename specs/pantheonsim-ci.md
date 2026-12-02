@@ -22,6 +22,6 @@ Register Python markers and use strict marker validation. CPU test and coverage 
 ## Container and CI contract
 
 - Use separate Linux GitHub Actions jobs for H100 and MI300X with the same digest-pinned [PantheonSim image](https://github.com/pantheongpu/pantheonsim/blob/main/docs/docker.md). Do not pass GPU devices into the container.
-- The H100 job runs CUDA cases in `python/tests/test_iree_cuda.py` using the simulator's shared CUDA runtime. The MI300X job runs ROCm cases in `python/tests/test_iree_sigmoid.py`: PyTorch constructs the FX graph on the host and IREE executes the Kashi-imported graph with the HIP driver. Both jobs launch through `vgpu run`.
+- The H100 job runs CUDA launch and sigmoid parity tests using the simulator's shared CUDA runtime. The MI300X job runs the same sigmoid parity test with IREE's HIP driver. PyTorch constructs the FX graph on the host for both sigmoid tests. Both jobs launch through `vgpu run`.
 - Existing CPU test, coverage, and mutation jobs keep their CPU selections. Production dependency locks remain unchanged.
 - Combine Linux CPU, H100, and MI300X Python line and branch coverage before applying the changed-line gate. Include GPU execution code in the gate; use the Linux native report for C++.
