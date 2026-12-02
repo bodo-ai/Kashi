@@ -99,6 +99,12 @@ def _bases(node: torch.fx.Node, sources: _Sources) -> set[torch.fx.Node]:
     return found
 
 
+def shares_graph_input(node: torch.fx.Node) -> bool:
+    """Whether ``node`` may share storage with a graph input (see
+    ``possible_sources``)."""
+    return any(base.op == "placeholder" for base in _bases(node, possible_sources))
+
+
 def check_aliases(
     mutated, op, tag, position, op_position, sources: _Sources = view_sources
 ):

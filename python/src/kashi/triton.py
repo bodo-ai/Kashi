@@ -1,9 +1,14 @@
-"""Preserve PyTorch Triton launches as mutating driver operations.
+"""Preserve PyTorch Triton launches as driver operations.
 
 Dynamo stores Triton kernels and non-graphable constants in process-local side
 tables. The driver operation keeps their indices and the launch's nested
 arguments, so the original higher-order operation can launch the same kernel
 when the reconstructed FX graph executes.
+
+The importer replaces a launch with the functional ``triton_launch_functional``,
+which returns the tensors the kernel writes, when nothing else can observe the
+writes. ``rebuild_fx`` restores the in-place ``triton_launch`` without copies.
+Other launches stay ``triton_launch``, whose writes the MLIR does not model.
 """
 
 import json
@@ -17,6 +22,11 @@ _LIB = torch.library.Library("kashi", "FRAGMENT")
 _LIB.define(
     "triton_launch(Tensor(a!)[] tensors, SymInt[] integers, str template) -> ()"
 )
+# Returns new values for ``tensors[i]`` for each ``i`` in ``written``.
+_LIB.define(
+    "triton_launch_functional(Tensor[] tensors, SymInt[] integers, str template, "
+    "int[] written) -> Tensor[]"
+)
 
 
 def _encode_launch(node):
@@ -28,9 +38,11 @@ def _encode_launch(node):
         if isinstance(value, torch.fx.Node):
             example = value.meta.get("val", value.meta.get("example_value"))
             if isinstance(example, torch.Tensor):
-                index = len(tensors)
-                tensors.append(value)
-                return ["tensor", index]
+                # A tensor passed twice (e.g. as input and output) is one
+                # operand, so writing it does not alias another operand.
+                if value not in tensors:
+                    tensors.append(value)
+                return ["tensor", tensors.index(value)]
             if isinstance(example, (int, torch.SymInt)) and not isinstance(
                 example, bool
             ):
@@ -59,6 +71,27 @@ def _encode_launch(node):
         integers,
         json.dumps(encode(dict(node.kwargs)), separators=(",", ":")),
     )
+
+
+def _written_tensors(node, tensors):
+    """Indices into ``tensors`` (from ``_encode_launch``) of those the kernel
+    writes, found by PyTorch's analysis of the kernel. Where the analysis
+    fails, PyTorch logs a warning and counts every tensor as written."""
+    from torch._higher_order_ops.triton_kernel_wrap import get_mutated_tensors
+
+    def example(value):
+        if isinstance(value, torch.fx.Node):
+            return value.meta.get("val", value.meta.get("example_value"))
+        return value
+
+    kwargs = node.kwargs["kwargs"]
+    names = get_mutated_tensors(
+        node.kwargs["kernel_idx"],
+        node.kwargs["constant_args_idx"],
+        {name: example(value) for name, value in kwargs.items()},
+        node.kwargs["tma_descriptor_metadata"],
+    )
+    return sorted({tensors.index(kwargs[name]) for name in names})
 
 
 @lru_cache(maxsize=256)
@@ -92,6 +125,30 @@ def _launch(tensors, integers, template):
 
 
 _LIB.impl("triton_launch", _launch, "CompositeExplicitAutograd")
+
+
+def _launch_functional(tensors, integers, template, written):
+    """Launch on copies of the written tensors and return the copies.
+    ``rebuild_fx`` restores the in-place launch instead of calling this."""
+    from torch._prims_common import clone_preserve_strides
+
+    tensors = list(tensors)
+    for index in written:
+        tensors[index] = clone_preserve_strides(tensors[index])
+    _launch(tensors, integers, template)
+    return [tensors[index] for index in written]
+
+
+_LIB.impl("triton_launch_functional", _launch_functional, "CompositeExplicitAutograd")
+
+
+@torch.library.register_fake("kashi::triton_launch_functional", lib=_LIB)
+def _fake_launch_functional(tensors, integers, template, written):
+    """New tensors with the layout of the written ones."""
+    return [
+        tensors[index].new_empty_strided(tensors[index].size(), tensors[index].stride())
+        for index in written
+    ]
 
 
 @torch.library.register_fake("kashi::triton_launch", lib=_LIB)
