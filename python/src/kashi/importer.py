@@ -13,7 +13,7 @@ from torch._opaque_base import OpaqueBase
 from torch.utils import _pytree as pytree
 
 from kashi import decompose
-from kashi.aliasing import check_in_place, view_sources
+from kashi.aliasing import check_in_place, shares_graph_input, view_sources
 
 # vLLM's attention writes its result into ``output`` and returns nothing, which
 # value-semantic MLIR cannot express. ``import_fx`` replaces it with the
@@ -26,6 +26,7 @@ from kashi.aliasing import check_in_place, view_sources
 # vLLM's ``mrope`` rotates its inputs ``query`` and ``key`` in place. The
 # functional ``kashi::mrope`` returns them, and ``rebuild_fx`` restores the
 # in-place call, without copies, after checking that nothing reads the old ones.
+# Triton launches are handled like ``mrope`` (see ``kashi.triton``).
 _VLLM_ATTENTION = "vllm::unified_attention_with_output"
 _GDN_OPS = frozenset({"vllm::cpu_gdn_attention_core", "vllm::qwen_gdn_attention_core"})
 _VLLM_SILU_AND_MUL = "_C::silu_and_mul"
@@ -350,10 +351,7 @@ def _rewrite(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
             isinstance(target, torch._ops.HigherOrderOperator)
             and target.name() == "triton_kernel_wrapper_mutation"
         ):
-            from kashi.triton import _encode_launch
-
-            operands = _encode_launch(node)
-            _replace(graph, node, torch.ops.kashi.triton_launch.default, operands, {})
+            _functionalize_triton(graph, node)
             return
         if isinstance(target, torch._ops.OpOverloadPacket):
             _resolve_packet(node)
@@ -914,6 +912,53 @@ def _functionalize_mrope(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
     # as a read. That can only reject more graphs.
     check_in_place(graph, node, mutated, "vllm.mrope")
     graph.erase_node(node)
+
+
+def _functionalize_triton(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
+    """Replace a Triton launch, which writes some of its tensor operands in
+    place, with ``kashi.triton_launch_functional``, which returns them.
+
+    Only safe when nothing else can observe the writes (see ``check_in_place``).
+
+    Launches that write a graph input, or may share storage with one, are kept
+    as ``kashi.triton_launch``: the MLIR does not model their writes. So are
+    launches that write nothing.
+    """
+    from kashi.triton import _encode_launch, _written_tensors
+
+    tensors, integers, template = _encode_launch(node)
+    written = _written_tensors(node, tensors)
+    mutated = [tensors[index] for index in written]
+    if not mutated or any(shares_graph_input(tensor) for tensor in mutated):
+        _replace(
+            graph,
+            node,
+            torch.ops.kashi.triton_launch.default,
+            (tensors, integers, template),
+            {},
+        )
+        return
+    node_order = {n: i for i, n in enumerate(graph.nodes)}
+    with graph.inserting_before(node):
+        result = graph.call_function(
+            torch.ops.kashi.triton_launch_functional.default,
+            (tensors, integers, template, written),
+        )
+        new_values = [
+            graph.call_function(operator.getitem, (result, i))
+            for i in range(len(mutated))
+        ]
+    result.meta = {**node.meta, "val": [old.meta["val"] for old in mutated]}
+    for old, new in zip(mutated, new_values, strict=True):
+        new.meta = dict(old.meta)
+        for user in list(old.users):
+            # The new nodes have no position; they read the old values.
+            if node_order.get(user, -1) > node_order[node]:
+                user.replace_input_with(old, new)
+    graph.erase_node(node)
+    # Check the new call, whose operands name each tensor once. As for mrope,
+    # later nodes are not normalized yet.
+    check_in_place(graph, result, mutated, "Triton launch")
 
 
 def _is_shape_list_node(value) -> bool:

@@ -81,6 +81,7 @@ Otherwise the call becomes the dummy, with the `zeros` call's size as `size`. Al
 | `vllm::qwen_gdn_attention_core` | `core_attn_out`, from `zeros` | `kashi::qwen_gdn_attention_core(mixed_qkv, b, a, size, layer_name) -> Tensor` |
 | `_C::silu_and_mul` | its first argument, from `empty` | `kashi::silu_and_mul(input, size) -> Tensor` |
 | `vllm::mrope` | its inputs `query` and `key` | `kashi::mrope(<same arguments>) -> (Tensor, Tensor)` |
+| Triton launch (`triton_kernel_wrapper_mutation`, e.g. vLLM's fused QK norm, RoPE and gate) | the tensors its kernel stores to, from `empty` | `kashi::triton_launch_functional(tensors, integers, template, written) -> Tensor[]` |
 
 ### Approaches
 
@@ -111,6 +112,8 @@ Otherwise the call becomes the dummy, with the `zeros` call's size as `size`. Al
 
 Graph order matters for chained calls: after the first is restored, its results are the second call's operands, so a late read of them is found by the second check. The checks raise `NotImplementedError` and never fall back to a copy.
 
+**Triton launches.** Like `mrope`, with `kashi::triton_launch` as the in-place op. `written` lists the indices into `tensors` that the kernel writes, from PyTorch's analysis of the kernel's TTIR (`get_mutated_tensors`). Where that fails (e.g. under the Triton interpreter), PyTorch counts every tensor as written. A tensor passed to several kernel arguments is one operand. The import checks are those of `mrope`; the rebuild restores `kashi::triton_launch` in graph order, and the results become the written operands, without copies. The functional op has an eager implementation that launches on copies, but `rebuild_fx` never emits it.
+
 **Aliases.** Import, rebuild and decomposition share one analysis. Decomposition follows only the views that schemas declare, plus `_unsafe_view`. The in-place checks also follow aliases that schemas do not declare. Every composite ATen op can be one (e.g. `type_as`, or `dropout` when not training), except a few known to return new storage (e.g. `linear`), and so can `unsafe_split` and `unsafe_split_with_sizes`. The results of in-place ATen ops are followed too. This rejects some safe graphs. Custom ops are trusted to declare their aliases.
 
 **Decomposition.** `_normalize` functionalizes before decomposing. The `silu_and_mul` rule matches `kashi::silu_and_mul` instead of `_C::silu_and_mul` and replaces its result. Locations still name the original call (`_C.silu_and_mul#<n>`). The other rules are unchanged.
@@ -129,12 +132,14 @@ Graph order matters for chained calls: after the first is restored, its results 
 - Requiring a directly allocated buffer for `silu_and_mul`.
 - Limiting the `mrope` exception to different pieces of the same split or chunk. Other operands that share storage are rejected, even if they do not overlap.
 - Keeping `_C.silu_and_mul` in decomposition tags.
+- Functionalizing Triton launches like `mrope`, and keeping those that write a graph input unchanged (see [Exceptions](#exceptions)).
 
 ### Exceptions
 
 **Decided by the user.** These calls stay zero-result `torch.operator`s, as before this change, and are rebuilt as the same calls. They run as before, but the MLIR does not model their writes, so a pass that reorders, merges or removes operations based on value semantics can break them:
 
 - `mrope` whose `query` and `key` are, or are views of, different pieces of the same split or chunk (e.g. vLLM's Qwen2 attention on ROCm with 2-D positions). Functionalizing it needs proof that the pieces do not overlap.
+- Triton launches that write a graph input, or a tensor that may share storage with one, and launches that write nothing. Functionalizing a write to a graph input needs a copy back into it.
 - `qwen_gdn_attention_core` with `use_aiter=True`, which vLLM uses when AITER's Triton GDN kernels are available and fused GDN speculative decoding is off. Functionalizing it needs two results, and knowing what the kernel leaves unwritten.
 
 ### Known regressions
