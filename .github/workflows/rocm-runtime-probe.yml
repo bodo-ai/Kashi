@@ -40,13 +40,48 @@ jobs:
         run: pixi -v install --locked --platform linux-64-rocm --skip kashi
       - name: Verify ROCm runtime on simulated MI300X
         run: |
-          pixi run --locked --no-install vgpu run python -u - <<'PY'
+          probe=$(mktemp)
+          trap 'rm -f "$probe"' EXIT
+          cat > "$probe" <<'PY'
           import ctypes
+          import importlib.util
           import os
           from pathlib import Path
+          import subprocess
+          import sys
+          from tempfile import TemporaryDirectory
 
-          shim = (Path(os.environ['VGPU_SHIM_DIR']) / 'libamdhip64.so.7').resolve(strict=True)
-          print('Preloading the image HIP and HSA shims')
+          shim_dir = Path(os.environ['VGPU_SHIM_DIR'])
+          shim = (shim_dir / 'libamdhip64.so.7').resolve(strict=True)
+          if len(sys.argv) == 1:
+              # Mirror the simulator's upstream PyTorch overlay for both wheels.
+              # Use only the library filenames that the pinned image provides.
+              with TemporaryDirectory() as tmp:
+                  overlay = Path(tmp)
+                  lib_paths = []
+                  for name in ('torch', '_rocm_sdk_core'):
+                      package = Path(importlib.util.find_spec(name).origin).parent
+                      target = overlay / name
+                      target.mkdir()
+                      lib = target / 'lib'
+                      lib.mkdir()
+                      for source in package.iterdir():
+                          if source.name != 'lib':
+                              (target / source.name).symlink_to(source)
+                      for source in (package / 'lib').iterdir():
+                          if source.name.startswith(('libamdhip64.so', 'libhsa-runtime64.so', 'librocm_smi64.so')):
+                              source = shim_dir / source.name
+                              if not source.is_file():
+                                  continue
+                          (lib / source.name).symlink_to(source)
+                      lib_paths.extend((str(lib), str(lib / 'rocm_sysdeps' / 'lib')))
+                  env = os.environ.copy()
+                  env['PYTHONDONTWRITEBYTECODE'] = '1'
+                  env['PYTHONPATH'] = tmp
+                  env['LD_LIBRARY_PATH'] = os.pathsep.join((str(shim_dir), *lib_paths, env['LD_LIBRARY_PATH']))
+                  sys.exit(subprocess.call([sys.executable, '-u', __file__, 'probe'], env=env))
+
+          print('Preloading the image HIP and HSA shims from the overlay')
           ctypes.CDLL('libamdhip64.so.7', mode=ctypes.RTLD_GLOBAL)
           ctypes.CDLL('libhsa-runtime64.so.1', mode=ctypes.RTLD_GLOBAL)
 
@@ -69,6 +104,7 @@ jobs:
           assert x.relu().cpu().tolist() == [0.0, 2.0]
           print('ROCm ReLU passed')
           PY
+          pixi run --locked --no-install vgpu run python -u "$probe"
       - name: Record disk space after the probe
         if: always()
         run: df -h .
