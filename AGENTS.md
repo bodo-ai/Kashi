@@ -21,3 +21,5 @@ In general, comments should be one short line. Only in exceptional situations sh
 Comments should describe why, not what.
 
 Avoid adding comments specific to how a change was made to the code that relates to a specific issue. For example, a comment like "add +1 to fix an off-by-one error" is not relevant to understanding the code. Such comments related to specific issues that were addressed belong in a PR description or commit message, not in the code itself.
+
+Compiler passes need an example before and after MLIR snippet to illustrate the transformation.
