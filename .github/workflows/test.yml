@@ -146,7 +146,8 @@ jobs:
           # The CUDA wheel otherwise loads its bundled cudart before the shim.
           pixi run --locked --no-install vgpu run env \
             LD_PRELOAD="$VGPU_SHIM_DIR/libcudart.so.13" \
-            python -m pytest -q -m cuda --cov --cov-report= python/tests/test_iree_cuda.py
+            python -m pytest -q -m cuda --cov --cov-report= \
+            python/tests/test_iree_cuda.py python/tests/test_iree_sigmoid.py
       - name: Upload CUDA coverage data
         uses: actions/upload-artifact@v4
         with:

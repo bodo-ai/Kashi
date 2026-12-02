@@ -1,4 +1,4 @@
-"""CPU and HIP execution coverage for the IREE importer's sigmoid promotion."""
+"""CPU, CUDA, and HIP execution coverage for IREE sigmoid promotion."""
 
 import iree.compiler
 import iree.runtime as rt
@@ -14,10 +14,13 @@ from torch._subclasses.fake_tensor import FakeTensorMode
     [
         ("local-task", "llvm-cpu", "--iree-llvmcpu-target-cpu=generic"),
         pytest.param(
+            "cuda", "cuda", "--iree-cuda-target=sm_80", marks=pytest.mark.cuda
+        ),
+        pytest.param(
             "hip", "rocm", "--iree-rocm-target=gfx942", marks=pytest.mark.rocm
         ),
     ],
-    ids=["cpu", "mi300x"],
+    ids=["cpu", "h100", "mi300x"],
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
 def test_iree_sigmoid_gate_matches_pytorch(dtype, driver, backend, target):
