@@ -54,8 +54,10 @@ hal.executable private @example {
 
 
 @pytest.mark.cuda
-@pytest.mark.pantheonsim
-@pytest.mark.usefixtures("require_cuda")
+@pytest.mark.skipif(
+    not torch.version.cuda or not torch.cuda.is_available(),
+    reason="CUDA device required",
+)
 def test_direct_ptx_uses_independent_output_offset_and_current_stream(tmp_path):
     """An offset inserted by stream allocation must not shift a new output buffer."""
     phases = tmp_path / "phases"
@@ -180,8 +182,10 @@ DONE:
 
 
 @pytest.mark.cuda
-@pytest.mark.pantheonsim
-@pytest.mark.usefixtures("require_cuda")
+@pytest.mark.skipif(
+    not torch.version.cuda or not torch.cuda.is_available(),
+    reason="CUDA device required",
+)
 def test_direct_ptx_preserves_tied_operand_identity(tmp_path):
     """A tied result must update and return the original CUDA tensor."""
     phases = tmp_path / "phases"

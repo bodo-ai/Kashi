@@ -3,6 +3,7 @@
 import backend_spy
 import gpu_test_utils
 import pytest
+import torch
 from backend_spy import VLLM_BACKEND, VLLM_SPY
 from vllm_test_utils import (
     QWEN_MAX_TOKENS,
@@ -15,7 +16,10 @@ pytestmark = pytest.mark.integration
 
 
 @pytest.mark.cuda
-@pytest.mark.usefixtures("require_cuda")
+@pytest.mark.skipif(
+    not torch.version.cuda or not torch.cuda.is_available(),
+    reason="CUDA device required",
+)
 @pytest.mark.parametrize("mode", ["cuda", "iree"])
 def test_iree_qwen3_matches_uncompiled_generation(
     request, tmp_path, monkeypatch, mode, vllm_device

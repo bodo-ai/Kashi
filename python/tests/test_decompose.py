@@ -335,7 +335,10 @@ def test_partitioned_artifact_keeps_tags(tmp_path):
 
 
 @pytest.mark.cuda
-@pytest.mark.usefixtures("require_cuda")
+@pytest.mark.skipif(
+    not torch.version.cuda or not torch.cuda.is_available(),
+    reason="CUDA device required",
+)
 @pytest.mark.parametrize(
     "program, inputs",
     [
