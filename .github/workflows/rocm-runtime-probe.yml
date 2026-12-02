@@ -1,0 +1,63 @@
+name: Temporary ROCm runtime probe
+
+on:
+  pull_request:
+    branches: [ci/pantheonsim]
+    paths: [.github/workflows/rocm-runtime-probe.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  rocm-runtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container:
+      image: ghcr.io/pantheongpu/pantheonsim@sha256:6fc89030484d0fd102cdea1a78fdb79e7421684b744f11b17c10b4e1dec50fc4
+    defaults:
+      run:
+        shell: bash
+    env:
+      VGPU_GPU: amd/mi300x
+      CONDA_OVERRIDE_AMDGPU: '0'
+    steps:
+      - name: Check host and install checkout tools
+        run: |
+          test "$(uname -m)" = x86_64
+          test ! -e /dev/kfd
+          test ! -e /dev/dxg
+          df -h .
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          pixi-version: v0.82.0
+          run-install: false
+      - name: Install locked ROCm dependencies without Kashi
+        run: pixi -v install --locked --platform linux-64-rocm --skip kashi
+      - name: Verify ROCm runtime on simulated MI300X
+        run: |
+          pixi run --locked --no-install vgpu run python -u - <<'PY'
+          print('Importing Torch')
+          import torch
+
+          print(torch.__version__, torch.version.hip)
+          with open('/proc/self/maps') as maps:
+              print(*sorted({line.split()[-1] for line in maps if 'libamdhip64' in line}), sep='\n')
+          assert torch.version.hip and not torch.version.cuda
+          print('Discovering MI300X')
+          assert torch.cuda.is_available()
+          props = torch.cuda.get_device_properties(0)
+          assert props.gcnArchName.split(':', 1)[0] == 'gfx942', props
+          print(props.name, props.gcnArchName)
+          print('Allocating a ROCm tensor and running ReLU')
+          x = torch.tensor([-1.0, 2.0], device='cuda')
+          assert x.relu().cpu().tolist() == [0.0, 2.0]
+          print('ROCm ReLU passed')
+          PY
+      - name: Record disk space after the probe
+        if: always()
+        run: df -h .
