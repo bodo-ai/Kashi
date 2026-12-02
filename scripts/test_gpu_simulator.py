@@ -11,6 +11,8 @@ The simulator is resolved as `vgpu` on PATH unless --simulator is supplied.
 Use --mode simulator to force it, or --mode physical to forbid it. PantheonSim
 requires Linux and a build with the libraries for the chosen GPU. Its documented
 HIP shim supports ROCm 6/7; compatibility with other releases is not assured.
+ROCm simulation uses a temporary PyTorch/ROCm SDK library overlay; the installed
+packages are not modified. The overlay lasts until the test subprocess exits.
 Both environments need pytest, torch, vLLM (the shared test fixtures import it),
 IREE compiler/runtime and an editable kashi install for this checkout.
 Integration tests are deselected.
@@ -18,11 +20,14 @@ Simulation is functional, not a substitute for testing on a physical GPU.
 """
 
 import argparse
+import importlib.util
+import json
 import os
 import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -113,11 +118,142 @@ def choose_mode(requested, available):
 
 
 def execution_command(mode, backend, python, simulator, tests):
-    command = [python, str(SCRIPT), "--run-tests", backend, *tests]
+    entry = (
+        "--run-simulated-rocm-tests"
+        if mode == "simulator" and backend == "rocm"
+        else "--run-tests"
+    )
+    command = [python, str(SCRIPT), entry, backend, *tests]
     if mode == "simulator":
-        # --preload is essential for Python/PyTorch's indirect library loads.
-        return [simulator, "run", "--gpu", PROFILES[backend], "--preload", *command]
+        # vgpu's --preload covers CUDA, not HIP, and cannot quote spaces in
+        # library paths. ROCm's shim is loaded explicitly in the child instead.
+        preload = ["--preload"] if backend == "cuda" else []
+        return [simulator, "run", "--gpu", PROFILES[backend], *preload, *command]
     return command
+
+
+def locate_rocm_packages():
+    """Find packages without importing PyTorch or initializing a GPU driver."""
+    packages = {}
+    for name in ("torch", "_rocm_sdk_core"):
+        spec = importlib.util.find_spec(name)
+        if spec is None or spec.origin is None:
+            if name == "torch":
+                raise RuntimeError("PyTorch package not found")
+            continue
+        packages[name] = str(Path(spec.origin).parent)
+    print(json.dumps(packages))
+
+
+def rocm_overlay(python, simulator, directory):
+    """Build a private symlink tree, replacing only HIP and HSA runtimes."""
+    build = Path(simulator).resolve().parent
+    if build.name == "bin":
+        build = build.parent
+    shim_dir = build / "shim"
+    hip = shim_dir / "libamdhip64.so.6"
+    if not hip.is_file():
+        raise RuntimeError(f"PantheonSim HIP shim not found at {hip}")
+    hip = hip.resolve()
+
+    result = subprocess.run(
+        [python, str(SCRIPT), "--locate-rocm-packages"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode:
+        detail = result.stderr.strip() or f"exit {result.returncode}"
+        raise RuntimeError(f"Cannot locate PyTorch in {python!r}: {detail}")
+    try:
+        packages = json.loads(result.stdout)
+        if not isinstance(packages, dict) or not isinstance(packages.get("torch"), str):
+            raise TypeError("missing torch package")
+    except (ValueError, TypeError) as exc:
+        raise RuntimeError(f"Cannot locate PyTorch in {python!r}: {exc}") from exc
+
+    overlay = Path(directory)
+    aliases = overlay / "shim"
+    aliases.mkdir()
+    for name in (
+        "libamdhip64.so",
+        "libamdhip64.so.6",
+        "libamdhip64.so.7",
+        "libhsa-runtime64.so",
+        "libhsa-runtime64.so.1",
+    ):
+        (aliases / name).symlink_to(hip)
+
+    for name in ("torch", "_rocm_sdk_core"):
+        if name not in packages:
+            continue
+        package = Path(packages[name]).absolute()
+        lib = package / "lib"
+        if not package.is_dir() or not lib.is_dir():
+            raise RuntimeError(f"{name} package has no library directory: {package}")
+        destination = overlay / name
+        destination.mkdir()
+        for item in package.iterdir():
+            if item.name != "lib":
+                (destination / item.name).symlink_to(item)
+        target_lib = destination / "lib"
+        target_lib.mkdir()
+        smi = shim_dir / "librocm_smi64.so.1"
+        for item in lib.iterdir():
+            if item.name.startswith(("libamdhip64.so", "libhsa-runtime64.so")):
+                target = hip
+            elif item.name.startswith("librocm_smi64.so") and smi.is_file():
+                target = smi.resolve()
+            else:
+                target = item
+            (target_lib / item.name).symlink_to(target)
+        # Wheels need not contain an unversioned HIP link, but PyTorch may
+        # load either name from beside its own libraries.
+        for alias in aliases.iterdir():
+            target = target_lib / alias.name
+            if not target.is_symlink():
+                target.symlink_to(hip)
+
+    env = os.environ.copy()
+    # Python subpackages are linked to the installation; never write bytecode
+    # through those links while running with the temporary overlay.
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    old_pythonpath = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = str(overlay) + (
+        os.pathsep + old_pythonpath if old_pythonpath else ""
+    )
+    library_paths = [str(aliases)]
+    if "_rocm_sdk_core" in packages:
+        sdk_lib = overlay / "_rocm_sdk_core" / "lib"
+        library_paths.append(str(sdk_lib))
+        # ROCm 10's libtorch_rocshmem.so directly needs e.g.
+        # librocm_sysdeps_numa.so.1 but has only $ORIGIN in its RUNPATH.
+        sysdeps = sdk_lib / "rocm_sysdeps" / "lib"
+        if sysdeps.is_dir():
+            library_paths.append(str(sysdeps))
+    if env.get("LD_LIBRARY_PATH"):
+        library_paths.append(env["LD_LIBRARY_PATH"])
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(library_paths)
+    return env
+
+
+def run_simulated_rocm_tests(tests):
+    # Register the requested sonames before ROCm SDK libraries with DT_RPATH
+    # can load the real HIP/HSA libraries. The simulator's HIP SONAME is .6
+    # even when the wheel requests .7, so loading the names matters.
+    import ctypes
+
+    try:
+        ctypes.CDLL("libamdhip64.so.7", mode=ctypes.RTLD_GLOBAL)
+        ctypes.CDLL("libhsa-runtime64.so.1", mode=ctypes.RTLD_GLOBAL)
+    except OSError as exc:
+        print(
+            f"GPU test setup failed: cannot load PantheonSim HIP shim: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+    return run_tests("rocm", tests)
 
 
 class NoSkippedTests:
@@ -173,6 +309,15 @@ def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
     if args and args[0] == "--run-tests":
         return run_tests(args[1], args[2:])
+    if args and args[0] == "--locate-rocm-packages":
+        try:
+            locate_rocm_packages()
+            return 0
+        except (ImportError, OSError, RuntimeError) as exc:
+            print(exc, file=sys.stderr)
+            return 1
+    if args and args[0] == "--run-simulated-rocm-tests":
+        return run_simulated_rocm_tests(args[2:])
 
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -215,10 +360,14 @@ def main(argv=None):
                 )
         tests = options.tests or default_tests(options.backend)
         print(f"Running {options.backend} GPU tests on {mode}", flush=True)
-        return subprocess.call(
-            execution_command(mode, options.backend, options.python, simulator, tests),
-            cwd=ROOT,
+        command = execution_command(
+            mode, options.backend, options.python, simulator, tests
         )
+        if mode == "simulator" and options.backend == "rocm":
+            with tempfile.TemporaryDirectory(prefix="kashi-rocm-") as directory:
+                env = rocm_overlay(options.python, simulator, directory)
+                return subprocess.call(command, cwd=ROOT, env=env)
+        return subprocess.call(command, cwd=ROOT)
     except (OSError, RuntimeError) as exc:
         print(f"GPU test runner: {exc}", file=sys.stderr)
         return 1

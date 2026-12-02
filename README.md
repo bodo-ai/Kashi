@@ -304,10 +304,10 @@ The manual job installs this checkout into both environments and runs the CUDA
 and ROCm matrix entries independently; it always forces simulator mode. The
 workflow must exist on the repository's default branch for manual dispatch.
 Simulation is functional coverage, not a substitute for physical GPU testing.
-A bundled PyTorch HIP library may require the temporary library overlay in
-PantheonSim's `amd/tests/e2e/run_pytorch.sh`. The pinned ROCm PyTorch wheel's
-device-code format is not supported by the tested PantheonSim version, so its
-GPU operations can fail before the backend tests execute.
+For ROCm simulation the runner creates a temporary PyTorch/ROCm library overlay
+so that the wheel uses the simulator's HIP runtime without modifying the wheel.
+The pinned ROCm 10 PyTorch wheel also requires a PantheonSim build with HIPK/
+KPack device-code support; older builds cannot load its bundled kernels.
 
 ## Tests
 
