@@ -376,8 +376,7 @@ checkpointPasses(Phase phase, IreeBackend backend,
 }
 
 std::vector<KernelIdentity> captureFlow(Invocation &invocation,
-                                        const fs::path &dir,
-                                        IreeBackend backend,
+                                        const fs::path &dir, bool gpu,
                                         Diagnostics &diagnostics) {
   auto flow = invocation.takeModule();
   // FX reassembly reads dispatch references from this snapshot. Save it before
@@ -389,7 +388,7 @@ std::vector<KernelIdentity> captureFlow(Invocation &invocation,
                 });
   writeModule(*flow, dir / "phases" / "module.flow.mlir", diagnostics);
   std::vector<KernelIdentity> identities;
-  if (backend == IreeBackend::CUDA || backend == IreeBackend::ROCM) {
+  if (gpu) {
     identities = diagnostics.require(identifyCudaKernels(*flow),
                                      "identify Flow exports");
   }
@@ -442,15 +441,16 @@ void lowerWithCheckpoints(Invocation &invocation, const fs::path &dir,
                           std::optional<IreeTestPipeline> testPipeline,
                           Diagnostics &diagnostics) {
   std::vector<KernelIdentity> identities;
+  // The Flow identities and the HAL manifest are one contract: their backend
+  // selection must agree or the manifest cannot resolve the original exports.
+  const bool gpu = backend == IreeBackend::CUDA || backend == IreeBackend::ROCM;
   mlir::iree_compiler::enumerateIREEVMPipelinePhases(
       [&](Phase phase, llvm::StringRef name, llvm::StringRef) {
         const auto pipeline = checkpointPasses(phase, backend, testPipeline);
         const bool flowSnapshot = phase == Phase::Flow;
         const bool phaseSnapshot =
             phase == Phase::Stream || phase == Phase::ExecutableTargets;
-        const bool manifest =
-            (backend == IreeBackend::CUDA || backend == IreeBackend::ROCM) &&
-            phase == Phase::HAL;
+        const bool manifest = gpu && phase == Phase::HAL;
         if (!pipeline && !flowSnapshot && !phaseSnapshot && !manifest) {
           return;
         }
@@ -461,7 +461,7 @@ void lowerWithCheckpoints(Invocation &invocation, const fs::path &dir,
           invocation.runPasses(name, *pipeline);
         }
         if (flowSnapshot) {
-          identities = captureFlow(invocation, dir, backend, diagnostics);
+          identities = captureFlow(invocation, dir, gpu, diagnostics);
         }
         if (phaseSnapshot) {
           capturePhase(invocation,

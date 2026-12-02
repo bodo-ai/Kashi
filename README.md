@@ -415,7 +415,9 @@ runs cover all project C++ code and report survivors without failing on them.
 Baseline and infrastructure errors fail both modes.
 CI installs only the native build dependencies and runs Mull without
 installing the editable Python package. Linux mutation tests use the CUDA SDK
-to exercise PTX codegen and manifest generation without a GPU.
+to exercise PTX codegen and manifest generation without a GPU. The native ROCm
+manifest test requires a ROCm-enabled IREE build and `iree-lld` on `PATH`; the
+published CUDA SDK used by this job does not include that compiler target.
 
 Reports are in `build/mutation/reports/`.
 
