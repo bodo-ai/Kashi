@@ -1,4 +1,4 @@
-"""Launch IREE CUDA executable exports directly on PyTorch's current stream.
+"""Launch IREE GPU executable exports directly on PyTorch's current stream.
 
 The flow phase describes logical arguments, stream lowering describes the
 physical binding/constant ABI, and executable-targets describes the launch.
@@ -41,7 +41,7 @@ _FLOW_DTYPES = {
 
 def _unsupported(export, what):
     """Report an ABI construct together with its executable export."""
-    raise NotImplementedError(f"IREE CUDA export {export}: unsupported {what}")
+    raise NotImplementedError(f"IREE GPU export {export}: unsupported {what}")
 
 
 def _balanced(text, start, opening, closing):
@@ -112,11 +112,11 @@ def _function(text, export):
         rf"\bfunc\.func\s+(?:(?:private|public)\s+)?@{re.escape(export)}\s*\(", text
     )
     if not match:
-        raise RuntimeError(f"Missing function for IREE CUDA export {export}")
+        raise RuntimeError(f"Missing function for IREE GPU export {export}")
     args, end = _balanced(text, match.end() - 1, "(", ")")
     body_start = text.find("{", end)
     if body_start < 0:
-        raise RuntimeError(f"Missing function body for IREE CUDA export {export}")
+        raise RuntimeError(f"Missing function body for IREE GPU export {export}")
     body, _ = _balanced(text, body_start, "{", "}")
     return _split(args), body
 
@@ -297,7 +297,7 @@ def _validate_tensor(tensor, specification, export):
         _unsupported(export, f"flow tensor element type {element}")
     if tensor.dtype not in _FLOW_DTYPES[element] or len(tensor.shape) != len(parts):
         raise ValueError(
-            f"IREE CUDA export {export}: tensor does not match {specification}"
+            f"IREE GPU export {export}: tensor does not match {specification}"
         )
     dynamic = []
     for dim, actual in zip(parts, tensor.shape):
@@ -307,7 +307,7 @@ def _validate_tensor(tensor, specification, export):
             _unsupported(export, f"flow tensor dimension {dim}")
         elif int(dim) != actual:
             raise ValueError(
-                f"IREE CUDA export {export}: tensor does not match {specification}"
+                f"IREE GPU export {export}: tensor does not match {specification}"
             )
     return dynamic
 
@@ -458,18 +458,21 @@ def _grid(count_args, body, maps, workload, export):
     _unsupported(export, "workgroup count without hal.return")
 
 
-def _metadata(directory, executable, export):
-    """Read and validate the flow, stream, target and PTX ABI metadata."""
+def _metadata(directory, executable, export, *, image_loader=None):
+    """Read and validate the flow, stream, target and executable ABI metadata."""
+    backend = "CUDA" if image_loader is None else "HIP"
+    if image_loader is None:
+        image_loader = _ptx_image
     try:
         record = json.loads((directory / "kernel_manifest.json").read_text())[
             executable
         ][export]
         stable = record["stable"]
         symbol = record["entry"]
-        ptx_path = directory / record["file"]
+        image_path = directory / record["file"]
     except KeyError as error:
         raise RuntimeError(
-            f"Missing linked CUDA kernel: {executable}::{export}"
+            f"Missing linked {backend} kernel: {executable}::{export}"
         ) from error
     flow = _executable((directory / "flow.mlir").read_text(), "flow", executable)
     stream = _executable(_phase(directory, "stream"), "stream", executable)
@@ -491,7 +494,9 @@ def _metadata(directory, executable, export):
         re.DOTALL,
     )
     if not match:
-        raise RuntimeError(f"Missing HAL export/count for IREE CUDA export {export}")
+        raise RuntimeError(
+            f"Missing HAL export/count for IREE {backend} export {export}"
+        )
     count_args, end = _balanced(target, match.end() - 1, "(", ")")
     start = target.find("{", end)
     count_body, end = _balanced(target, start, "{", "}")
@@ -520,7 +525,38 @@ def _metadata(directory, executable, export):
             _split(m.group(4)),
         )
 
-    ptx = ptx_path.read_text()
+    image, aligns = image_loader(
+        image_path,
+        target,
+        stable,
+        stream_args,
+        binding_count,
+        constant_count,
+        export,
+        symbol,
+    )
+    return (
+        flow_args,
+        binding_count,
+        constant_count,
+        offsets,
+        _split(count_args),
+        count_body,
+        maps,
+        block,
+        shared,
+        image,
+        symbol,
+        aligns,
+    )
+
+
+def _ptx_image(
+    path, target, stable, stream_args, binding_count, constant_count, export, symbol
+):
+    """Validate the PTX entry ABI and return the image and pointer alignments."""
+    del target, stable, stream_args
+    ptx = path.read_text()
     match = re.search(rf"(?<![\w.])\.entry\s+{re.escape(symbol)}\s*\(", ptx)
     if not match:
         _unsupported(export, f"PTX entry symbol {symbol}")
@@ -537,20 +573,7 @@ def _metadata(directory, executable, export):
     for param in params[:binding_count]:
         align = re.search(r"\.align\s+(\d+)", param)
         aligns.append(int(align.group(1)) if align else 1)
-    return (
-        flow_args,
-        binding_count,
-        constant_count,
-        offsets,
-        _split(count_args),
-        count_body,
-        maps,
-        block,
-        shared,
-        ptx,
-        symbol,
-        aligns,
-    )
+    return ptx, aligns
 
 
 def _driver():
@@ -681,7 +704,12 @@ def create_cuda_kernel(executable: str, export: str, *, artifact_dir: Path):
     All tensors must be CUDA tensors on one device; unsupported layouts and ABI
     forms raise instead of silently changing the computation.
     """
-    directory = Path(artifact_dir)
+    metadata = _metadata(Path(artifact_dir), executable, export)
+    return _create_kernel(executable, export, metadata, _launch_cuda, "cuda", __name__)
+
+
+def _create_kernel(executable, export, metadata, launch, backend, module):
+    """Share flow validation, allocations and packed parameters across drivers."""
     (
         flow_args,
         binding_count,
@@ -692,10 +720,10 @@ def create_cuda_kernel(executable: str, export: str, *, artifact_dir: Path):
         maps,
         block,
         shared,
-        ptx,
+        image,
         symbol,
         aligns,
-    ) = _metadata(directory, executable, export)
+    ) = metadata
 
     def kernel(
         *args, workload, argument_dims, result_shapes, result_dtypes, tied_operands
@@ -705,12 +733,12 @@ def create_cuda_kernel(executable: str, export: str, *, artifact_dir: Path):
         if len(result_shapes) != len(result_dtypes) or len(result_shapes) != len(
             tied_operands
         ):
-            raise ValueError(f"IREE CUDA export {export}: inconsistent result metadata")
+            raise ValueError(f"IREE GPU export {export}: inconsistent result metadata")
         if len(flow_args) < len(args):
             _unsupported(export, "flow argument count")
         tensors = [arg for arg in args if isinstance(arg, torch.Tensor)]
         if not tensors or not tensors[0].is_cuda:
-            _unsupported(export, "missing CUDA tensor device")
+            _unsupported(export, "missing GPU tensor device")
         device = tensors[0].device
         if any(not tensor.is_cuda or tensor.device != device for tensor in tensors):
             _unsupported(export, "mixed input devices")
@@ -729,7 +757,7 @@ def create_cuda_kernel(executable: str, export: str, *, artifact_dir: Path):
                 )
         if [operator.index(dim) for dim in argument_dims] != dynamic_dims:
             raise ValueError(
-                f"IREE CUDA export {export}: argument dimensions do not match tensors"
+                f"IREE GPU export {export}: argument dimensions do not match tensors"
             )
         outputs, new_outputs = [], []
         with torch.cuda.device(device):
@@ -737,7 +765,7 @@ def create_cuda_kernel(executable: str, export: str, *, artifact_dir: Path):
                 shape = tuple(operator.index(dim) for dim in shape)
                 if any(dim < 0 for dim in shape):
                     raise ValueError(
-                        f"IREE CUDA export {export}: negative output shape {shape}"
+                        f"IREE GPU export {export}: negative output shape {shape}"
                     )
                 if tied == -1:
                     out = torch.empty(shape, dtype=dtype, device=device)
@@ -792,16 +820,6 @@ def create_cuda_kernel(executable: str, export: str, *, artifact_dir: Path):
                 # alive until this externally issued kernel has completed.
                 for tensor in bindings:
                     tensor.record_stream(stream)
-                lib = _driver()
-                context = ctypes.c_void_p()
-                _check(
-                    lib, "cuCtxGetCurrent", lib.cuCtxGetCurrent(ctypes.byref(context))
-                )
-                if not context.value:
-                    raise RuntimeError(
-                        f"IREE CUDA export {export}: no current CUDA context"
-                    )
-                function = _function_handle(lib, context.value, ptx, symbol, shared)
                 # Driver kernelParams points to host storage for each argument;
                 # pointers are 64-bit, followed by IREE's 32-bit constants.
                 values = [ctypes.c_uint64(t.data_ptr()) for t in bindings]
@@ -809,21 +827,32 @@ def create_cuda_kernel(executable: str, export: str, *, artifact_dir: Path):
                 params = (ctypes.c_void_p * len(values))(
                     *(ctypes.addressof(value) for value in values)
                 )
-                _check(
-                    lib,
-                    "cuLaunchKernel",
-                    lib.cuLaunchKernel(
-                        function,
-                        *grid,
-                        *block,
-                        shared,
-                        ctypes.c_void_p(stream.cuda_stream),
-                        params,
-                        None,
-                    ),
-                )
+                launch(image, symbol, shared, grid, block, stream, params, export)
         return outputs[0] if len(outputs) == 1 else tuple(outputs)
 
-    kernel.__name__ = re.sub(r"\W", "_", f"iree_cuda_{executable}_{export}")
-    kernel.__module__ = __name__
+    kernel.__name__ = re.sub(r"\W", "_", f"iree_{backend}_{executable}_{export}")
+    kernel.__module__ = module
     return kernel
+
+
+def _launch_cuda(ptx, symbol, shared, grid, block, stream, params, export):
+    """Resolve a CUDA function in the current context and launch it."""
+    lib = _driver()
+    context = ctypes.c_void_p()
+    _check(lib, "cuCtxGetCurrent", lib.cuCtxGetCurrent(ctypes.byref(context)))
+    if not context.value:
+        raise RuntimeError(f"IREE CUDA export {export}: no current CUDA context")
+    function = _function_handle(lib, context.value, ptx, symbol, shared)
+    _check(
+        lib,
+        "cuLaunchKernel",
+        lib.cuLaunchKernel(
+            function,
+            *grid,
+            *block,
+            shared,
+            ctypes.c_void_p(stream.cuda_stream),
+            params,
+            None,
+        ),
+    )

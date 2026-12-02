@@ -183,12 +183,32 @@ TEST_CASE("Nonempty CUDA partitions require a target after partitioning") {
   REQUIRE_FALSE(fs::exists(artifacts.directory / "module.vmfb"));
 }
 
+TEST_CASE("ROCm partitions defer target configuration until code is needed") {
+  Artifacts empty;
+  kashi::IreeCompileOptions options{empty.directory, IreeBackend::ROCM, {}};
+  SECTION("without an architecture") {}
+  SECTION("with an architecture") { options.rocmTarget = "gfx942"; }
+  REQUIRE_FALSE(
+      kashi::compileIree("module { func.func @main() { return } }", options));
+  REQUIRE(fs::exists(empty.directory / "driver.mlir"));
+  REQUIRE_FALSE(fs::exists(empty.directory / "module.vmfb"));
+
+  Artifacts nonempty;
+  REQUIRE_THROWS_WITH(
+      kashi::compileIree(fixture, {nonempty.directory, IreeBackend::ROCM, {}}),
+      Catch::Matchers::ContainsSubstring("configuration failed"));
+  REQUIRE(nonempty.read("iree-compile.log")
+              .find("rocm_target is required only for ROCM") !=
+          std::string::npos);
+}
+
 TEST_CASE(
     "Compiler reports configuration and artifact failures at their stage") {
   Artifacts artifacts;
   const auto dir = artifacts.directory;
   REQUIRE(kashi::parseIreeBackend("vmvx") == IreeBackend::VMVX);
   REQUIRE(kashi::parseIreeBackend("cuda") == IreeBackend::CUDA);
+  REQUIRE(kashi::parseIreeBackend("rocm") == IreeBackend::ROCM);
   REQUIRE_FALSE(kashi::parseIreeBackend("unknown"));
 
   SECTION("CUDA architecture cannot be passed to VMVX") {
@@ -233,7 +253,8 @@ TEST_CASE(
                            {dir, kashi::parseIreeBackend("unknown"), {}}),
         Catch::Matchers::ContainsSubstring("configuration failed"));
     REQUIRE(artifacts.read("iree-compile.log")
-                .find("expected target cuda or vmvx") != std::string::npos);
+                .find("expected target cuda, rocm or vmvx") !=
+            std::string::npos);
   }
 }
 
