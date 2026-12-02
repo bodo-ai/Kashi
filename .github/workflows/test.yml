@@ -157,17 +157,44 @@ jobs:
   pantheonsim-rocm:
     name: PantheonSim ROCm (MI300X)
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     container:
       image: *pantheonsim-image
     env:
       VGPU_GPU: amd/mi300x
+      PYTHONPATH: python/src
+      COVERAGE_FILE: build/coverage/python.rocm
     steps:
-      - name: Check MI300X profile
-        run: vgpu info --gpu "$VGPU_GPU"
+      - name: Install checkout and download tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          pixi-version: v0.82.0
+          run-install: false
+      - name: Install Python test dependencies
+        # PyTorch constructs the FX graph on the host; IREE executes it on HIP.
+        run: >-
+          pixi install --locked --platform linux-64-cpu
+          --only torch --only pytest-cov --only iree-base-compiler --only iree-base-runtime
+      - name: Python ROCm tests with coverage
+        run: >-
+          pixi run --locked --no-install vgpu run
+          python -m pytest -q -m rocm --cov --cov-report= python/tests/test_iree_sigmoid.py
+      - name: Upload ROCm coverage data
+        uses: actions/upload-artifact@v4
+        with:
+          name: rocm-coverage-data
+          path: build/coverage/python.rocm
+          if-no-files-found: error
 
   coverage:
     name: Changed-line coverage
-    needs: [test-linux, pantheonsim]
+    needs: [test-linux, pantheonsim, pantheonsim-rocm]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
@@ -188,23 +215,27 @@ jobs:
         with:
           name: cuda-coverage-data
           path: build/coverage
+      - uses: actions/download-artifact@v4
+        with:
+          name: rocm-coverage-data
+          path: build/coverage
       - name: Combine Python coverage and summarize
         run: |
           pixi run --locked --no-install python - <<'PY'
           from coverage import CoverageData
 
-          for name in ('cpu', 'cuda'):
+          for name in ('cpu', 'cuda', 'rocm'):
               path = f'build/coverage/python.{name}'
               data = CoverageData(basename=path)
               data.read()
               if not data.has_arcs() or not data.measured_files():
                   raise SystemExit(f'{path} has no branch coverage data')
           PY
-          pixi run --locked --no-install coverage combine build/coverage/python.cpu build/coverage/python.cuda
+          pixi run --locked --no-install coverage combine build/coverage/python.cpu build/coverage/python.cuda build/coverage/python.rocm
           pixi run --locked --no-install coverage xml -o build/coverage/python.xml
           pixi run --locked --no-install coverage report --format=markdown > build/coverage/python.md
           {
-            printf '## Python coverage (CPU + CUDA)\n\n'
+            printf '## Python coverage (CPU + CUDA + ROCm)\n\n'
             cat build/coverage/python.md
             printf '\n## C++ coverage\n\n```text\n'
             cat build/coverage/cpp.txt
