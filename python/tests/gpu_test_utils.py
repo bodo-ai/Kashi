@@ -1,4 +1,4 @@
-"""Select visible CUDA devices for in-process vLLM integration tests."""
+"""Select visible CUDA or ROCm devices for in-process vLLM integration tests."""
 
 import math
 
@@ -27,19 +27,21 @@ def select_gpu(
     preferred_free_bytes=0,
     preferred_cuda_major=0,
 ):
-    """Return a visible CUDA ordinal suitable for in-process vLLM execution.
+    """Return a visible GPU ordinal suitable for in-process vLLM execution.
 
     Devices able to run the preferred large model rank first, then devices
     meeting the usual vLLM budget, then available memory. This lets a single
     process retain the same device without unnecessarily skipping larger tests.
     Skips if no visible device meets the minimum requirements.
     """
-    if not torch.version.cuda or not torch.cuda.is_available():
-        pytest.skip("an available NVIDIA CUDA device is required")
+    if not (torch.version.cuda or torch.version.hip) or not torch.cuda.is_available():
+        pytest.skip("an available CUDA or ROCm device is required")
     candidates = []
     for index in range(torch.cuda.device_count()):
         free, total = torch.cuda.mem_get_info(index)
-        major = torch.cuda.get_device_properties(index).major
+        major = (
+            torch.cuda.get_device_properties(index).major if torch.version.cuda else 0
+        )
         if not _fits(
             free,
             total,
@@ -61,7 +63,7 @@ def select_gpu(
         candidates.append((preferred, standard, free, index))
     if not candidates:
         pytest.skip(
-            "no visible CUDA device has enough free memory for the model and vLLM budget"
+            "no visible GPU has enough free memory for the model and vLLM budget"
         )
     # torch ordinals already respect CUDA_VISIBLE_DEVICES, including MIG masks;
     # vLLM interprets integer device_ids relative to that same visible set.
@@ -71,12 +73,10 @@ def select_gpu(
 def require_gpu(device, *, min_free_bytes, min_cuda_major=0):
     """Skip if the session-selected device can no longer run this model."""
     if device is None:
-        pytest.skip("an available NVIDIA CUDA device is required")
+        pytest.skip("an available CUDA or ROCm device is required")
     free, total = torch.cuda.mem_get_info(device)
-    major = torch.cuda.get_device_properties(device).major
+    major = torch.cuda.get_device_properties(device).major if torch.version.cuda else 0
     if not _fits(
         free, total, major, min_free_bytes, min_cuda_major, GPU_MEMORY_UTILIZATION
     ):
-        pytest.skip(
-            "selected CUDA device lacks memory or compute capability for the model"
-        )
+        pytest.skip("selected GPU lacks memory or compute capability for the model")

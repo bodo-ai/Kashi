@@ -3,15 +3,6 @@ find_package(Catch2 3 CONFIG REQUIRED)
 list(APPEND CMAKE_MODULE_PATH "${Catch2_DIR}")
 include(Catch)
 
-set(KASHI_TEST_BACKEND "cpu" CACHE STRING "Native test backend (cpu, cuda, rocm)")
-if(KASHI_TEST_BACKEND STREQUAL "cpu")
-  set(KASHI_TEST_SPEC "~[cuda]~[rocm]")
-elseif(KASHI_TEST_BACKEND MATCHES "^(cuda|rocm)$")
-  set(KASHI_TEST_SPEC "[${KASHI_TEST_BACKEND}]")
-else()
-  message(FATAL_ERROR "KASHI_TEST_BACKEND must be cpu, cuda, or rocm")
-endif()
-
 file(GLOB_RECURSE KASHI_TEST_SOURCES CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/*.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/*.cc"
@@ -55,5 +46,5 @@ if(KASHI_TEST_SOURCES)
     target_compile_options(kashi_native_tests PRIVATE ${KASHI_COVERAGE_FLAGS})
     target_link_options(kashi_native_tests PRIVATE -fprofile-instr-generate)
   endif()
-  catch_discover_tests(kashi_native_tests TEST_SPEC "${KASHI_TEST_SPEC}" ADD_TAGS_AS_LABELS)
+  catch_discover_tests(kashi_native_tests ADD_TAGS_AS_LABELS)
 endif()

@@ -1,7 +1,6 @@
 """Shared fixtures for the Python test suite."""
 
 import json
-import os
 import sys
 from pathlib import Path
 
@@ -14,31 +13,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 TEST_MODELS_DIR = Path(__file__).resolve().parent / "models"
 
 
-def pytest_collection_modifyitems(config, items):
-    backend = os.environ.get("KASHI_TEST_BACKEND", "cpu")
-    if backend not in {"cpu", "cuda", "rocm"}:
-        raise pytest.UsageError("KASHI_TEST_BACKEND must be cpu, cuda, or rocm")
-    selected, deselected = [], []
-    for item in items:
-        if backend == "cpu":
-            matches = not (
-                item.get_closest_marker("cuda") or item.get_closest_marker("rocm")
-            )
-        else:
-            matches = item.get_closest_marker(backend) is not None
-        (selected if matches else deselected).append(item)
-    if deselected:
-        config.hook.pytest_deselected(items=deselected)
-        items[:] = selected
-
-
-@pytest.fixture(scope="session")
-def require_cuda():
-    """Skip execution unless PyTorch can use an NVIDIA CUDA device."""
-    if not torch.version.cuda or not torch.cuda.is_available():
-        pytest.skip("CUDA device required")
-
-
 @pytest.fixture
 def repo_root():
     """Root of the repository checkout."""
@@ -48,7 +22,7 @@ def repo_root():
 @pytest.fixture(scope="session")
 def vllm_gpu_device():
     """Select one visible GPU because vLLM retains its mapping process-wide."""
-    if not torch.version.cuda or not torch.cuda.is_available():
+    if not (torch.version.cuda or torch.version.hip) or not torch.cuda.is_available():
         return None
     # Prefer a device that can run the large FP8 test, but permit the smaller
     # SimpleVllm test (which budgets 50%) when no GPU can run Qwen3.8.
@@ -56,7 +30,7 @@ def vllm_gpu_device():
         min_free_bytes=0,
         min_gpu_memory_utilization=0.5,
         preferred_free_bytes=7 * 1024**3,
-        preferred_cuda_major=8,
+        preferred_cuda_major=8 if torch.version.cuda else 0,
     )
 
 

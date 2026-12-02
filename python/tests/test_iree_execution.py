@@ -83,7 +83,6 @@ def test_rocm_target_uses_the_graph_device(monkeypatch):
 
 
 @pytest.mark.cuda
-@pytest.mark.usefixtures("require_cuda")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
 @pytest.mark.parametrize(
     "mode", [None, _NATIVE_MODE, "iree"], ids=["default", "native", "iree"]
@@ -315,7 +314,6 @@ def test_torch_compile_iree_backend_keeps_artifacts_alive(monkeypatch, mode):
 
 
 @pytest.mark.cuda
-@pytest.mark.usefixtures("require_cuda")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
 def test_direct_gpu_backend_supports_graph_replay(monkeypatch):
     """Direct launches participate in CUDA graph capture and replay."""
