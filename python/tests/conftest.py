@@ -1,6 +1,7 @@
 """Shared fixtures for the Python test suite."""
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -11,6 +12,31 @@ from vllm_test_utils import QWEN_CONFIG, SIMPLE_VLLM_CONFIG, vllm_test_environme
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TEST_MODELS_DIR = Path(__file__).resolve().parent / "models"
+
+
+def pytest_collection_modifyitems(config, items):
+    backend = os.environ.get("KASHI_TEST_BACKEND", "cpu")
+    if backend not in {"cpu", "cuda", "rocm"}:
+        raise pytest.UsageError("KASHI_TEST_BACKEND must be cpu, cuda, or rocm")
+    selected, deselected = [], []
+    for item in items:
+        if backend == "cpu":
+            matches = not (
+                item.get_closest_marker("cuda") or item.get_closest_marker("rocm")
+            )
+        else:
+            matches = item.get_closest_marker(backend) is not None
+        (selected if matches else deselected).append(item)
+    if deselected:
+        config.hook.pytest_deselected(items=deselected)
+        items[:] = selected
+
+
+@pytest.fixture(scope="session")
+def require_cuda():
+    """Skip execution unless PyTorch can use an NVIDIA CUDA device."""
+    if not torch.version.cuda or not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
 
 
 @pytest.fixture

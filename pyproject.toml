@@ -21,6 +21,9 @@ pythonpath = ["python/tests"]
 addopts = ["--import-mode=importlib", "--strict-markers"]
 markers = [
   "integration: runs a real vLLM engine end to end (deselect with -m 'not integration')",
+  "cuda: requires the CUDA backend",
+  "rocm: requires the ROCm backend",
+  "pantheonsim: GPU test supported by the PantheonSim CI runtime",
 ]
 
 [tool.ruff]

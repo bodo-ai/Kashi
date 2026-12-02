@@ -70,7 +70,14 @@ def main() -> int:
     parser.add_argument(
         "--coverage", action="store_true", help="generate LLVM source coverage"
     )
-    coverage = parser.parse_args().coverage
+    parser.add_argument(
+        "--build-only", action="store_true", help="build without running CTest"
+    )
+    args = parser.parse_args()
+    if args.coverage and args.build_only:
+        parser.error("--build-only cannot be combined with --coverage")
+    coverage = args.coverage
+    backend = os.environ.get("KASHI_TEST_BACKEND", "cpu")
     build_dir = COVERAGE_BUILD_DIR if coverage else BUILD_DIR
     # Avoid building debug symbols for the entire embedded LLVM dependency.
     config = "Release" if coverage else "Debug"
@@ -110,6 +117,7 @@ def main() -> int:
                 str(build_dir),
                 *cmake_args,
                 "-DKASHI_BUILD_TESTS=ON",
+                f"-DKASHI_TEST_BACKEND={backend}",
                 "-DKASHI_MUTATION=OFF",
                 f"-DCMAKE_BUILD_TYPE={config}",
                 f"-DPython_EXECUTABLE={sys.executable}",
@@ -123,6 +131,8 @@ def main() -> int:
             check=True,
             env=build_env,
         )
+        if args.build_only:
+            return 0
 
         ctest = ["ctest", "--test-dir", str(build_dir), "-C", config]
         discovery = subprocess.run(
@@ -137,9 +147,9 @@ def main() -> int:
                 path.is_file() and path.suffix in SOURCE_EXTENSIONS
                 for path in TEST_DIR.rglob("*")
             )
-            if has_sources:
+            if has_sources or backend != "cpu":
                 print(
-                    "error: native test sources exist but CTest discovered no tests",
+                    f"error: CTest discovered no native tests for {backend}",
                     file=sys.stderr,
                 )
                 return 1

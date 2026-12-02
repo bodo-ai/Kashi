@@ -334,7 +334,8 @@ def test_partitioned_artifact_keeps_tags(tmp_path):
 # --- Parity with vLLM's real kernels (CUDA only). -----------------------------
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="vLLM _C kernels need CUDA")
+@pytest.mark.cuda
+@pytest.mark.usefixtures("require_cuda")
 @pytest.mark.parametrize(
     "program, inputs",
     [

@@ -147,3 +147,88 @@ jobs:
             build/coverage/cpp.json
             build/coverage/cpp.lcov
           if-no-files-found: warn
+
+  pantheonsim:
+    name: PantheonSim CUDA (H100)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container:
+      # PantheonSim 0.2.1, CUDA 13.0; the image also contains the HIP shims.
+      image: ghcr.io/pantheongpu/pantheonsim@sha256:6fc89030484d0fd102cdea1a78fdb79e7421684b744f11b17c10b4e1dec50fc4
+    defaults:
+      run:
+        shell: bash
+    env:
+      KASHI_TEST_BACKEND: cuda
+      VGPU_GPU: nvidia/h100
+      CONDA_OVERRIDE_CUDA: '13.0'
+      CONDA_OVERRIDE_CUDA_ARCH: '9.0'
+      CMAKE_GENERATOR: Ninja
+      CMAKE_LINKER_TYPE: MOLD
+      SCCACHE_GHA_ENABLED: 'false'
+    steps:
+      - name: Install checkout and download tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          pixi-version: v0.82.0
+          run-install: false
+      - name: Build Python and native tests
+        id: gpu-build
+        run: |
+          pixi install --locked --platform linux-64-cuda
+          pixi run --locked --no-install python scripts/test_cpp.py --build-only
+      - name: Python CUDA tests
+        run: |
+          # The CUDA wheel otherwise loads its bundled cudart before the shim.
+          pixi run --locked --no-install vgpu run env \
+            LD_PRELOAD="$VGPU_SHIM_DIR/libcudart.so.13" \
+            python -m pytest -q -m pantheonsim \
+            --junitxml=build/pantheonsim-python.xml
+      - name: Native CUDA tests
+        run: |
+          pixi run --locked --no-install vgpu run ctest --test-dir build/test-cpp \
+            -C Debug -L '^pantheonsim$' --output-on-failure --no-tests=error \
+            --output-junit "$PWD/build/pantheonsim-cpp.xml"
+      - name: Require both CUDA smoke tests to pass
+        run: |
+          pixi run --locked --no-install python - <<'PY'
+          from xml.etree import ElementTree
+
+          for report, name in (
+              ('python', 'test_kashi_gpu_smoke'),
+              ('cpp', 'Kashi GPU smoke'),
+          ):
+              cases = ElementTree.parse(f'build/pantheonsim-{report}.xml')
+              smoke = cases.findall(f'.//testcase[@name="{name}"]')
+              if len(smoke) != 1 or smoke[0].get('status', 'run') != 'run' or any(
+                  child.tag in {'failure', 'error', 'skipped'} for child in smoke[0]
+              ):
+                  raise SystemExit(f'Expected {name} to pass in the {report} report')
+          PY
+      - name: CUDA runtime diagnostics
+        if: failure() && steps.gpu-build.outcome == 'success'
+        run: |
+          printf 'Profile: %s\n' "$VGPU_GPU"
+          vgpu --version
+          pixi run --locked --no-install vgpu run env \
+            LD_PRELOAD="$VGPU_SHIM_DIR/libcudart.so.13" python - <<'PY'
+          from pathlib import Path
+
+          try:
+              import iree.runtime
+              import torch
+
+              print('PyTorch CUDA:', torch.version.cuda, 'available:', torch.cuda.is_available())
+              if torch.cuda.is_available():
+                  print(torch.cuda.get_device_properties(0))
+              print('IREE CUDA devices:', iree.runtime.get_driver('cuda').query_available_devices())
+          finally:
+              paths = {line.split(maxsplit=5)[-1] for line in Path('/proc/self/maps').read_text().splitlines()}
+              print('Loaded CUDA libraries:', *sorted(p for p in paths if '/libcuda' in p), sep='\n')
+          PY

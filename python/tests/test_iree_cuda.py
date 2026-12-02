@@ -53,6 +53,9 @@ hal.executable private @example {
     assert metadata[10] == "linked_entry"
 
 
+@pytest.mark.cuda
+@pytest.mark.pantheonsim
+@pytest.mark.usefixtures("require_cuda")
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="NVIDIA CUDA device required",
@@ -180,6 +183,9 @@ DONE:
     )
 
 
+@pytest.mark.cuda
+@pytest.mark.pantheonsim
+@pytest.mark.usefixtures("require_cuda")
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="NVIDIA CUDA device required",
