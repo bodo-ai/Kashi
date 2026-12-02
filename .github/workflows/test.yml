@@ -39,55 +39,24 @@ jobs:
       - name: Check Python and C++
         run: pixi run --locked lint
 
-  test:
-    name: ${{ matrix.name }}
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Linux x86-64
-            runner: ubuntu-24.04
-            architecture: x86_64
-          - name: macOS Apple silicon
-            runner: macos-26
-            architecture: arm64
+  test-linux:
+    name: Linux x86-64
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
         with:
-          # The event base can be older than the tested merge's first parent.
-          fetch-depth: 0
           persist-credentials: false
       - name: Verify runner architecture
-        run: test "$(uname -m)" = "${{ matrix.architecture }}"
+        run: test "$(uname -m)" = x86_64
       - *sccache
       - *mold
       - uses: prefix-dev/setup-pixi@v0.11.3
-        if: runner.os == 'Linux'
-        id: pixi
         with:
           pixi-version: v0.82.0
           locked: true
           environments: default cpp-coverage
           cache-key: pixi-test-${{ hashFiles('cmake/iree-sdk.json') }}-
-      - uses: prefix-dev/setup-pixi@v0.11.3
-        if: runner.os == 'macOS'
-        with:
-          pixi-version: v0.82.0
-          run-install: false
-      - name: Install macOS dependencies and editable package
-        if: runner.os == 'macOS'
-        # Pixi resolves against the locked macOS 14 target. Pip uses the
-        # runner's actual platform when installing our macOS 26 editable wheel.
-        run: |
-          pixi install --locked --skip kashi
-          MACOSX_DEPLOYMENT_TARGET=26.0 CMAKE_ARGS=-DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
-            pixi run --locked --no-install python -m pip install --no-deps -e .
-      - name: Python tests
-        if: runner.os != 'Linux'
-        run: pixi run --locked --no-install test-python
       - name: Python tests with coverage
-        if: runner.os == 'Linux'
         env:
           # vLLM's Triton CPU sampler can SIGILL on Zen2 GitHub runners.
           # Interpret Triton while retaining the real vLLM parity tests.
@@ -96,19 +65,11 @@ jobs:
         # Show where an unusually slow test is blocked without aborting it.
         run: pixi run --locked test-python --cov --cov-report= -vv -o faulthandler_timeout=1000
       - name: Reclaim editable build space before native coverage
-        if: runner.os == 'Linux'
         # Python coverage is complete; native coverage builds its own test binary.
         run: rm -rf build/scikit
-      - name: Native tests
-        if: runner.os != 'Linux'
-        env:
-          MACOSX_DEPLOYMENT_TARGET: '26.0'
-        run: pixi run --locked --no-install test-cpp
       - name: Native tests with coverage
-        if: runner.os == 'Linux'
         run: pixi run --locked --no-install -e cpp-coverage coverage-cpp
       - name: Upload Linux coverage data
-        if: runner.os == 'Linux'
         uses: actions/upload-artifact@v4
         with:
           name: linux-coverage-data
@@ -118,6 +79,34 @@ jobs:
             build/coverage/cpp.json
             build/coverage/cpp.lcov
           if-no-files-found: error
+
+  test-macos:
+    name: macOS Apple silicon
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify runner architecture
+        run: test "$(uname -m)" = arm64
+      - *sccache
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          pixi-version: v0.82.0
+          run-install: false
+      - name: Install macOS dependencies and editable package
+        # Pixi resolves against the locked macOS 14 target. Pip uses the
+        # runner's actual platform when installing our macOS 26 editable wheel.
+        run: |
+          pixi install --locked --skip kashi
+          MACOSX_DEPLOYMENT_TARGET=26.0 CMAKE_ARGS=-DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
+            pixi run --locked --no-install python -m pip install --no-deps -e .
+      - name: Python tests
+        run: pixi run --locked --no-install test-python
+      - name: Native tests
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '26.0'
+        run: pixi run --locked --no-install test-cpp
 
   pantheonsim:
     name: PantheonSim CUDA (H100)
@@ -178,7 +167,7 @@ jobs:
 
   coverage:
     name: Changed-line coverage
-    needs: [test, pantheonsim]
+    needs: [test-linux, pantheonsim]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
@@ -201,6 +190,16 @@ jobs:
           path: build/coverage
       - name: Combine Python coverage and summarize
         run: |
+          pixi run --locked --no-install python - <<'PY'
+          from coverage import CoverageData
+
+          for name in ('cpu', 'cuda'):
+              path = f'build/coverage/python.{name}'
+              data = CoverageData(basename=path)
+              data.read()
+              if not data.has_arcs() or not data.measured_files():
+                  raise SystemExit(f'{path} has no branch coverage data')
+          PY
           pixi run --locked --no-install coverage combine build/coverage/python.cpu build/coverage/python.cuda
           pixi run --locked --no-install coverage xml -o build/coverage/python.xml
           pixi run --locked --no-install coverage report --format=markdown > build/coverage/python.md
