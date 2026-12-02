@@ -3,7 +3,9 @@ name: Temporary ROCm runtime probe
 on:
   pull_request:
     branches: [ci/pantheonsim]
-    paths: [.github/workflows/rocm-runtime-probe.yml]
+    paths:
+      - .github/workflows/rocm-runtime-probe.yml
+      - .github/patches/pantheonsim-hipk.patch
 
 permissions:
   contents: read
@@ -11,32 +13,45 @@ permissions:
 jobs:
   rocm-runtime:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    container:
-      image: ghcr.io/pantheongpu/pantheonsim@sha256:6fc89030484d0fd102cdea1a78fdb79e7421684b744f11b17c10b4e1dec50fc4
+    timeout-minutes: 45
     defaults:
       run:
         shell: bash
     env:
-      VGPU_GPU: amd/mi300x
       CONDA_OVERRIDE_AMDGPU: '0'
     steps:
-      - name: Check host and install checkout tools
+      - name: Check CPU runner
         run: |
           test "$(uname -m)" = x86_64
           test ! -e /dev/kfd
           test ! -e /dev/dxg
           df -h .
-          apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl git libgomp1
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: pantheongpu/pantheonsim
+          ref: d91a876715890676e77a723797bf97b2426c80ad # v0.2.1
+          path: .github/actions/pantheonsim
+          persist-credentials: false
+      - name: Apply HIPK support before hashing simulator sources
+        run: git -C .github/actions/pantheonsim apply "$GITHUB_WORKSPACE/.github/patches/pantheonsim-hipk.patch"
+      - uses: ./.github/actions/pantheonsim
+        id: pantheonsim
+        with:
+          gpu: amd/mi300x
+          cuda-toolkit: none
+          rocm: none
+          library-path: 'false'
+          prebuilt: 'false'
+          huge-pages: 'false'
       - uses: prefix-dev/setup-pixi@v0.11.3
         with:
           pixi-version: v0.82.0
           run-install: false
       - name: Install locked ROCm dependencies without Kashi
+        id: vendor
         run: pixi -v install --locked --platform linux-64-rocm --skip kashi
       - name: Verify ROCm runtime on simulated MI300X
         run: |
@@ -55,7 +70,7 @@ jobs:
           shim = (shim_dir / 'libamdhip64.so.7').resolve(strict=True)
           if len(sys.argv) == 1:
               # Mirror the simulator's upstream PyTorch overlay for both wheels.
-              # Use only the library filenames that the pinned image provides.
+              # Use only the library filenames that the simulator provides.
               with TemporaryDirectory() as tmp:
                   overlay = Path(tmp)
                   lib_paths = []
@@ -81,7 +96,7 @@ jobs:
                   env['LD_LIBRARY_PATH'] = os.pathsep.join((str(shim_dir), *lib_paths, env['LD_LIBRARY_PATH']))
                   sys.exit(subprocess.call([sys.executable, '-u', __file__, 'probe'], env=env))
 
-          print('Preloading the image HIP and HSA shims from the overlay')
+          print('Preloading the simulator HIP and HSA shims from the overlay')
           ctypes.CDLL('libamdhip64.so.7', mode=ctypes.RTLD_GLOBAL)
           ctypes.CDLL('libhsa-runtime64.so.1', mode=ctypes.RTLD_GLOBAL)
 
@@ -105,6 +120,17 @@ jobs:
           print('ROCm ReLU passed')
           PY
           pixi run --locked --no-install vgpu run python -u "$probe"
+      - name: Run PantheonSim HIPK regression tests
+        if: always() && steps.vendor.outcome == 'success'
+        env:
+          PANTHEONSIM_BUILD_DIR: ${{ steps.pantheonsim.outputs.build-dir }}
+        run: |
+          sdk=$(pixi run --locked --no-install python -c 'from importlib.util import find_spec; from pathlib import Path; print(Path(find_spec("_rocm_sdk_core").origin).parent / "lib")')
+          log=$(mktemp)
+          trap 'rm -f "$log"' EXIT
+          LD_LIBRARY_PATH="$sdk:$sdk/rocm_sysdeps/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            ctest --test-dir "$PANTHEONSIM_BUILD_DIR" -V -R '^test_amd_(bundle|hip_module_probe)$' --no-tests=error | tee "$log"
+          if grep -F 'skip HIPK:' "$log"; then exit 1; fi
       - name: Record disk space after the probe
         if: always()
         run: df -h .
