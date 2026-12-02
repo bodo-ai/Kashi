@@ -299,7 +299,7 @@ leave room for the separate native build.
 
 Reports are written to `build/coverage/`: `python.xml` and `python.md` for
 Python, `cpp.txt` and (when coverage is available) `cpp.json` and `cpp.lcov` for C++. GitHub
-Actions combines Linux CPU and PantheonSim CUDA Python line and branch coverage,
+Actions combines Linux CPU and PantheonSim CUDA/ROCm Python line and branch coverage,
 then uploads the merged Python XML and native reports as `coverage-reports`.
 On pull requests, more than 90% of added or modified executable lines must be
 covered across `python/src/kashi/`, `cpp/lib/`, and `cpp/include/`, including
