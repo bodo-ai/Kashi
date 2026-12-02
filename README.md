@@ -11,13 +11,16 @@ pixi install --locked
 pixi run python -c 'import kashi._native'
 ```
 
-Pixi installs the project in editable mode. Python source changes are picked up automatically. After changing C++ or CMake files, rebuild and reinstall with:
+Pixi installs the project in editable mode. Python source changes are picked up
+automatically. After changing C++ or CMake files, rebuild and reinstall the
+native extension for the selected Pixi platform with:
 
 ```sh
-pixi run python -m pip install --no-deps -e .
+pixi run --locked build
 ```
 
-The rebuild uses an isolated Python build environment.
+This task uses an isolated Python build environment. `test-cpp` configures and
+builds the native test binary itself; PantheonSim is a separate optional build.
 
 Build a wheel with `pixi run python -m build --wheel`. Standard Python build tools also work without Pixi when the required compiler and build tools are available.
 
@@ -100,6 +103,17 @@ The default Pixi environment selects a locked platform based on the host. GPU va
 All variants use vLLM 0.33.0 and IREE compiler/runtime 3.14.0. Python 3.12 and the shared Linux glibc requirement avoid a [Pixi lock validation bug](https://github.com/prefix-dev/pixi/issues/7040) with differing rich-platform wheel tags. ROCm uses PyTorch 2.13 to match its upstream vLLM wheel. Pixi detects AMD GPU presence but does not check ROCm driver compatibility or guarantee that the wheel supports the detected GPU; consult the [vLLM GPU requirements](https://docs.vllm.ai/en/v0.33.0/getting_started/installation/gpu/). Upstream macOS CPU support in vLLM is experimental.
 
 Use `pixi info` to inspect the selected platform. To select a specific compatible variant, pass `--platform`, for example `pixi run --locked --platform linux-64-cpu test-python`.
+
+For GPU tests, pass the desired platform to both the build and test commands;
+the existing environment can contain a CPU-only PyTorch even on a GPU host:
+
+```sh
+pixi run --locked --platform linux-64-cuda build
+pixi run --locked --platform linux-64-cuda test-python
+```
+
+Use `linux-64-rocm` on a supported AMD host. To inspect the active PyTorch build,
+run `pixi run python -c 'import torch; print(torch.__version__, torch.version.cuda, torch.version.hip, torch.cuda.is_available())'`.
 
 ## Formatting and linting
 
@@ -245,14 +259,24 @@ currently require NVIDIA CUDA. Linux CI also sets `TRITON_INTERPRET=1`.
 For focused backend tests, `scripts/test_gpu_simulator.py` can use a physical
 GPU or PantheonSim on Linux. For both simulated backends, prepare separate CUDA
 and ROCm Python environments with pytest, PyTorch, vLLM, IREE compiler/runtime,
-pip, scikit-build-core, nanobind, CMake, Ninja, and a C++ toolchain. Build
-PantheonSim with both vendor shims, then install this checkout into each
-environment and run:
+pip, scikit-build-core, nanobind, CMake, Ninja, and a C++ toolchain. PantheonSim
+needs a source checkout, a system GCC C++20 toolchain, and CUDA toolkit headers
+matching the CUDA PyTorch runtime. Build its CLI and both vendor shims with:
+
+```sh
+git clone https://github.com/pantheongpu/pantheonsim.git /path/to/pantheonsim
+PANTHEONSIM_SOURCE=/path/to/pantheonsim pixi run --locked build-pantheonsim
+```
+
+The build is written to `build/pantheonsim`; `PANTHEONSIM_BUILD_DIR` overrides
+that location. `PANTHEONSIM_CC` and `PANTHEONSIM_CXX` override the default
+`/usr/bin/gcc` and `/usr/bin/g++` compilers. Then install this checkout into
+each vendor environment and run:
 
 ```sh
 CUDA_PYTHON=/path/to/cuda/bin/python
 ROCM_PYTHON=/path/to/rocm/bin/python
-VGPU=/path/to/pantheonsim/build/vgpu
+VGPU="$PWD/build/pantheonsim/vgpu"
 
 CMAKE_ARGS=-DKASHI_ENABLE_ROCM=OFF "$CUDA_PYTHON" -m pip install --no-deps --no-build-isolation -e . -Cbuild-dir=build/scikit-simulator-cuda
 KASHI_DISABLE_CUDA=1 CMAKE_ARGS=-DKASHI_ENABLE_ROCM=ON "$ROCM_PYTHON" -m pip install --no-deps --no-build-isolation -e . -Cbuild-dir=build/scikit-simulator-rocm
@@ -293,6 +317,7 @@ Run the basic suites from the repository root:
 
 ```sh
 pixi install --locked
+pixi run --locked build
 pixi run test-python
 pixi run test-cpp
 ```
