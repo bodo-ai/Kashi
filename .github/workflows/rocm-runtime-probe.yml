@@ -41,12 +41,23 @@ jobs:
       - name: Verify ROCm runtime on simulated MI300X
         run: |
           pixi run --locked --no-install vgpu run python -u - <<'PY'
+          import ctypes
+          import os
+          from pathlib import Path
+
+          shim = (Path(os.environ['VGPU_SHIM_DIR']) / 'libamdhip64.so.7').resolve(strict=True)
+          print('Preloading the image HIP and HSA shims')
+          ctypes.CDLL('libamdhip64.so.7', mode=ctypes.RTLD_GLOBAL)
+          ctypes.CDLL('libhsa-runtime64.so.1', mode=ctypes.RTLD_GLOBAL)
+
           print('Importing Torch')
           import torch
 
           print(torch.__version__, torch.version.hip)
           with open('/proc/self/maps') as maps:
-              print(*sorted({line.split()[-1] for line in maps if 'libamdhip64' in line}), sep='\n')
+              mapped = {Path(line.split()[-1]) for line in maps if 'libamdhip64' in line}
+          print(*sorted(mapped), sep='\n')
+          assert mapped == {shim}, mapped
           assert torch.version.hip and not torch.version.cuda
           print('Discovering MI300X')
           assert torch.cuda.is_available()
