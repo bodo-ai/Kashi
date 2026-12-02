@@ -918,13 +918,16 @@ def _functionalize_triton(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
     """Replace a Triton launch, which writes some of its tensor operands in
     place, with ``kashi.triton_launch_functional``, which returns them.
 
-    Only safe when nothing else can observe the writes (see ``check_in_place``).
+    Written buffers that exist only for the launch (see ``_launch_buffers``)
+    are not operands: the functional op allocates them. The other written
+    operands are only safe when nothing else can observe the writes (see
+    ``check_in_place``).
 
     Launches that write a graph input, or may share storage with one, are kept
     as ``kashi.triton_launch``: the MLIR does not model their writes. So are
     launches that write nothing.
     """
-    from kashi.triton import _encode_launch, _written_tensors
+    from kashi.triton import _encode_launch, _written_tensors, encode_allocations
 
     tensors, integers, template = _encode_launch(node)
     written = _written_tensors(node, tensors)
@@ -939,10 +942,15 @@ def _functionalize_triton(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
         )
         return
     node_order = {n: i for i, n in enumerate(graph.nodes)}
+    buffers = _launch_buffers(graph, node, mutated, node_order)
+    sizes, allocations = encode_allocations(
+        {tensors.index(buffer): spec for buffer, spec in buffers.items()}
+    )
+    operands = [tensor for tensor in tensors if tensor not in buffers]
     with graph.inserting_before(node):
         result = graph.call_function(
             torch.ops.kashi.triton_launch_functional.default,
-            (tensors, integers, template, written),
+            (operands, integers, sizes, template, allocations, written),
         )
         new_values = [
             graph.call_function(operator.getitem, (result, i))
@@ -956,9 +964,110 @@ def _functionalize_triton(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
             if node_order.get(user, -1) > node_order[node]:
                 user.replace_input_with(old, new)
     graph.erase_node(node)
-    # Check the new call, whose operands name each tensor once. As for mrope,
-    # later nodes are not normalized yet.
-    check_in_place(graph, result, mutated, "Triton launch")
+    # The buffers, and allocations made from them, are now unused; dead-code
+    # elimination removes them. Check the new call, whose operands name each
+    # tensor once. As for mrope, later nodes are not normalized yet.
+    written_operands = [tensor for tensor in mutated if tensor not in buffers]
+    check_in_place(graph, result, written_operands, "Triton launch")
+
+
+# Allocations whose result can be recreated from its size, dtype and device:
+# the index of the size argument and whether the buffer starts as zeros.
+_FACTORIES = {
+    torch.ops.aten.empty.memory_format: (0, False),
+    torch.ops.aten.zeros.default: (0, True),
+    torch.ops.aten.new_empty.default: (1, False),
+    torch.ops.aten.new_zeros.default: (1, True),
+}
+# Allocations shaped like their first argument, and whether they are zeros.
+_LIKE_FACTORIES = {
+    torch.ops.aten.empty_like.default: False,
+    torch.ops.aten.zeros_like.default: True,
+}
+
+
+def _allocation_size(node: torch.fx.Node) -> list | None:
+    """The size ``node`` allocates, if it is an allocation whose size is a
+    list of ints and ``SymInt`` nodes. A dimension of a tensor that is not
+    such an allocation is ``(tensor, dim)``, for ``_materialize_size``."""
+    if node.op != "call_function":
+        return None
+    if node.target in _FACTORIES:
+        size = node.args[_FACTORIES[node.target][0]]
+        return list(size) if isinstance(size, (list, tuple)) else None
+    source = node.args[0] if node.target in _LIKE_FACTORIES else None
+    if not isinstance(source, torch.fx.Node):
+        return None
+    size = _allocation_size(source)
+    if size is not None:
+        return size
+    return [(source, dim) for dim in range(source.meta["val"].dim())]
+
+
+def _materialize_size(graph: torch.fx.Graph, size: list) -> list:
+    """Replace each ``(tensor, dim)`` in ``size`` with a new ``sym_size``
+    node, read when the graph runs as the allocation it replaces did, even
+    where the example's dimension is static."""
+    materialized = []
+    for item in size:
+        if isinstance(item, tuple):
+            source, dim = item
+            node = graph.call_function(torch.ops.aten.sym_size.int, (source, dim))
+            node.meta["val"] = source.meta["val"].shape[dim]
+            item = node
+        materialized.append(item)
+    return materialized
+
+
+def _launch_buffers(
+    graph: torch.fx.Graph,
+    launch: torch.fx.Node,
+    written: list[torch.fx.Node],
+    node_order,
+) -> dict[torch.fx.Node, tuple]:
+    """The written tensors that exist only for ``launch``, each with its size,
+    dtype, device and whether it starts as zeros.
+
+    Such a buffer is a new contiguous allocation (see ``_FACTORIES``) that
+    nothing uses before the launch, except other such buffers allocated like
+    it (e.g. ``gate_out = empty_like(q_out)``). Its later uses read the
+    launch's result, so the functional op can allocate it instead. Sizes
+    taken from other tensors are computed before ``launch``.
+    """
+    buffers = {}
+    for tensor in written:
+        size = _allocation_size(tensor)
+        value = tensor.meta.get("val")
+        if (
+            size is not None
+            and isinstance(value, torch.Tensor)
+            and value.layout == torch.strided
+            and value.dim() == len(size)
+            and value.is_contiguous()
+        ):
+            buffers[tensor] = size
+    changed = True
+    while changed:
+        changed = False
+        for buffer in list(buffers):
+            if any(
+                user is not launch
+                and node_order[user] < node_order[launch]
+                and user not in buffers
+                for user in buffer.users
+            ):
+                del buffers[buffer]
+                changed = True
+    specs = {}
+    for buffer, size in buffers.items():
+        value = buffer.meta["val"]
+        zero = _FACTORIES.get(buffer.target, (None, None))[1]
+        if zero is None:
+            zero = _LIKE_FACTORIES[buffer.target]
+        with graph.inserting_before(launch):
+            size = _materialize_size(graph, size)
+        specs[buffer] = (size, value.dtype, value.device, zero)
+    return specs
 
 
 def _is_shape_list_node(value) -> bool:
