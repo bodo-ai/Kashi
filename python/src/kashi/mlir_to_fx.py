@@ -11,7 +11,7 @@ from iree.compiler.extras.fx_importer import (
 )
 from torch.utils import _pytree as pytree
 
-from kashi import importer  # noqa: F401 (registers torch.ops.kashi)
+from kashi import importer, triton  # noqa: F401 (register torch.ops.kashi)
 from kashi.aliasing import check_in_place
 
 # --- Adapter: private PyTorch APIs used for schema-driven binding. ----------
@@ -157,7 +157,7 @@ def rebuild_fx(
         for result, value in zip(op.results, results, strict=True):
             values[result] = value
 
-    _restore_mrope(graph)
+    _restore_in_place(graph)
     graph.lint()
     return torch.fx.GraphModule(torch.nn.Module(), graph)
 
@@ -290,7 +290,7 @@ def _expand_silu_and_mul(graph, op, operands):
 
 def _build_mrope(graph, op, operands):
     """Build ``kashi.mrope`` (see ``import_fx``) and its two results, which
-    ``_restore_mrope`` replaces once the graph is complete."""
+    ``_restore_in_place`` replaces once the graph is complete."""
     _resolve(op, "torch.vllm.mrope")
     if len(op.results) != 2 or len(operands) != 11:
         raise _error(
@@ -302,24 +302,74 @@ def _build_mrope(graph, op, operands):
     return [graph.call_function(operator.getitem, (rotated, i)) for i in range(2)]
 
 
-def _restore_mrope(graph):
-    """Replace each ``kashi.mrope`` with vLLM's op, which rotates ``query`` and
-    ``key`` in place. The results become those operands, without copies.
+def _mrope_writes(graph, node):
+    """``vllm.mrope`` for ``kashi.mrope``: the in-place call, its arguments,
+    the values of the results, and the operands it writes."""
+    written = list(node.args[1:3])
+    return torch.ops.vllm.mrope.default, node.args, written, written
+
+
+def _triton_writes(graph, node):
+    """``kashi.triton_launch`` for ``kashi.triton_launch_functional``. The
+    buffers the functional op allocates are allocated before ``node``."""
+    tensors, integers, sizes, template, allocations, written = node.args
+
+    def allocate(size, dtype, device, zero):
+        factory = (
+            torch.ops.aten.zeros.default if zero else torch.ops.aten.empty.memory_format
+        )
+        return graph.call_function(factory, (size,), {"dtype": dtype, "device": device})
+
+    with graph.inserting_before(node):
+        launch_tensors = triton.insert_allocations(
+            tensors, sizes, allocations, allocate
+        )
+    return (
+        torch.ops.kashi.triton_launch.default,
+        (launch_tensors, integers, template),
+        [launch_tensors[index] for index in written],
+        [
+            launch_tensors[index]
+            for index in written
+            if launch_tensors[index] in tensors
+        ],
+    )
+
+
+# Functional ops restored in place: name in errors, and the in-place call.
+_IN_PLACE = {
+    torch.ops.kashi.mrope.default: ("vllm.mrope", _mrope_writes),
+    torch.ops.kashi.triton_launch_functional.default: (
+        "Triton launch",
+        _triton_writes,
+    ),
+}
+
+
+def _restore_in_place(graph):
+    """Replace each ``kashi.mrope`` and ``kashi.triton_launch_functional``
+    with the original op, which writes operands in place. Their results
+    become those operands, or buffers allocated for the call, without copies.
 
     Restoring a call makes its old and new values the same nodes, so reads of
     the old ones must be rejected first, while they are still distinct. Calls
-    are restored in graph order: if one rotates the results of another, its
+    are restored in graph order: if one writes the results of another, its
     check also finds later reads of those results.
     """
-    for node in graph.find_nodes(
-        op="call_function", target=torch.ops.kashi.mrope.default
-    ):
-        mutated = node.args[1:3]
-        check_in_place(graph, node, mutated, "vllm.mrope")
+    for node in list(graph.nodes):
+        if node.op != "call_function" or node.target not in _IN_PLACE:
+            continue
+        tag, writes = _IN_PLACE[node.target]
+        target, args, results, written_operands = writes(graph, node)
+        check_in_place(graph, node, written_operands, tag)
         with graph.inserting_before(node):
-            graph.call_function(torch.ops.vllm.mrope.default, node.args)
+            graph.call_function(target, args)
         for result in list(node.users):
-            result.replace_all_uses_with(mutated[result.args[1]])
+            if result.target is not operator.getitem:
+                raise NotImplementedError(
+                    f"{tag} result is used whole by {result.format_node()}"
+                )
+            result.replace_all_uses_with(results[result.args[1]])
             graph.erase_node(result)
         graph.erase_node(node)
 
