@@ -28,7 +28,7 @@ jobs:
           test ! -e /dev/dxg
           df -h .
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl git
+          apt-get install -y --no-install-recommends ca-certificates curl git libgomp1
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
