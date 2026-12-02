@@ -255,6 +255,7 @@ macOS runners; neither currently supplies a GPU. When that suite runs on a host
 with an accessible GPU and the matching PyTorch build, its GPU backend tests run
 on that device instead of being skipped. The vLLM GPU integration fixtures
 currently require NVIDIA CUDA. Linux CI also sets `TRITON_INTERPRET=1`.
+PantheonSim runner tests are skipped on macOS; its manual CI job is Linux-only.
 
 For focused backend tests, `scripts/test_gpu_simulator.py` can use a physical
 GPU or PantheonSim on Linux. For both simulated backends, prepare separate CUDA

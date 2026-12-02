@@ -11,6 +11,10 @@ from types import SimpleNamespace
 
 import pytest
 
+if sys.platform == "darwin":
+    pytest.skip("PantheonSim is not run on macOS", allow_module_level=True)
+
+
 _RUNNER_PATH = Path(__file__).resolve().parents[2] / "scripts" / "test_gpu_simulator.py"
 _SPEC = importlib.util.spec_from_file_location("gpu_simulator_runner", _RUNNER_PATH)
 runner = importlib.util.module_from_spec(_SPEC)
