@@ -161,7 +161,10 @@ jobs:
     timeout-minutes: 30
     env:
       CONDA_OVERRIDE_AMDGPU: '0'
-      PYTHONPATH: python/src
+      # Pytest collects native-backed modules before applying the marker expression.
+      KASHI_DISABLE_CUDA: '1'
+      CMAKE_LINKER_TYPE: MOLD
+      SCCACHE_GHA_ENABLED: 'false'
       COVERAGE_FILE: build/coverage/python.rocm
     steps:
       - uses: actions/checkout@v6
@@ -187,8 +190,8 @@ jobs:
         with:
           pixi-version: v0.82.0
           run-install: false
-      - name: Install locked ROCm dependencies
-        run: pixi install --locked --platform linux-64-rocm --skip kashi
+      - name: Install locked ROCm environment with the published IREE CPU SDK
+        run: pixi install --locked --platform linux-64-rocm
       - name: Python ROCm tests with coverage
         run: >-
           pixi run --locked --no-install vgpu run

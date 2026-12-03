@@ -34,7 +34,7 @@ def run_with_overlay(shim_dir):
 
         env = os.environ.copy()
         env["PYTHONDONTWRITEBYTECODE"] = "1"
-        env["PYTHONPATH"] = os.pathsep.join((tmp, env["PYTHONPATH"]))
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, (tmp, env.get("PYTHONPATH"))))
         env["LD_LIBRARY_PATH"] = os.pathsep.join(
             (*library_paths, env["LD_LIBRARY_PATH"])
         )
@@ -61,14 +61,7 @@ def run_tests(shim_dir):
     print(f"ROCm PyTorch {torch.__version__}: ReLU passed on {props.name}")
 
     return pytest.main(
-        [
-            "-q",
-            "-m",
-            "rocm",
-            "--cov",
-            "--cov-report=",
-            "python/tests/test_iree_sigmoid.py",
-        ]
+        ["-q", "-m", "rocm and not integration", "--cov", "--cov-report="]
     )
 
 
