@@ -158,8 +158,8 @@ jobs:
   pantheonsim-rocm:
     name: PantheonSim ROCm (MI300X)
     runs-on: ubuntu-24.04
-    # No published IREE SDK includes ROCm codegen; a cold editable build builds it from source.
-    timeout-minutes: 240
+    # No published IREE SDK includes ROCm codegen. A cold LLVM build can exceed four hours.
+    timeout-minutes: 330
     env:
       CONDA_OVERRIDE_AMDGPU: '0'
       KASHI_DISABLE_CUDA: '1'
