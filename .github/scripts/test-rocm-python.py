@@ -61,7 +61,7 @@ def run_tests(shim_dir):
     print(f"ROCm PyTorch {torch.__version__}: ReLU passed on {props.name}")
 
     return pytest.main(
-        ["-q", "-m", "rocm and not integration", "--cov", "--cov-report="]
+        ["-v", "-m", "rocm and not integration", "--cov", "--cov-report="]
     )
 
 
