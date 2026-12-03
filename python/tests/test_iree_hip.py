@@ -11,12 +11,17 @@ from kashi.iree_cuda import _metadata
 from kashi.iree_hip import _hip_image, create_hip_kernel
 
 
-def _hsaco(symbol="linked_entry"):
+def _hsaco():
     """Build a minimal ELF64 AMDGPU dynamic symbol table for metadata tests."""
-    strings = b"\0" + symbol.encode() + b"\0" + symbol.encode() + b".kd\0"
+    # This synthetic ELF is not executable. Keeping its layout independent of
+    # pyelftools also lets the tests corrupt specific headers and symbol fields.
+    # ELF sections and symbols: https://gabi.xinuos.com/elf/03-sheader.html
+    # AMDGPU code objects: https://llvm.org/docs/AMDGPUUsage.html#amdgpu-elf-code-object
+    name = b"linked_entry"
+    strings = b"\0" + name + b"\0" + name + b".kd\0"
     symbols = b"\0" * 24
     symbols += struct.pack("<IBBHQQ", 1, 0x12, 0, 1, 0, 1)
-    symbols += struct.pack("<IBBHQQ", len(symbol) + 2, 0x11, 0, 1, 0, 64)
+    symbols += struct.pack("<IBBHQQ", len(name) + 2, 0x11, 0, 1, 0, 64)
     header = bytearray(64)
     header[:16] = b"\x7fELF\x02\x01\x01\x40" + b"\0" * 8
     struct.pack_into(
