@@ -159,7 +159,7 @@ jobs:
     name: PantheonSim ROCm (MI300X)
     runs-on: ubuntu-24.04
     # No published IREE SDK includes ROCm codegen; a cold editable build builds it from source.
-    timeout-minutes: 120
+    timeout-minutes: 240
     env:
       CONDA_OVERRIDE_AMDGPU: '0'
       KASHI_DISABLE_CUDA: '1'
@@ -191,8 +191,10 @@ jobs:
         with:
           pixi-version: v0.82.0
           run-install: false
-      - name: Install locked ROCm environment
-        run: pixi install --locked --platform linux-64-rocm
+      - name: Install locked ROCm dependencies
+        run: pixi install --locked --platform linux-64-rocm --skip kashi
+      - name: Build ROCm-enabled editable Kashi
+        run: pixi run --locked --no-install python -m pip install -v --no-deps -e .
       - name: Python ROCm tests with coverage
         env:
           PYTEST_ADDOPTS: --cov --cov-report= --cov-context=test
@@ -202,6 +204,7 @@ jobs:
           --test 'python/tests/test_iree_sigmoid.py::test_iree_sigmoid_gate_matches_pytorch[float16-mi300x]'
           --test 'python/tests/test_iree_sigmoid.py::test_iree_sigmoid_gate_matches_pytorch[float32-mi300x]'
           --test python/tests/test_iree_hip.py::test_direct_hsaco_on_current_stream_and_graph
+          --test 'python/tests/test_iree_execution.py::test_iree_graph_executes_dynamic_tensors_on_current_stream[native]'
           --test python/tests/test_embedded_iree.py::test_rocm_compiler_emits_hsaco_without_system_rocm
       - name: Verify direct HIP launch branch coverage
         run: |
