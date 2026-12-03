@@ -160,6 +160,66 @@ def test_hip_rejects_non_hsaco_and_truncated_elf(tmp_path):
         create_hip_kernel("example", "entry", artifact_dir=tmp_path)
 
 
+@pytest.mark.parametrize(
+    ("function_info", "descriptor_info", "visibility", "section", "accepted"),
+    [
+        (0x12, 0x01, 0, 1, True),  # Global function, local descriptor.
+        (0x02, 0x11, 0, 1, True),  # Local function, global descriptor.
+        (0x22, 0x01, 3, 1, True),  # Weak, protected function.
+        (0x02, 0x01, 0, 1, False),  # Local symbols are not loader-visible.
+        (0x12, 0x11, 2, 1, False),  # Hidden symbols are not loader-visible.
+        (0x12, 0x11, 0, 0, False),  # Undefined symbols are not exports.
+        (0x12, 0x11, 0, 3, False),  # Section index is outside the ELF.
+    ],
+)
+def test_hip_requires_a_resolvable_dynamic_kernel(
+    tmp_path, function_info, descriptor_info, visibility, section, accepted
+):
+    """Only defined, visible global/weak functions or descriptors may launch."""
+    image = bytearray(_hsaco())
+    # The fixture has a null entry followed by a function and a descriptor.
+    symbols = len(image) - 72
+    for index, info in enumerate((function_info, descriptor_info), 1):
+        struct.pack_into(
+            "<BBH", image, symbols + index * 24 + 4, info, visibility, section
+        )
+    _artifacts(tmp_path, image=image)
+    if accepted:
+        assert callable(create_hip_kernel("example", "entry", artifact_dir=tmp_path))
+    else:
+        with pytest.raises(RuntimeError, match="Missing HSACO kernel symbol"):
+            create_hip_kernel("example", "entry", artifact_dir=tmp_path)
+
+
+def test_hip_rejects_out_of_bounds_symbol_name(tmp_path):
+    """A corrupted string-table offset must not be used to resolve a kernel."""
+    image = bytearray(_hsaco())
+    struct.pack_into("<I", image, len(image) - 48, 0xFFFFFFFF)
+    _artifacts(tmp_path, image=image)
+    with pytest.raises(ValueError, match="Invalid or unsupported HSACO"):
+        create_hip_kernel("example", "entry", artifact_dir=tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("offset", "fmt", "value"),
+    [
+        (16, "<H", 1),  # Relocatable, not a linked shared object.
+        (18, "<H", 62),  # x86-64, not AMDGPU.
+        (40, "<Q", 0xFFFFFFFFFFFFFFFF),  # Section table outside the image.
+        (58, "<H", 8),  # Section header is too small for ELF64.
+        (64 + 2 * 64 + 40, "<I", 3),  # Symbol table links outside the table.
+        (64 + 2 * 64 + 56, "<Q", 16),  # Symbol entries are too small.
+    ],
+)
+def test_hip_rejects_invalid_hsaco_headers(tmp_path, offset, fmt, value):
+    """Malformed or non-AMDGPU images must fail before reaching the HIP driver."""
+    image = bytearray(_hsaco())
+    struct.pack_into(fmt, image, offset, value)
+    _artifacts(tmp_path, image=image)
+    with pytest.raises(ValueError, match="Invalid or unsupported HSACO"):
+        create_hip_kernel("example", "entry", artifact_dir=tmp_path)
+
+
 def test_hip_driver_matches_pytorch_runtime_major(monkeypatch):
     """A different system HIP must not receive PyTorch's stream and pointers."""
     import kashi.iree_hip as hip

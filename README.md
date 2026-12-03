@@ -216,6 +216,8 @@ silently falls back to the ordinary backend. A ROCm-enabled embedded compiler
 is required: ROCm is selected automatically when `/dev/kfd` exists, or set
 `KASHI_ENABLE_ROCM=1` when building without an AMD device. The published IREE
 SDK is CUDA/CPU-only, so ROCm builds compile IREE from source by default.
+Direct HIP launches use `pyelftools` to validate linked HSACO exports; it is a
+runtime dependency installed with Kashi.
 ROCm compilation invokes IREE's packaged `iree-lld` executable. Kashi temporarily
 prepends its directory to the process-wide `PATH` while compiling, then restores
 the previous value; other threads launching processes can observe that change.

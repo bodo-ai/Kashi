@@ -1,13 +1,15 @@
 """Launch IREE ROCm HSACO exports directly on PyTorch's current HIP stream."""
 
 import ctypes
+import io
 import re
-import struct
 import sys
 import threading
 from pathlib import Path
 
 import torch
+from elftools.common.exceptions import ELFError
+from elftools.elf.elffile import ELFFile
 
 from kashi.iree_cuda import _balanced, _create_kernel, _metadata, _split, _unsupported
 
@@ -18,73 +20,81 @@ _FUNCTIONS = {}
 
 
 def _hsaco_symbols(image, symbol):
-    """Check the linked name in the dynamic symbols of an AMDGPU ELF image."""
+    """Require a defined, visible kernel export in an AMDGPU ELF image."""
 
+    # HSACO uses ELF shared objects and AMDGPU kernel descriptor symbols:
+    # https://llvm.org/docs/AMDGPUUsage.html#amdgpu-elf-code-object
     def invalid():
         raise ValueError("Invalid or unsupported HSACO ELF image")
 
-    if len(image) < 64 or image[:7] != b"\x7fELF\x02\x01\x01":
+    wanted = symbol.encode("utf-8")
+    if not wanted or b"\0" in wanted:
         invalid()
     try:
-        kind, machine = struct.unpack_from("<HH", image, 16)
-        section_offset = struct.unpack_from("<Q", image, 40)[0]
-        section_size, section_count = struct.unpack_from("<HH", image, 58)
-        if (kind, machine) != (3, 224) or section_size < 64 or not section_count:
-            invalid()
+        elf = ELFFile(io.BytesIO(image))
+        header = elf.header
         if (
-            section_offset > len(image)
-            or section_count > (len(image) - section_offset) // section_size
+            elf.elfclass != 64
+            or not elf.little_endian
+            or header["e_ident"]["EI_VERSION"] != "EV_CURRENT"
+            or header["e_type"] != "ET_DYN"
+            or header["e_machine"] != "EM_AMDGPU"
         ):
             invalid()
 
-        def section(index):
-            if index >= section_count:
-                invalid()
-            return struct.unpack_from(
-                "<IIQQQQIIQQ", image, section_offset + index * section_size
-            )
-
-        def contents(offset, size):
-            if offset > len(image) or size > len(image) - offset:
-                invalid()
-            return image[offset : offset + size]
-
-        wanted = symbol.encode("utf-8")
-        if not wanted or b"\0" in wanted:
+        count, offset, size = (
+            header["e_shnum"],
+            header["e_shoff"],
+            header["e_shentsize"],
+        )
+        if (
+            not count
+            or size < 64
+            or offset > len(image)
+            or count * size > len(image) - offset
+        ):
             invalid()
-        for index in range(section_count):
-            _, section_type, _, _, offset, size, link, _, _, entry_size = section(index)
-            if section_type != 11:  # SHT_DYNSYM: what the HIP loader can resolve.
+
+        def in_image(section):
+            """Reject truncated tables before pyelftools resolves their contents."""
+            start, length = section["sh_offset"], section["sh_size"]
+            return start <= len(image) and length <= len(image) - start
+
+        for section in elf.iter_sections():
+            if section["sh_type"] != "SHT_DYNSYM":
                 continue
-            if entry_size < 24 or size % entry_size:
+            if (
+                section["sh_link"] >= count
+                or section["sh_entsize"] < 24
+                or not in_image(section)
+                or not in_image(section.stringtable)
+            ):
                 invalid()
-            symbols = contents(offset, size)
-            strings_section = section(link)
-            if strings_section[1] != 3:  # SHT_STRTAB
-                invalid()
-            strings = contents(strings_section[4], strings_section[5])
-            for pos in range(0, len(symbols), entry_size):
-                name_offset, info, visibility, section_index, _, _ = struct.unpack_from(
-                    "<IBBHQQ", symbols, pos
-                )
+            strings = section.stringtable.data()
+            for entry in section.iter_symbols():
+                name_offset = entry["st_name"]
                 if name_offset >= len(strings):
                     invalid()
                 end = strings.find(b"\0", name_offset)
                 if end < 0:
                     invalid()
                 name = strings[name_offset:end]
-                # ROCm may expose the function itself or its kernel descriptor.
-                is_kernel = (name == wanted and (info & 15) == 2) or (
-                    name == wanted + b".kd" and (info & 15) == 1
+                info = entry["st_info"]
+                # HIP may expose the function itself or its kernel descriptor.
+                is_kernel = (name == wanted and info["type"] == "STT_FUNC") or (
+                    name == wanted + b".kd" and info["type"] == "STT_OBJECT"
                 )
+                index = entry["st_shndx"]
                 if (
                     is_kernel
-                    and info >> 4 in (1, 2)
-                    and 0 < section_index < section_count
-                    and visibility & 3 not in (1, 2)
+                    and info["bind"] in ("STB_GLOBAL", "STB_WEAK")
+                    and isinstance(index, int)
+                    and 0 < index < count
+                    and entry["st_other"]["visibility"]
+                    in ("STV_DEFAULT", "STV_PROTECTED")
                 ):
                     return
-    except (struct.error, OverflowError):
+    except (ELFError, OverflowError, ValueError):
         invalid()
     raise RuntimeError(f"Missing HSACO kernel symbol {symbol}")
 
