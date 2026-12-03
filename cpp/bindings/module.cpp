@@ -56,18 +56,15 @@ NB_MODULE(_native, m) {
   m.def(
       "compile_iree",
       [](const std::string &assembly, std::filesystem::path artifactDir,
-         const std::string &target, std::optional<std::string> cudaTarget,
-         std::optional<std::string> rocmTarget) {
+         const std::string &target, std::optional<std::string> cudaTarget) {
         kashi::IreeCompileOptions options{std::move(artifactDir),
                                           kashi::parseIreeBackend(target),
                                           std::move(cudaTarget)};
         options.schema = schemaBoundary;
-        options.rocmTarget = std::move(rocmTarget);
         nb::gil_scoped_release release;
         return kashi::compileIree(assembly, options);
       },
       "Compile Torch MLIR and return the original tensor device.",
       nb::arg("assembly"), nb::arg("artifact_dir"), nb::kw_only(),
-      nb::arg("target"), nb::arg("cuda_target") = nb::none(),
-      nb::arg("rocm_target") = nb::none());
+      nb::arg("target"), nb::arg("cuda_target") = nb::none());
 }

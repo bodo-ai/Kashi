@@ -11,16 +11,13 @@ pixi install --locked
 pixi run python -c 'import kashi._native'
 ```
 
-Pixi installs the project in editable mode. Python source changes are picked up
-automatically. After changing C++ or CMake files, rebuild and reinstall the
-native extension for the selected Pixi platform with:
+Pixi installs the project in editable mode. Python source changes are picked up automatically. After changing C++ or CMake files, rebuild and reinstall with:
 
 ```sh
-pixi run --locked build
+pixi run python -m pip install --no-deps -e .
 ```
 
-This task uses an isolated Python build environment. `test-cpp` configures and
-builds the native test binary itself; PantheonSim is a separate optional build.
+The rebuild uses an isolated Python build environment.
 
 Build a wheel with `pixi run python -m build --wheel`. Standard Python build tools also work without Pixi when the required compiler and build tools are available.
 
@@ -104,17 +101,6 @@ All variants use vLLM 0.33.0 and IREE compiler/runtime 3.14.0. Python 3.12 and t
 
 Use `pixi info` to inspect the selected platform. To select a specific compatible variant, pass `--platform`, for example `pixi run --locked --platform linux-64-cpu test-python`.
 
-For GPU tests, pass the desired platform to both the build and test commands;
-the existing environment can contain a CPU-only PyTorch even on a GPU host:
-
-```sh
-pixi run --locked --platform linux-64-cuda build
-pixi run --locked --platform linux-64-cuda test-python
-```
-
-Use `linux-64-rocm` on a supported AMD host. To inspect the active PyTorch build,
-run `pixi run python -c 'import torch; print(torch.__version__, torch.version.cuda, torch.version.hip, torch.cuda.is_available())'`.
-
 ## Formatting and linting
 
 Run all check-only tasks with `pixi run --locked lint`. The Linux CI job
@@ -167,32 +153,31 @@ Non-scalar integer tensor indexing, used for CPU rotary-embedding caches, is
 normalized to ATen advanced indexing and preserves negative and multidimensional
 indices.
 
-## Experimental IREE GPU execution
+## Experimental IREE CUDA execution
 
 `kashi.iree_backend.compile_iree_backend` is a `torch.compile` backend that
 imports an FX graph as Torch MLIR and sends the unpartitioned module to the
 embedded native compiler. C++ outlines IREE segments and a driver that retains
 custom operations and alias-sensitive PyTorch operations. The reconstructed
-graph executes on CUDA or ROCm. The existing `kashi.backend.compile_fx` continues
-to provide the direct FX-to-MLIR-to-FX round trip.
+graph executes on CUDA. The existing `kashi.backend.compile_fx` continues to
+provide the direct FX-to-MLIR-to-FX round trip.
 
 Set `KASHI_IREE_EXECUTION` before compilation to select the execution mode.
-Native launches run asynchronously on the caller's PyTorch stream and avoid
-the IREE bridge's segment synchronization. IREE runtime execution can instead
-manage work within a segment, for example by coalescing allocations. Kashi does
-not create GPU graphs itself; native launches can participate in external graph
-capture and replay, while runtime execution cannot.
+It is unclear at this time whether direct cuda launching or IREE launching
+is superior.  CUDA launching should have lower overhead as it launches
+asynchronously on the caller's stream and avoids the IREE bridge's segment
+synchronization.  However, IREE may manage work more efficiently within a
+segment such as coalesced allocations.  Kashi doesn't currently create a CUDA
+graph itself but the cuda mode can participate in an external CUDA graph
+capture and replay whereas IREE mode cannot.
 
-- `cuda` (default on NVIDIA): launch individual IREE-generated PTX kernels.
-- `native` (default on AMD): launch individual IREE-generated HSACO kernels
-  through HIP. PyTorch exposes ROCm devices through its `cuda` namespace.
+- `cuda` (default): launch individual IREE-generated PTX kernels on PyTorch's
+  current CUDA stream. Inputs to a kernel must be contiguous and satisfy the
+  generated binding alignment.
 - `iree`: execute each compiled segment through the IREE VM runtime. This mode
   synchronizes the calling stream and copies fresh results device-to-device
-  into PyTorch-owned buffers. It does not support graph capture; for vLLM,
+  into PyTorch-owned buffers. It does not support CUDA graph capture; for vLLM,
   set `cudagraph_mode=CUDAGraphMode.NONE`.
-
-Native-mode kernel inputs must be contiguous and satisfy generated binding
-alignment requirements on both platforms.
 
 For FP16 and BF16 sigmoid, the IREE backend computes in FP32 and casts back
 before consumers, matching PyTorch's intermediate precision and rounding.
@@ -209,19 +194,12 @@ For vLLM, use `backend="kashi.iree_backend.compile_iree_backend"` with
 `CompilationMode.DYNAMO_TRACE_ONCE`. The backend keeps temporary compiler
 artifacts for the lifetime of the compiled callable. To inspect persistent
 artifacts and the reconstructed graph, call `compile_iree_fx(gm, output_dir=...)`
-directly. `IREE_CUDA_TARGET` and `IREE_ROCM_TARGET` override automatic CUDA
-and ROCm architecture selection, respectively. Unknown execution modes,
-unsupported operations, and compiler failures raise errors; neither mode
-silently falls back to the ordinary backend. A ROCm-enabled embedded compiler
-is required: ROCm is selected automatically when `/dev/kfd` exists, or set
-`KASHI_ENABLE_ROCM=1` when building without an AMD device. The published IREE
-SDK is CUDA/CPU-only, so ROCm builds compile IREE from source by default.
-ROCm compilation invokes IREE's packaged `iree-lld` executable. Kashi temporarily
-prepends its directory to the process-wide `PATH` while compiling, then restores
-the previous value; other threads launching processes can observe that change.
+directly. `IREE_CUDA_TARGET` can override automatic CUDA architecture selection.
+Unknown execution modes, unsupported operations, and compiler failures raise
+errors; neither mode silently falls back to the ordinary backend.
 
-GPU execution tests run when a matching CUDA or ROCm device is available.
-Platform-independent IREE tests also run without a GPU.
+The CUDA/PTX compilation test is skipped on macOS, and GPU execution tests run
+only when CUDA is available. Platform-independent IREE tests still run there.
 
 To check Qwen3 inference against uncompiled vLLM on a CUDA GPU, run:
 
@@ -248,55 +226,6 @@ operations and mutation semantics against eager PyTorch, run:
 pixi run --locked test-python -v python/tests/test_iree_execution.py
 ```
 
-### GPU and simulator tests
-
-The main pull-request workflow runs the Python suite on GitHub-hosted Linux and
-macOS runners; neither currently supplies a GPU. When that suite runs on a host
-with an accessible GPU and the matching PyTorch build, its GPU backend tests run
-on that device instead of being skipped. The vLLM GPU integration fixtures
-currently require NVIDIA CUDA. Linux CI also sets `TRITON_INTERPRET=1`.
-
-For focused backend tests, `scripts/test_gpu_simulator.py` can use a physical
-GPU or PantheonSim on Linux. For both simulated backends, prepare separate CUDA
-and ROCm Python environments with pytest, PyTorch, vLLM, IREE compiler/runtime,
-pip, scikit-build-core, nanobind, CMake, Ninja, and a C++ toolchain. PantheonSim
-needs a source checkout, a system GCC C++20 toolchain, and CUDA toolkit headers
-matching the CUDA PyTorch runtime. Build its CLI and both vendor shims with:
-
-```sh
-git clone https://github.com/pantheongpu/pantheonsim.git /path/to/pantheonsim
-PANTHEONSIM_SOURCE=/path/to/pantheonsim pixi run --locked build-pantheonsim
-```
-
-The build is written to `build/pantheonsim`; `PANTHEONSIM_BUILD_DIR` overrides
-that location. `PANTHEONSIM_CC` and `PANTHEONSIM_CXX` override the default
-`/usr/bin/gcc` and `/usr/bin/g++` compilers. Then install this checkout into
-each vendor environment and run:
-
-```sh
-CUDA_PYTHON=/path/to/cuda/bin/python
-ROCM_PYTHON=/path/to/rocm/bin/python
-VGPU="$PWD/build/pantheonsim/vgpu"
-
-CMAKE_ARGS=-DKASHI_ENABLE_ROCM=OFF "$CUDA_PYTHON" -m pip install --no-deps --no-build-isolation -e . -Cbuild-dir=build/scikit-simulator-cuda
-KASHI_DISABLE_CUDA=1 CMAKE_ARGS=-DKASHI_ENABLE_ROCM=ON "$ROCM_PYTHON" -m pip install --no-deps --no-build-isolation -e . -Cbuild-dir=build/scikit-simulator-rocm
-"$CUDA_PYTHON" scripts/test_gpu_simulator.py --backend cuda --python "$CUDA_PYTHON" --simulator "$VGPU" --mode simulator
-"$ROCM_PYTHON" scripts/test_gpu_simulator.py --backend rocm --python "$ROCM_PYTHON" --simulator "$VGPU" --mode simulator
-```
-
-`--mode simulator` forces PantheonSim even when a physical GPU is available.
-The default `--mode auto` prefers a usable physical device; `--mode physical`
-requires one. The runner fails if a selected GPU test is skipped.
-
-Pull requests run the simulated H100 and MI300X cases on GitHub-hosted Linux.
-The MI300X job builds the simulator from patched source and uses the locked
-ROCm PyTorch environment to test direct HIP launches on a PyTorch stream.
-Simulation is functional coverage, not a substitute for physical GPU testing.
-For ROCm simulation the runner creates a temporary PyTorch/ROCm library overlay
-so that the wheel uses the simulator's HIP runtime without modifying the wheel.
-The pinned ROCm 10 PyTorch wheel also requires a PantheonSim build with HIPK/
-KPack device-code support; older builds cannot load its bundled kernels.
-
 ## Tests
 
 The Pixi environment supplies PyTorch, IREE, vLLM, pytest, Catch2 v3, CMake, Ninja, nanobind, Python, and a C++ compiler. A GPU is not required on CPU platforms.
@@ -305,7 +234,6 @@ Run the basic suites from the repository root:
 
 ```sh
 pixi install --locked
-pixi run --locked build
 pixi run test-python
 pixi run test-cpp
 ```

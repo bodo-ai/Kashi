@@ -13,7 +13,7 @@ struct UnsupportedPartition : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
-enum class IreeBackend { CUDA, ROCM, VMVX };
+enum class IreeBackend { CUDA, VMVX };
 
 std::optional<IreeBackend> parseIreeBackend(std::string_view target);
 
@@ -23,8 +23,6 @@ struct IreeCompileOptions {
   std::optional<IreeBackend> target;
   std::optional<std::string> cudaTarget;
   std::function<std::optional<bool>(std::string_view)> schema;
-  // Required for nonempty ROCm partitions; invalid for other backends.
-  std::optional<std::string> rocmTarget;
 };
 
 std::optional<std::string> compileIree(const std::string &assembly,

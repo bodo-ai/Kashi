@@ -10,7 +10,6 @@ from kashi.mlir_to_fx import rebuild_fx
 from torch.utils import _pytree as pytree
 from vllm.forward_context import override_forward_context
 from vllm.model_executor.layers.mamba.ops.cpu.gdn_attention import (
-    cpu_gdn_attention_core,
     register_cpu_gdn_attention_ops,
 )
 
@@ -513,15 +512,6 @@ def test_rebuilt_cpu_gdn_attention_returns_zeros_when_kernel_skips_write():
     context = SimpleNamespace(
         no_compile_layers={"layer.0": object()}, attn_metadata=None
     )
-
-    # vLLM registers this operator for the active platform, which is CUDA on a
-    # GPU host even though this test exercises CPU tensors. Keep the temporary
-    # CPU registration alive only for this test and use vLLM's real kernel.
-    cpu_impl = torch.library.Library("vllm", "IMPL", "CPU")
-    if not torch._C._dispatch_has_kernel_for_dispatch_key(
-        "vllm::cpu_gdn_attention_core", "CPU"
-    ):
-        cpu_impl.impl("cpu_gdn_attention_core", cpu_gdn_attention_core)
 
     with override_forward_context(context):
         result = gm(qkv, b, a, "layer.0", 3)

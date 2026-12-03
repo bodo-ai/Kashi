@@ -17,20 +17,6 @@ if(KASHI_LINT)
   set_property(TARGET _native PROPERTY CXX_CLANG_TIDY "${KASHI_CLANG_TIDY}")
 endif()
 install(TARGETS _native LIBRARY DESTINATION kashi RUNTIME DESTINATION kashi)
-if(IREE_TARGET_BACKEND_ROCM)
-  if(KASHI_IREE_SDK_DIR)
-    set(KASHI_ROCM_BC_DIR "${KASHI_IREE_SDK_DIR}/iree_platform_libs/rocm")
-  else()
-    set(KASHI_ROCM_BC_DIR "${CMAKE_CURRENT_BINARY_DIR}/iree/lib/iree_platform_libs/rocm")
-    add_dependencies(_native iree_compiler_plugins_target_ROCM_GenDeviceLibs)
-  endif()
-  # IREE's embedded compiler searches next to the library containing it,
-  # rather than in IREE's own build directory or the Python compiler wheel.
-  add_custom_command(TARGET _native POST_BUILD
-    COMMAND "${CMAKE_COMMAND}" -E copy_directory "${KASHI_ROCM_BC_DIR}"
-      "$<TARGET_FILE_DIR:_native>/iree_platform_libs/rocm")
-  install(DIRECTORY "${KASHI_ROCM_BC_DIR}/" DESTINATION kashi/iree_platform_libs/rocm)
-endif()
 install(FILES "${KASHI_IREE_SOURCE_DIR}/third_party/llvm-project/mlir/LICENSE.TXT"
   DESTINATION kashi/licenses RENAME MLIR.txt)
 install(FILES "${KASHI_IREE_SOURCE_DIR}/third_party/flatcc/LICENSE"

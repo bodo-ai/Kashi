@@ -1,4 +1,4 @@
-"""Execute partitioned IREE functions as FX calls on PyTorch GPU tensors.
+"""Execute partitioned IREE functions as FX calls on PyTorch CUDA tensors.
 
 This code is triggered when KASHI_IREE_EXECUTION=iree is set.
 IREE's Python DLPack bindings only exchange memory; they do not establish
@@ -9,9 +9,7 @@ returning: a foreign DLPack allocation has no PyTorch allocator stream tracking
 and can otherwise be freed while an asynchronous consumer still uses it.
 """
 
-import ctypes
 import operator
-import os
 import re
 import threading
 from collections.abc import Callable
@@ -57,60 +55,6 @@ def _result_dtype(type_text: str):
     return _TENSOR_DTYPES[match.group(1)]
 
 
-_HIP_DRIVER_LOCK = threading.Lock()
-
-
-def _hip_runtime_driver():
-    """Create an uncached IREE driver using PyTorch's loaded HIP library."""
-    from kashi.iree_hip import _hip_library
-
-    library = _hip_library()._name
-    # IREE's Python binding accepts no driver options. Its HIP factory reads
-    # this environment variable during creation, so serialize our temporary
-    # override and avoid a cached driver that may already use another HIP.
-    with _HIP_DRIVER_LOCK:
-        previous = os.environ.get("IREE_HIP_DYLIB_PATH")
-        os.environ["IREE_HIP_DYLIB_PATH"] = f"file:{library}"
-        try:
-            return rt._binding.create_hal_driver("hip")
-        finally:
-            if previous is None:
-                os.environ.pop("IREE_HIP_DYLIB_PATH", None)
-            else:
-                os.environ["IREE_HIP_DYLIB_PATH"] = previous
-
-
-def _hip_device_uuid(index: int) -> str:
-    """Resolve a PyTorch logical ordinal through the process's HIP runtime."""
-    from kashi.iree_hip import _hip_library
-
-    hip = _hip_library()
-
-    hip.hipDeviceGet.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]
-    hip.hipDeviceGet.restype = ctypes.c_int
-    hip.hipDeviceGetUuid.argtypes = [ctypes.c_void_p, ctypes.c_int]
-    hip.hipDeviceGetUuid.restype = ctypes.c_int
-    device = ctypes.c_int()
-    status = hip.hipDeviceGet(ctypes.byref(device), index)
-    if status:
-        raise RuntimeError(f"hipDeviceGet failed for cuda:{index}: HIP error {status}")
-    uuid = (ctypes.c_ubyte * 16)()
-    status = hip.hipDeviceGetUuid(ctypes.byref(uuid), device)
-    if status:
-        raise RuntimeError(
-            f"hipDeviceGetUuid failed for cuda:{index}: HIP error {status}"
-        )
-    return bytes(uuid).hex()
-
-
-def _normalize_uuid(value, *, hip=False):
-    """Normalize IREE UUID paths, including an optional HIP URI prefix."""
-    text = str(value).lower()
-    if hip:
-        text = text.removeprefix("hip://")
-    return text.removeprefix("gpu-").replace("-", "")
-
-
 class _RuntimeModule:
     """Share per-device VM contexts and exported functions among all segments."""
 
@@ -123,49 +67,34 @@ class _RuntimeModule:
         self._lock = threading.Lock()
 
     def instance(self, index: int):
-        """Get a cached IREE device and bound exports for a PyTorch GPU index.
+        """Get a cached IREE device and bound exports for a PyTorch CUDA index.
 
-        PyTorch calls ROCm devices cuda:N too. HIP's logical ordinal already
-        reflects its visibility masks; its UUID identifies the same device in
-        IREE even if IREE enumerates devices in a different order.
+        Match physical UUIDs rather than assuming IREE and PyTorch enumerate
+        devices identically, particularly with CUDA_VISIBLE_DEVICES or MIG.
+        IREE CUDA and PyTorch both use the CUDA device's primary context.
         """
         with self._lock:
             if index in self._instances:
                 return self._instances[index]
             properties = torch.cuda.get_device_properties(index)
-            is_hip = bool(torch.version.hip)
-            driver_name = "hip" if is_hip else "cuda"
-            reported_uuid = getattr(properties, "uuid", None)
-            if is_hip:
-                # HIP and IREE load the same runtime; never interpret visibility
-                # environment variables as physical indexes ourselves.
-                uuid = _hip_device_uuid(index)
-                if (
-                    reported_uuid is not None
-                    and _normalize_uuid(reported_uuid, hip=True) != uuid
-                ):
-                    raise RuntimeError(
-                        f"PyTorch and HIP UUIDs disagree for cuda:{index}: "
-                        f"{reported_uuid} != {uuid}"
-                    )
-            else:
-                uuid = reported_uuid
-                if uuid is None:
-                    raise RuntimeError(
-                        f"PyTorch did not report a UUID for cuda:{index}"
-                    )
+            uuid = getattr(properties, "uuid", None)
+            if uuid is None:
+                raise RuntimeError(f"PyTorch did not report a UUID for cuda:{index}")
 
-            driver = _hip_runtime_driver() if is_hip else rt.get_driver(driver_name)
+            def normalize_uuid(value):
+                """Normalize CUDA's optional GPU prefix and UUID separators."""
+                return str(value).lower().removeprefix("gpu-").replace("-", "")
+
+            driver = rt.get_driver("cuda")
             devices = [
                 info
                 for info in driver.query_available_devices()
-                if _normalize_uuid(info["path"], hip=is_hip)
-                == _normalize_uuid(uuid, hip=is_hip)
+                if normalize_uuid(info["path"]) == normalize_uuid(uuid)
             ]
             if len(devices) != 1:
                 raise RuntimeError(
                     f"Cannot uniquely match PyTorch cuda:{index} ({uuid}) "
-                    f"to an IREE {driver_name.upper()} device"
+                    "to an IREE CUDA device"
                 )
             device = driver.create_device(devices[0], params=None)
             config = rt.Config(device=device)
@@ -325,10 +254,10 @@ def _export_results(
     output_aliases,
     source_args,
 ):
-    """Export VM results, preserving aliases and safe GPU allocation lifetime.
+    """Export VM results, preserving aliases and safe CUDA allocation lifetime.
 
     Exact source SSA identities restore repeated results and input aliases.
-    Fresh outputs are copied into PyTorch-owned GPU storage and synchronized:
+    Fresh outputs are copied into PyTorch-owned CUDA storage and synchronized:
     PyTorch's allocator cannot track asynchronous uses of IREE-owned memory.
     No tensor data passes through host memory.
     """
@@ -421,9 +350,9 @@ def runtime_segment_handlers(
     """Create VMFB handlers using signatures and aliases from native IR.
 
     Each handler accepts ``(graph, args)`` and returns the segment's flat FX
-    live-outs. The first call on a GPU loads and caches its VM context.
-    Scalar-only segments require ``device`` to name a PyTorch ``cuda:N``
-    index, including on ROCm. Stream waits preclude GPU graph capture.
+    live-outs. The first call on a CUDA device loads and caches its VM context.
+    Scalar-only segments require ``device`` to name a CUDA index. IREE's
+    synchronous ABI and stream waits preclude CUDA graph capture.
     """
     functions = _segment_functions(partitioned_module)
     runtime = _RuntimeModule(vmfb_path, device, tuple(functions))

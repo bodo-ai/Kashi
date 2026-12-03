@@ -106,9 +106,6 @@ def package(build, output):
     cuda = cache["IREE_TARGET_BACKEND_CUDA"]
     if cuda not in {"ON", "OFF"} or (cuda == "ON" and system != "Linux"):
         raise ValueError(f"Unexpected CUDA setting for {system}: {cuda}")
-    rocm = cache.get("IREE_TARGET_BACKEND_ROCM", "OFF")
-    if rocm not in {"ON", "OFF"} or (rocm == "ON" and system != "Linux"):
-        raise ValueError(f"Unexpected ROCm setting for {system}: {rocm}")
     core = rule(graph, r"CMakeFiles/kashi_core.dir/.*iree_partition\.cpp\.o: ")
     compiler_plugin = rule(
         graph, r"iree/.*kashi_iree_plugin.dir/.*registration\.cpp\.o: "
@@ -136,13 +133,6 @@ def package(build, output):
         roots = {source: "source", generated: "generated"}
         for root, name in roots.items():
             copy_headers(root, stage / name, cuda_toolkit)
-        if rocm == "ON":
-            # The consumer's embedded compiler needs IREE's device libraries,
-            # not just the headers and archives used to link it.
-            shutil.copytree(
-                generated / "lib/iree_platform_libs/rocm",
-                stage / "iree_platform_libs/rocm",
-            )
         if cuda_notice:
             notice = stage / "licenses/CUDA.txt"
             notice.parent.mkdir()
@@ -153,7 +143,6 @@ def package(build, output):
             f'set(KASHI_SDK_SYSTEM "{system}")',
             f'set(KASHI_SDK_ARCH "{arch}")',
             f'set(KASHI_SDK_CUDA "{cuda}")',
-            f'set(KASHI_SDK_ROCM "{rocm}")',
             'set(KASHI_IREE_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/source")',
         ]
         if deployment:
