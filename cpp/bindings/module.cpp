@@ -21,8 +21,9 @@ std::optional<bool> schemaBoundary(std::string_view name) {
                              : std::string(name.substr(dot + 1));
   nb::object aten = nb::module_::import_("torch").attr("ops").attr("aten");
   nb::object packet = nb::getattr(aten, base.c_str(), nb::none());
-  if (packet.is_none() || !nb::hasattr(packet, "overloads"))
+  if (packet.is_none() || !nb::hasattr(packet, "overloads")) {
     return std::nullopt;
+  }
   bool found = false;
   for (nb::handle item : packet.attr("overloads")()) {
     if (nb::cast<std::string>(item) == overload) {
@@ -30,19 +31,22 @@ std::optional<bool> schemaBoundary(std::string_view name) {
       break;
     }
   }
-  if (!found)
+  if (!found) {
     return std::nullopt;
+  }
   nb::object schema = nb::getattr(packet, overload.c_str()).attr("_schema");
   for (nb::handle result : nb::getattr(schema, "returns")) {
-    if (!nb::getattr(result, "alias_info").is_none())
+    if (!nb::getattr(result, "alias_info").is_none()) {
       return true;
+    }
   }
   // Python exposes the top-level alias info but not nested contained-type
   // annotations. Treat any annotated argument as a boundary too, so list
   // element aliasing or writes cannot be mistaken for pure value semantics.
   for (nb::handle argument : nb::getattr(schema, "arguments")) {
-    if (!nb::getattr(argument, "alias_info").is_none())
+    if (!nb::getattr(argument, "alias_info").is_none()) {
       return true;
+    }
   }
   return false;
 }

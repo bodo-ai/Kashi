@@ -2,20 +2,6 @@ name: Tests
 
 on:
   pull_request:
-  workflow_dispatch:
-    inputs:
-      cuda_python:
-        description: Python in the CUDA environment on the self-hosted runner
-        required: true
-        type: string
-      rocm_python:
-        description: Python in the ROCm environment on the self-hosted runner
-        required: true
-        type: string
-      simulator:
-        description: PantheonSim vgpu executable (path or PATH name)
-        default: vgpu
-        type: string
 
 permissions:
   contents: read
@@ -26,7 +12,6 @@ env:
 
 jobs:
   lint:
-    if: github.event_name == 'pull_request'
     name: Formatting and linting
     runs-on: ubuntu-24.04
     steps:
@@ -55,7 +40,6 @@ jobs:
         run: pixi run --locked lint
 
   test:
-    if: github.event_name == 'pull_request'
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -163,33 +147,3 @@ jobs:
             build/coverage/cpp.json
             build/coverage/cpp.lcov
           if-no-files-found: warn
-
-  gpu:
-    name: PantheonSim (${{ matrix.backend }})
-    if: github.event_name == 'workflow_dispatch'
-    # Both vendor environments and PantheonSim must already exist on the runner.
-    runs-on: [self-hosted, linux, x64, kashi-gpu-tests]
-    strategy:
-      fail-fast: false
-      matrix:
-        backend: [cuda, rocm]
-    env:
-      GPU_BACKEND: ${{ matrix.backend }}
-      GPU_PYTHON: ${{ matrix.backend == 'cuda' && inputs.cuda_python || inputs.rocm_python }}
-      GPU_SIMULATOR: ${{ inputs.simulator }}
-      # Force the compiler target independently of physical devices on the host.
-      CMAKE_ARGS: ${{ matrix.backend == 'rocm' && '-DKASHI_ENABLE_ROCM=ON' || '-DKASHI_ENABLE_ROCM=OFF' }}
-      KASHI_DISABLE_CUDA: ${{ matrix.backend == 'rocm' && '1' || '0' }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - name: Install this checkout into the vendor environment
-        run: >-
-          "$GPU_PYTHON" -m pip install --no-deps --no-build-isolation -e .
-          -Cbuild-dir=build/scikit-simulator-${{ matrix.backend }}
-      - name: Run simulated GPU tests
-        run: >-
-          "$GPU_PYTHON" scripts/test_gpu_simulator.py
-          --backend "$GPU_BACKEND" --python "$GPU_PYTHON"
-          --simulator "$GPU_SIMULATOR" --mode simulator

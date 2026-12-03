@@ -319,8 +319,9 @@ PartitionResult partitionInput(Invocation &invocation, const fs::path &dir,
   writeModule(*partition.segments, dir / "partitioned.mlir", diagnostics);
   writeModule(*partition.driver, dir / "driver.mlir", diagnostics);
   bool empty = partition.segments->getBody()->empty();
-  if (empty)
+  if (empty) {
     return {std::move(partition.sourceDevice), true};
+  }
   invocation.putModule(std::move(partition.segments),
                        "verify partitioned module");
   return {std::move(partition.sourceDevice), false};
@@ -484,10 +485,12 @@ compile(const std::string &assembly, const IreeCompileOptions &options,
   const fs::path dir = fs::absolute(options.artifactDir);
   Diagnostics diagnostics(dir / "iree-compile.log");
   const auto &backend = getBackendConfig(options, diagnostics);
-  if (options.cudaTarget && backend.backend != IreeBackend::CUDA)
+  if (options.cudaTarget && backend.backend != IreeBackend::CUDA) {
     diagnostics.fail("configuration", "cuda_target is required only for CUDA");
-  if (options.rocmTarget && backend.backend != IreeBackend::ROCM)
+  }
+  if (options.rocmTarget && backend.backend != IreeBackend::ROCM) {
     diagnostics.fail("configuration", "rocm_target is required only for ROCM");
+  }
   // CPU-only SDKs may omit GPU target flags. Driver-only graphs still work
   // because target configuration is deferred until a segment needs lowering.
   const auto session = createSession(diagnostics);
@@ -495,21 +498,24 @@ compile(const std::string &assembly, const IreeCompileOptions &options,
   Invocation invocation(session, diagnostics);
   invocation.parse(source);
   auto partition = partitionInput(invocation, dir, options, diagnostics);
-  if (partition.empty)
+  if (partition.empty) {
     return std::move(partition.sourceDevice);
+  }
   const auto &architecture = backend.backend == IreeBackend::ROCM
                                  ? options.rocmTarget
                                  : options.cudaTarget;
-  if (backend.architectureFlag && !architecture)
+  if (backend.architectureFlag && !architecture) {
     diagnostics.fail("configuration",
                      backend.backend == IreeBackend::ROCM
                          ? "rocm_target is required only for ROCM"
                          : "cuda_target is required only for CUDA");
+  }
   configureBackend(session, backend, architecture, diagnostics);
   std::error_code error;
   fs::create_directories(dir / "phases", error);
-  if (error)
+  if (error) {
     diagnostics.fail("create phase directory", error.message());
+  }
   lowerWithCheckpoints(invocation, dir, backend.backend, testPipeline,
                        diagnostics);
   return std::move(partition.sourceDevice);

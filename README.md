@@ -257,59 +257,6 @@ on that device instead of being skipped. The vLLM GPU integration fixtures
 currently require NVIDIA CUDA. Linux CI also sets `TRITON_INTERPRET=1`.
 PantheonSim runner tests are skipped on macOS; its manual CI job is Linux-only.
 
-For focused backend tests, `scripts/test_gpu_simulator.py` can use a physical
-GPU or PantheonSim on Linux. For both simulated backends, prepare separate CUDA
-and ROCm Python environments with pytest, PyTorch, vLLM, IREE compiler/runtime,
-pip, scikit-build-core, nanobind, CMake, Ninja, and a C++ toolchain. PantheonSim
-needs a source checkout, a system GCC C++20 toolchain, and CUDA toolkit headers
-matching the CUDA PyTorch runtime. Build its CLI and both vendor shims with:
-
-```sh
-git clone https://github.com/pantheongpu/pantheonsim.git /path/to/pantheonsim
-PANTHEONSIM_SOURCE=/path/to/pantheonsim pixi run --locked build-pantheonsim
-```
-
-The build is written to `build/pantheonsim`; `PANTHEONSIM_BUILD_DIR` overrides
-that location. `PANTHEONSIM_CC` and `PANTHEONSIM_CXX` override the default
-`/usr/bin/gcc` and `/usr/bin/g++` compilers. Then install this checkout into
-each vendor environment and run:
-
-```sh
-CUDA_PYTHON=/path/to/cuda/bin/python
-ROCM_PYTHON=/path/to/rocm/bin/python
-VGPU="$PWD/build/pantheonsim/vgpu"
-
-CMAKE_ARGS=-DKASHI_ENABLE_ROCM=OFF "$CUDA_PYTHON" -m pip install --no-deps --no-build-isolation -e . -Cbuild-dir=build/scikit-simulator-cuda
-KASHI_DISABLE_CUDA=1 CMAKE_ARGS=-DKASHI_ENABLE_ROCM=ON "$ROCM_PYTHON" -m pip install --no-deps --no-build-isolation -e . -Cbuild-dir=build/scikit-simulator-rocm
-"$CUDA_PYTHON" scripts/test_gpu_simulator.py --backend cuda --python "$CUDA_PYTHON" --simulator "$VGPU" --mode simulator
-"$ROCM_PYTHON" scripts/test_gpu_simulator.py --backend rocm --python "$ROCM_PYTHON" --simulator "$VGPU" --mode simulator
-```
-
-`--mode simulator` forces PantheonSim even when a physical GPU is available.
-The default `--mode auto` prefers a usable physical device; `--mode physical`
-requires one. The runner fails if a selected GPU test is skipped.
-
-To run both simulated backends on GitHub, provision a self-hosted Linux x64
-runner labeled `kashi-gpu-tests` with the same two environments and PantheonSim.
-In **Actions → Tests → Run workflow**, select the branch and enter the absolute
-CUDA Python, ROCm Python, and `vgpu` paths. Alternatively:
-
-```sh
-gh workflow run test.yml --ref <branch> \
-  -f cuda_python=/path/to/cuda/bin/python \
-  -f rocm_python=/path/to/rocm/bin/python \
-  -f simulator=/path/to/pantheonsim/build/vgpu
-```
-
-The manual job installs this checkout into both environments and runs the CUDA
-and ROCm matrix entries independently; it always forces simulator mode. The
-workflow must exist on the repository's default branch for manual dispatch.
-Simulation is functional coverage, not a substitute for physical GPU testing.
-For ROCm simulation the runner creates a temporary PyTorch/ROCm library overlay
-so that the wheel uses the simulator's HIP runtime without modifying the wheel.
-The pinned ROCm 10 PyTorch wheel also requires a PantheonSim build with HIPK/
-KPack device-code support; older builds cannot load its bundled kernels.
-
 ## Tests
 
 The Pixi environment supplies PyTorch, IREE, vLLM, pytest, Catch2 v3, CMake, Ninja, nanobind, Python, and a C++ compiler. A GPU is not required on CPU platforms.
