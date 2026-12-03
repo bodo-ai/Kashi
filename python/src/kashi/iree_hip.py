@@ -4,7 +4,6 @@ import ctypes
 import io
 import re
 import sys
-import threading
 from pathlib import Path
 
 import torch
@@ -13,7 +12,6 @@ from elftools.elf.elffile import ELFFile
 
 from kashi.iree_cuda import _balanced, _create_kernel, _metadata, _split, _unsupported
 
-_LOCK = threading.RLock()
 _DRIVER = None
 _MODULES = {}
 _FUNCTIONS = {}
@@ -198,50 +196,49 @@ def _hip_library():
 def _driver():
     """Load HIP lazily and initialize it in PyTorch's existing process."""
     global _DRIVER
-    with _LOCK:
-        if _DRIVER is not None:
-            return _DRIVER
-        # A system HIP from a different release cannot safely consume PyTorch
-        # streams or pointers, even if its unversioned soname happens to load.
-        lib = _hip_library()
-        signatures = {
-            "hipInit": ([ctypes.c_uint], ctypes.c_int),
-            "hipCtxGetCurrent": ([ctypes.POINTER(ctypes.c_void_p)], ctypes.c_int),
-            "hipModuleLoadData": (
-                [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p],
-                ctypes.c_int,
-            ),
-            "hipModuleGetFunction": (
-                [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_char_p],
-                ctypes.c_int,
-            ),
-            "hipModuleLaunchKernel": (
-                [
-                    ctypes.c_void_p,
-                    ctypes.c_uint,
-                    ctypes.c_uint,
-                    ctypes.c_uint,
-                    ctypes.c_uint,
-                    ctypes.c_uint,
-                    ctypes.c_uint,
-                    ctypes.c_uint,
-                    ctypes.c_void_p,
-                    ctypes.POINTER(ctypes.c_void_p),
-                    ctypes.c_void_p,
-                ],
-                ctypes.c_int,
-            ),
-            "hipGetErrorString": ([ctypes.c_int], ctypes.c_char_p),
-        }
-        try:
-            for name, (args, result) in signatures.items():
-                function = getattr(lib, name)
-                function.argtypes, function.restype = args, result
-        except AttributeError as exc:
-            raise RuntimeError(f"IREE HIP driver is missing {name}") from exc
-        _check(lib, "hipInit", lib.hipInit(0))
-        _DRIVER = lib
-        return lib
+    if _DRIVER is not None:
+        return _DRIVER
+    # A system HIP from a different release cannot safely consume PyTorch
+    # streams or pointers, even if its unversioned soname happens to load.
+    lib = _hip_library()
+    signatures = {
+        "hipInit": ([ctypes.c_uint], ctypes.c_int),
+        "hipCtxGetCurrent": ([ctypes.POINTER(ctypes.c_void_p)], ctypes.c_int),
+        "hipModuleLoadData": (
+            [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p],
+            ctypes.c_int,
+        ),
+        "hipModuleGetFunction": (
+            [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_char_p],
+            ctypes.c_int,
+        ),
+        "hipModuleLaunchKernel": (
+            [
+                ctypes.c_void_p,
+                ctypes.c_uint,
+                ctypes.c_uint,
+                ctypes.c_uint,
+                ctypes.c_uint,
+                ctypes.c_uint,
+                ctypes.c_uint,
+                ctypes.c_uint,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.c_void_p,
+            ],
+            ctypes.c_int,
+        ),
+        "hipGetErrorString": ([ctypes.c_int], ctypes.c_char_p),
+    }
+    try:
+        for name, (args, result) in signatures.items():
+            function = getattr(lib, name)
+            function.argtypes, function.restype = args, result
+    except AttributeError as exc:
+        raise RuntimeError(f"IREE HIP driver is missing {name}") from exc
+    _check(lib, "hipInit", lib.hipInit(0))
+    _DRIVER = lib
+    return lib
 
 
 def _check(lib, name, status):
@@ -254,32 +251,31 @@ def _check(lib, name, status):
 
 def _function_handle(lib, context, image, symbol):
     """Retain modules and functions for the lifetime of their HIP context."""
-    with _LOCK:
-        key = (context, image)
-        module = _MODULES.get(key)
-        if module is None:
-            # The HSACO is binary and can contain NULs; pass the entire image.
-            storage = ctypes.create_string_buffer(image)
-            module = ctypes.c_void_p()
-            _check(
-                lib,
-                "hipModuleLoadData",
-                lib.hipModuleLoadData(ctypes.byref(module), storage),
-            )
-            _MODULES[key] = module
-        fkey = (key, symbol)
-        function = _FUNCTIONS.get(fkey)
-        if function is None:
-            function = ctypes.c_void_p()
-            _check(
-                lib,
-                "hipModuleGetFunction",
-                lib.hipModuleGetFunction(
-                    ctypes.byref(function), module, symbol.encode("utf-8")
-                ),
-            )
-            _FUNCTIONS[fkey] = function
-        return function
+    key = (context, image)
+    module = _MODULES.get(key)
+    if module is None:
+        # The HSACO is binary and can contain NULs; pass the entire image.
+        storage = ctypes.create_string_buffer(image)
+        module = ctypes.c_void_p()
+        _check(
+            lib,
+            "hipModuleLoadData",
+            lib.hipModuleLoadData(ctypes.byref(module), storage),
+        )
+        _MODULES[key] = module
+    fkey = (key, symbol)
+    function = _FUNCTIONS.get(fkey)
+    if function is None:
+        function = ctypes.c_void_p()
+        _check(
+            lib,
+            "hipModuleGetFunction",
+            lib.hipModuleGetFunction(
+                ctypes.byref(function), module, symbol.encode("utf-8")
+            ),
+        )
+        _FUNCTIONS[fkey] = function
+    return function
 
 
 def _launch_hip(image, symbol, shared, grid, block, stream, params, export):
