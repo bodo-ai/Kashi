@@ -219,6 +219,16 @@ TEST_CASE(
                 .find("cuda_target is required only for CUDA") !=
             std::string::npos);
   }
+  SECTION("ROCm architecture cannot be passed to VMVX") {
+    kashi::IreeCompileOptions options{dir, IreeBackend::VMVX, {}};
+    options.rocmTarget = "gfx942";
+    REQUIRE_THROWS_WITH(
+        kashi::compileIree(fixture, options),
+        Catch::Matchers::ContainsSubstring("configuration failed"));
+    REQUIRE(artifacts.read("iree-compile.log")
+                .find("rocm_target is required only for ROCM") !=
+            std::string::npos);
+  }
   SECTION("the diagnostic log cannot be opened") {
     fs::create_directory(dir / "iree-compile.log");
     REQUIRE_THROWS_WITH(
@@ -396,6 +406,22 @@ TEST_CASE("CUDA manifest errors identify the failed join or output") {
   CHECK(!fs::exists(artifacts.directory / "kernel_manifest.json"));
 }
 
+#ifndef KASHI_TEST_ROCM_CODEGEN
+TEST_CASE("HIP manifests require a ROCm-enabled compiler") {
+  Artifacts artifacts;
+  mlir::MLIRContext context;
+  auto module = makeCudaExecutable(context, ".entry kernel() {}", 0);
+  std::string diagnostic;
+  mlir::ScopedDiagnosticHandler handler(
+      &context, [&](mlir::Diagnostic &d) { diagnostic = d.str(); });
+  REQUIRE(
+      mlir::failed(kashi::writeHipManifest(*module, artifacts.directory, {})));
+  REQUIRE(diagnostic ==
+          "embedded IREE compiler was built without ROCm support");
+  REQUIRE_FALSE(fs::exists(artifacts.directory / "kernel_manifest.json"));
+}
+#endif
+
 #ifdef __linux__
 // Force a real write failure at the Flow snapshot stage.
 TEST_CASE("Compiler artifact write errors are recoverable") {
@@ -457,6 +483,17 @@ TEST_CASE("CUDA checkpoints preserve colliding Flow export identities") {
   auto ptx = split.read("kernel_0.ptx");
   REQUIRE(ptx.find(".entry kashi_kernel_0(") != std::string::npos);
   REQUIRE(ptx.find(".entry kashi_kernel_1(") != std::string::npos);
+}
+
+TEST_CASE("CUDA compilation reports manifest output failures") {
+  Artifacts artifacts;
+  REQUIRE(fs::create_directory(artifacts.directory / "kernel_manifest.json"));
+  REQUIRE_THROWS_WITH(
+      kashi::compileIree(fixture,
+                         {artifacts.directory, IreeBackend::CUDA, "sm_80"}),
+      Catch::Matchers::ContainsSubstring("resolve linked GPU exports failed"));
+  REQUIRE(artifacts.read("iree-compile.log").find("cannot open") !=
+          std::string::npos);
 }
 #endif
 

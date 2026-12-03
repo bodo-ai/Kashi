@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shutil
 import sys
 
 import pytest
@@ -91,6 +92,69 @@ def test_rocm_backend_finds_bundled_lld(tmp_path, monkeypatch):
     )
     assert result.hsaco_files
     assert os.environ["PATH"] == ""
+
+
+def test_rocm_driver_only_graph_needs_no_linker(tmp_path, monkeypatch):
+    """An absent linker must not prevent compiling a graph with no GPU segments."""
+    from iree.compiler.tools import binaries
+    from kashi.iree_backend import compile_iree_fx
+
+    def missing_linker(name):
+        assert name == "iree-lld"
+        raise ValueError("linker unavailable")
+
+    monkeypatch.setattr(binaries, "find_tool", missing_linker)
+    monkeypatch.setenv("KASHI_IREE_EXECUTION", "native")
+    compiled = compile_iree_fx(
+        _alias_only_graph(), output_dir=tmp_path, rocm_target="gfx942"
+    )
+    source = torch.arange(4.0)
+    torch.testing.assert_close(compiled.graph(source), source.view(2, 2))
+    assert compiled.kernel_manifest is None
+
+
+def test_rocm_linker_path_is_restored_after_error(tmp_path, monkeypatch):
+    """Temporarily exposing the bundled linker must not leak PATH changes."""
+    from kashi.iree_backend import _rocm_linker_path
+
+    linker = tmp_path / "iree-lld"
+    linker.write_text("#!/bin/sh\nexit 0\n")
+    linker.chmod(0o755)
+    monkeypatch.setenv("IREE_TOOL_PATH", str(tmp_path))
+    monkeypatch.delenv("PATH", raising=False)
+    with (
+        pytest.raises(RuntimeError, match="compilation failed"),
+        _rocm_linker_path(True),
+    ):
+        assert shutil.which("iree-lld") == str(linker)
+        raise RuntimeError("compilation failed")
+    assert "PATH" not in os.environ
+
+
+def test_compile_rejects_conflicting_gpu_targets(tmp_path):
+    """The caller must select one architecture rather than silently ignoring one."""
+    from kashi.iree_backend import compile_iree_fx
+
+    with pytest.raises(ValueError, match="cuda_target and rocm_target"):
+        compile_iree_fx(
+            _alias_only_graph(),
+            output_dir=tmp_path,
+            cuda_target="sm_80",
+            rocm_target="gfx942",
+        )
+
+
+def test_missing_linked_kernel_is_reported(tmp_path):
+    """A broken Flow-to-manifest join identifies the missing kernel."""
+    from kashi.iree_backend import _annotate_kernel_metadata
+    from kashi.iree_reassembly import IreeKernel
+
+    graph = torch.fx.Graph()
+    kernel = graph.call_function(IreeKernel("executable", "export"), ())
+    graph.output(kernel)
+    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+    with pytest.raises(RuntimeError, match=r"Missing linked ptx kernel:.*export"):
+        _annotate_kernel_metadata(gm, tmp_path, {}, kind="ptx")
 
 
 @pytest.mark.skipif(
