@@ -2,7 +2,6 @@
 
 import json
 import re
-import sys
 
 import pytest
 import torch
@@ -77,9 +76,6 @@ def _depends_on(node, source):
 
 
 @cuda_codegen_only
-@pytest.mark.skipif(
-    sys.platform == "darwin", reason="CUDA/PTX integration is not exercised on macOS"
-)
 def test_compile_iree_fx_reassembles_real_ptx_and_custom_boundary(
     tmp_path, monkeypatch
 ):
@@ -245,9 +241,6 @@ def test_backend_cleans_workspace_when_compilation_fails(tmp_path, monkeypatch):
 
 
 @cuda_codegen_only
-@pytest.mark.skipif(
-    sys.platform == "darwin", reason="CUDA/PTX compilation is unavailable"
-)
 def test_iree_runtime_mode_builds_real_segment_calls_without_a_gpu(
     tmp_path, monkeypatch
 ):
@@ -365,9 +358,6 @@ module {
 
 
 @cuda_codegen_only
-@pytest.mark.skipif(
-    sys.platform == "darwin", reason="The public IREE backend requires CUDA compilation"
-)
 def test_compile_iree_fx_rejects_float_crossing_custom_boundary(tmp_path):
     """An unsupported segment live-out fails before a driver is emitted."""
     from kashi.iree_backend import compile_iree_fx

@@ -3,8 +3,6 @@
 Graphs are plain Python functions traced with ``make_fx`` on fake tensors.
 """
 
-import sys
-
 import pytest
 import torch
 import vllm._custom_ops  # noqa # registers torch.ops._C
@@ -319,7 +317,6 @@ def test_import_without_flag_keeps_custom_ops():
 
 
 @cuda_codegen_only
-@pytest.mark.skipif(sys.platform == "darwin", reason="IREE CUDA compilation")
 def test_partitioned_artifact_keeps_tags(tmp_path):
     """Tags survive the IREE pipeline into ``partitioned.mlir``."""
     from kashi.iree_backend import compile_iree_fx

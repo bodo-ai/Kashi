@@ -1,6 +1,7 @@
 """Mark GPU tests and select visible devices for in-process vLLM tests."""
 
 import math
+import sys
 
 import pytest
 import torch
@@ -8,6 +9,9 @@ import torch
 _cuda_device_required = pytest.mark.skipif(
     not torch.version.cuda or not torch.cuda.is_available(),
     reason="CUDA device required",
+)
+skip_iree_gpu_on_macos = pytest.mark.skipif(
+    sys.platform == "darwin", reason="IREE GPU backends are not exercised on macOS"
 )
 
 
@@ -17,7 +21,8 @@ def cuda_gpu_required(test):
 
 
 def cuda_codegen_only(test):
-    """Select a CUDA compilation test on both CPU and CUDA runners."""
+    """Select CUDA compilation without a GPU, skipping on macOS."""
+    test = skip_iree_gpu_on_macos(test)
     return pytest.mark.cuda(pytest.mark.cuda_codegen_only(test))
 
 
