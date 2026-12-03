@@ -5,6 +5,7 @@ import iree.runtime as rt
 import pytest
 import torch
 from fx_test_utils import RecordExamples
+from gpu_test_utils import skip_iree_gpu_on_macos
 from kashi.importer import _import_fx
 from torch._subclasses.fake_tensor import FakeTensorMode
 
@@ -14,10 +15,16 @@ from torch._subclasses.fake_tensor import FakeTensorMode
     [
         ("local-task", "llvm-cpu", "--iree-llvmcpu-target-cpu=generic"),
         pytest.param(
-            "cuda", "cuda", "--iree-cuda-target=sm_80", marks=pytest.mark.cuda
+            "cuda",
+            "cuda",
+            "--iree-cuda-target=sm_80",
+            marks=[pytest.mark.cuda, skip_iree_gpu_on_macos],
         ),
         pytest.param(
-            "hip", "rocm", "--iree-rocm-target=gfx942", marks=pytest.mark.rocm
+            "hip",
+            "rocm",
+            "--iree-rocm-target=gfx942",
+            marks=[pytest.mark.rocm, skip_iree_gpu_on_macos],
         ),
     ],
     ids=["cpu", "h100", "mi300x"],
