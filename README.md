@@ -4,7 +4,7 @@ An experimental ML compiler that captures PyTorch FX graphs, translates them to 
 
 ## Development setup
 
-Install [Pixi 0.82.0 or newer](https://pixi.sh/latest/installation/). The supported development platforms are Linux x86-64 and macOS on Apple silicon. On macOS, install Xcode Command Line Tools (`xcode-select --install`), including the Apple SDK.
+Install [Pixi 0.84.2 or newer](https://pixi.sh/latest/installation/). The supported development platforms are Linux x86-64 and macOS on Apple silicon. On macOS, install Xcode Command Line Tools (`xcode-select --install`), including the Apple SDK.
 
 ```sh
 pixi install --locked

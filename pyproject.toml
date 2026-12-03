@@ -31,7 +31,7 @@ extend-select = ["I"]
 
 [tool.pixi.workspace]
 channels = ["conda-forge"]
-requires-pixi = ">=0.82.0"
+requires-pixi = ">=0.84.2"
 platforms = [
   { name = "linux-64-cuda", platform = "linux-64", cuda = { driver = "13.0", arch = "7.5" }, glibc = "2.39" },
   { name = "linux-64-rocm", platform = "linux-64", amdgpu = true, glibc = "2.39" },
