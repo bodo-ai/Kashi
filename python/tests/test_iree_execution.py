@@ -2,6 +2,7 @@
 
 import pytest
 import torch
+from gpu_test_utils import cuda_gpu_required
 
 _LIB = torch.library.Library("kashi_iree_execution", "FRAGMENT")
 _LIB.define("write(Tensor(a!) out, Tensor value) -> ()")
@@ -61,11 +62,7 @@ def test_cuda_target_uses_the_graph_device(monkeypatch):
     assert _cuda_target(None, "cuda:1") == "sm_90"
 
 
-@pytest.mark.cuda
-@pytest.mark.skipif(
-    not torch.version.cuda or not torch.cuda.is_available(),
-    reason="CUDA device required",
-)
+@cuda_gpu_required
 @pytest.mark.parametrize(
     "mode", [None, "cuda", "iree"], ids=["default", "cuda", "iree"]
 )
@@ -99,11 +96,7 @@ def test_iree_graph_executes_dynamic_tensors_on_current_stream(
     stream.synchronize()
 
 
-@pytest.mark.cuda
-@pytest.mark.skipif(
-    not torch.version.cuda or not torch.cuda.is_available(),
-    reason="CUDA device required",
-)
+@cuda_gpu_required
 @pytest.mark.parametrize("mode", ["cuda", "iree"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_iree_reduced_precision_sigmoid_matches_torch(
@@ -135,11 +128,7 @@ def test_iree_reduced_precision_sigmoid_matches_torch(
     torch.testing.assert_close(actual, model(gate, value), rtol=0, atol=0)
 
 
-@pytest.mark.cuda
-@pytest.mark.skipif(
-    not torch.version.cuda or not torch.cuda.is_available(),
-    reason="CUDA device required",
-)
+@cuda_gpu_required
 @pytest.mark.parametrize("mode", ["cuda", "iree"])
 def test_iree_graph_preserves_mutating_custom_boundary(tmp_path, monkeypatch, mode):
     """Both modes must preserve writes consumed by later compiled segments."""
@@ -166,11 +155,7 @@ def test_iree_graph_preserves_mutating_custom_boundary(tmp_path, monkeypatch, mo
     torch.testing.assert_close(actual, -expected)
 
 
-@pytest.mark.cuda
-@pytest.mark.skipif(
-    not torch.version.cuda or not torch.cuda.is_available(),
-    reason="CUDA device required",
-)
+@cuda_gpu_required
 @pytest.mark.parametrize("mode", ["cuda", "iree"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_iree_graph_matmul_matches_torch(tmp_path, monkeypatch, mode, dtype):
@@ -195,11 +180,7 @@ def test_iree_graph_matmul_matches_torch(tmp_path, monkeypatch, mode, dtype):
     torch.testing.assert_close(actual, model(a, b))
 
 
-@pytest.mark.cuda
-@pytest.mark.skipif(
-    not torch.version.cuda or not torch.cuda.is_available(),
-    reason="CUDA device required",
-)
+@cuda_gpu_required
 @pytest.mark.parametrize("mode", ["cuda", "iree"])
 @pytest.mark.parametrize("destination", ["cuda", "cpu"])
 def test_iree_to_copy_preserves_noncontiguous_input(
@@ -226,11 +207,7 @@ def test_iree_to_copy_preserves_noncontiguous_input(
     assert source.count_nonzero() == 19
 
 
-@pytest.mark.cuda
-@pytest.mark.skipif(
-    not torch.version.cuda or not torch.cuda.is_available(),
-    reason="CUDA device required",
-)
+@cuda_gpu_required
 @pytest.mark.parametrize("mode", ["cuda", "iree"])
 def test_iree_graph_preserves_split_view_mutation(tmp_path, monkeypatch, mode):
     """A custom mutation of a split view must update its original tensor."""
@@ -260,11 +237,7 @@ def test_iree_graph_preserves_split_view_mutation(tmp_path, monkeypatch, mode):
     assert right.untyped_storage().data_ptr() == x.untyped_storage().data_ptr()
 
 
-@pytest.mark.cuda
-@pytest.mark.skipif(
-    not torch.version.cuda or not torch.cuda.is_available(),
-    reason="CUDA device required",
-)
+@cuda_gpu_required
 @pytest.mark.parametrize("mode", ["cuda", "iree"])
 def test_iree_graph_keeps_distinct_outputs_independent(tmp_path, monkeypatch, mode):
     """IREE common-subexpression elimination must not create new aliases."""
@@ -290,11 +263,7 @@ def test_iree_graph_keeps_distinct_outputs_independent(tmp_path, monkeypatch, mo
     torch.testing.assert_close(second, expected)
 
 
-@pytest.mark.cuda
-@pytest.mark.skipif(
-    not torch.version.cuda or not torch.cuda.is_available(),
-    reason="CUDA device required",
-)
+@cuda_gpu_required
 @pytest.mark.parametrize("mode", ["cuda", "iree"])
 def test_torch_compile_iree_backend_keeps_artifacts_alive(monkeypatch, mode):
     """The public backend can execute repeatedly without a caller-owned directory."""
@@ -316,11 +285,7 @@ def test_torch_compile_iree_backend_keeps_artifacts_alive(monkeypatch, mode):
     torch.testing.assert_close(compiled(x + 2), -(x + 2))
 
 
-@pytest.mark.cuda
-@pytest.mark.skipif(
-    not torch.version.cuda or not torch.cuda.is_available(),
-    reason="CUDA device required",
-)
+@cuda_gpu_required
 def test_direct_cuda_backend_supports_graph_replay(monkeypatch):
     """Direct launches participate in CUDA graph capture and replay."""
     from kashi.iree_backend import compile_iree_backend

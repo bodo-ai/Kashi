@@ -1,9 +1,25 @@
-"""Select visible CUDA or ROCm devices for in-process vLLM integration tests."""
+"""Mark GPU tests and select visible devices for in-process vLLM tests."""
 
 import math
 
 import pytest
 import torch
+
+_cuda_device_required = pytest.mark.skipif(
+    not torch.version.cuda or not torch.cuda.is_available(),
+    reason="CUDA device required",
+)
+
+
+def cuda_gpu_required(test):
+    """Select a PyTorch CUDA test and skip it without a CUDA device."""
+    return pytest.mark.cuda(_cuda_device_required(test))
+
+
+def cuda_codegen_only(test):
+    """Select a CUDA compilation test on both CPU and CUDA runners."""
+    return pytest.mark.cuda(pytest.mark.cuda_codegen_only(test))
+
 
 # vLLM validates this fraction of total memory at startup even when the KV
 # cache has an explicit size. Reserve headroom for its NCCL and cuBLAS setup.

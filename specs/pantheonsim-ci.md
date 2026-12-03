@@ -14,10 +14,11 @@ Use a separate CUDA/ROCm matrix and the existing pytest and Catch2 runners. A si
 | --- | --- | --- |
 | CPU | No `cuda` or `rocm` marker | No `[cuda]` or `[rocm]` tag |
 | CUDA | `@pytest.mark.cuda` | `[cuda]` |
+| CPU and CUDA (compiler-only) | `@cuda_codegen_only` | — |
 | ROCm | `@pytest.mark.rocm` | `[rocm]` |
 | Either GPU backend | Both decorators | `[cuda][rocm]` |
 
-Register Python markers and use strict marker validation. CPU test and coverage entry points exclude both GPU annotations. Use `python -m pytest -m cuda` or `-m rocm` to select the backend, and `ctest --test-dir build/test-cpp -L '^cuda$'` or `-L '^rocm$'` for a configured native build. A test with both annotations is selected on either backend. Keep availability skips at the test and leave compiler-only tests unmarked.
+Register Python markers and use strict marker validation. CPU test and coverage entry points exclude GPU execution but keep tests marked `cuda_codegen_only`. Use `python -m pytest -m cuda` to select both CUDA compilation and execution tests, `-m rocm` to select ROCm execution, and `ctest --test-dir build/test-cpp -L '^cuda$'` or `-L '^rocm$'` for a configured native build. A test with both backend annotations is selected on either backend. Use `@cuda_gpu_required` for tests that need a PyTorch CUDA device; it applies the `cuda` marker and skips when no CUDA device is available.
 
 ## Container and CI contract
 
