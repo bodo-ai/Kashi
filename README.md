@@ -279,6 +279,9 @@ test command configures and builds its own tree on each run. Until genuine
 C++ tests are added, it reports `no native tests yet` rather than claiming
 that an empty suite passed.
 
+`python -m pytest -m cuda` selects both CUDA compilation and execution tests.
+The CPU test and coverage tasks still run CUDA compilation tests without a GPU.
+
 Linux CPU CI sets `TRITON_INTERPRET=1` for the Python coverage run because
 vLLM's Triton CPU sampler can fail with an illegal instruction on some CI
 processors. The vLLM Qwen3 parity test still runs, but this job does not test

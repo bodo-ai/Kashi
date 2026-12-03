@@ -22,6 +22,7 @@ addopts = ["--import-mode=importlib", "--strict-markers"]
 markers = [
   "integration: runs a real vLLM engine end to end (deselect with -m 'not integration')",
   "cuda: requires the CUDA backend",
+  "cuda_codegen_only: compiles for CUDA without requiring a GPU",
   "rocm: requires the ROCm backend",
 ]
 
@@ -70,8 +71,8 @@ tabulate = "*"
 
 [tool.pixi.tasks]
 build = "python -m pip install --no-deps -e ."
-test-python = "python -m pytest -m 'not cuda and not rocm'"
-coverage-python = "python -m pytest -m 'not cuda and not rocm' --cov --cov-report=term-missing --cov-report=xml:build/coverage/python.xml --cov-report=markdown:build/coverage/python.md"
+test-python = "python -m pytest -m '(not cuda or cuda_codegen_only) and not rocm'"
+coverage-python = "python -m pytest -m '(not cuda or cuda_codegen_only) and not rocm' --cov --cov-report=term-missing --cov-report=xml:build/coverage/python.xml --cov-report=markdown:build/coverage/python.md"
 test-cpp = "python scripts/test_cpp.py"
 test-mutation = "python scripts/test_mutation.py"
 format-python = "ruff format python scripts"

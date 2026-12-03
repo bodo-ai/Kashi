@@ -8,6 +8,7 @@ import sys
 
 import pytest
 import torch
+from gpu_test_utils import cuda_codegen_only
 from iree.compiler import ir
 from kashi.mlir_to_fx import rebuild_fx
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -77,6 +78,7 @@ def _depends_on(node, source):
     )
 
 
+@cuda_codegen_only
 @pytest.mark.skipif(
     not torch.version.hip and os.environ.get("KASHI_TEST_ROCM_COMPILER") != "1",
     reason="ROCm-enabled embedded compiler required",
@@ -333,6 +335,7 @@ def test_backend_cleans_workspace_when_compilation_fails(tmp_path, monkeypatch):
     assert not list(tmp_path.iterdir())
 
 
+@cuda_codegen_only
 @pytest.mark.skipif(
     sys.platform == "darwin", reason="CUDA/PTX compilation is unavailable"
 )
@@ -452,6 +455,7 @@ module {
     assert first is data and second is data
 
 
+@cuda_codegen_only
 @pytest.mark.skipif(
     sys.platform == "darwin", reason="The public IREE backend requires CUDA compilation"
 )

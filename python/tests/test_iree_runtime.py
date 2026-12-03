@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from gpu_test_utils import cuda_gpu_required
 
 compiler = pytest.importorskip("iree.compiler")
 pytest.importorskip("iree.runtime")
@@ -346,11 +347,7 @@ def test_runtime_dynamic_results_alias_and_lifetime(compiled_module):
         )
 
 
-@pytest.mark.cuda
-@pytest.mark.skipif(
-    not torch.version.cuda or not torch.cuda.is_available(),
-    reason="CUDA device required",
-)
+@cuda_gpu_required
 def test_runtime_noncontiguous_passthrough_preserves_mutation(compiled_module):
     """Passing an imported strided tensor through a segment retains its alias."""
     path, partition = compiled_module
@@ -362,11 +359,7 @@ def test_runtime_noncontiguous_passthrough_preserves_mutation(compiled_module):
     torch.testing.assert_close(source, torch.full_like(source, 9))
 
 
-@pytest.mark.cuda
-@pytest.mark.skipif(
-    not torch.version.cuda or not torch.cuda.is_available(),
-    reason="CUDA device required",
-)
+@cuda_gpu_required
 def test_runtime_keeps_fresh_results_independent(compiled_module):
     """Fresh source results do not alias even when IREE reuses storage."""
     from kashi.iree_runtime import _export_results
@@ -395,11 +388,7 @@ def test_runtime_keeps_fresh_results_independent(compiled_module):
     )
 
 
-@pytest.mark.cuda
-@pytest.mark.skipif(
-    not torch.version.cuda or not torch.cuda.is_available(),
-    reason="CUDA device required",
-)
+@cuda_gpu_required
 def test_runtime_restores_unsigned_tensor_dtype(compiled_module):
     """Signless IREE bytes retain the unsigned Torch dtype and bit patterns."""
     from kashi.iree_runtime import _export_results
@@ -427,11 +416,7 @@ def test_runtime_restores_unsigned_tensor_dtype(compiled_module):
     )
 
 
-@pytest.mark.cuda
-@pytest.mark.skipif(
-    not torch.version.cuda or not torch.cuda.is_available(),
-    reason="CUDA device required",
-)
+@cuda_gpu_required
 def test_runtime_requires_device_for_scalar_only_segment(compiled_module):
     """A scalar-only invocation must not pick an unrelated default GPU."""
     path, partition = compiled_module
@@ -440,11 +425,7 @@ def test_runtime_requires_device_for_scalar_only_segment(compiled_module):
         graph(12)
 
 
-@pytest.mark.cuda
-@pytest.mark.skipif(
-    not torch.version.cuda or not torch.cuda.is_available(),
-    reason="CUDA device required",
-)
+@cuda_gpu_required
 def test_runtime_uses_explicit_device_for_scalar_only_segment(compiled_module):
     """Scalar-only segments can run when their device is explicitly known."""
     path, partition = compiled_module
@@ -457,11 +438,7 @@ def test_runtime_uses_explicit_device_for_scalar_only_segment(compiled_module):
     assert graph(12) == (12,)
 
 
-@pytest.mark.cuda
-@pytest.mark.skipif(
-    not torch.version.cuda or not torch.cuda.is_available(),
-    reason="CUDA device required",
-)
+@cuda_gpu_required
 def test_runtime_rejects_cuda_graph_capture(compiled_module):
     """The synchronous runtime bridge must fail before capture can deadlock."""
     path, partition = compiled_module
