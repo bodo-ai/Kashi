@@ -16,6 +16,10 @@ _SPEC = importlib.util.spec_from_file_location("gpu_simulator_runner", _RUNNER_P
 runner = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(runner)
 
+requires_linux_simulator = pytest.mark.skipif(
+    sys.platform != "linux", reason="PantheonSim requires Linux"
+)
+
 
 def test_auto_prefers_usable_physical_device():
     assert runner.choose_mode("auto", True) == "physical"
@@ -179,6 +183,7 @@ def test_skipped_gpu_tests_fail_the_run():
     assert session.exitstatus == 1
 
 
+@requires_linux_simulator
 def test_rocm_simulator_overlays_torch_and_sdk_without_altering_installation(
     tmp_path, monkeypatch
 ):
@@ -284,11 +289,11 @@ def test_rocm_simulator_overlays_torch_and_sdk_without_altering_installation(
     assert not (torch / "nested" / "__pycache__").exists()
 
 
+@requires_linux_simulator
 def test_rocm_simulator_reports_missing_hip_shim(tmp_path, monkeypatch, capsys):
     simulator = tmp_path / "vgpu"
     simulator.write_text("#!/bin/sh\nexit 0\n")
     simulator.chmod(0o755)
-    monkeypatch.setattr(runner.sys, "platform", "linux")
     assert (
         runner.main(
             ["--backend", "rocm", "--mode", "simulator", "--simulator", str(simulator)]
@@ -298,6 +303,7 @@ def test_rocm_simulator_reports_missing_hip_shim(tmp_path, monkeypatch, capsys):
     assert "HIP shim" in capsys.readouterr().err
 
 
+@requires_linux_simulator
 def test_rocm_simulator_reports_package_discovery_failure(tmp_path, capsys):
     shim = tmp_path / "shim"
     shim.mkdir()
@@ -328,6 +334,7 @@ def test_rocm_simulator_reports_package_discovery_failure(tmp_path, capsys):
     assert "package lookup failed" in error
 
 
+@requires_linux_simulator
 def test_rocm_simulator_cleans_overlay_when_shim_load_fails(
     tmp_path, monkeypatch, capfd
 ):
