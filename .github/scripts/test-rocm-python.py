@@ -23,6 +23,10 @@ def run_with_overlay(shim_dir, pytest_args):
                 if source.name != "lib":
                     (target / source.name).symlink_to(source)
             for source in (package / "lib").iterdir():
+                # The AMD SMI wheel prefers the SDK's absolute .so.27 path.
+                # Let it fall back to the simulator's unversioned shim instead.
+                if source.name.startswith("libamd_smi.so"):
+                    continue
                 if source.name.startswith(
                     ("libamdhip64.so", "libhsa-runtime64.so", "librocm_smi64.so")
                 ):
@@ -61,6 +65,17 @@ def run_tests(shim_dir, pytest_args):
     x = torch.tensor([-1.0, 2.0], device="cuda")
     assert x.relu().cpu().tolist() == [0.0, 2.0]
     print(f"ROCm PyTorch {torch.__version__}: ReLU passed on {props.name}")
+
+    import amdsmi
+
+    amdsmi.amdsmi_init()
+    try:
+        handles = amdsmi.amdsmi_get_processor_handles()
+        assert len(handles) == 1, handles
+        arch = amdsmi.amdsmi_get_gpu_asic_info(handles[0])["target_graphics_version"]
+        assert arch == "gfx942", arch
+    finally:
+        amdsmi.amdsmi_shut_down()
 
     return pytest.main(
         pytest_args
