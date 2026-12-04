@@ -252,12 +252,11 @@ pixi run --locked test-python -v python/tests/test_iree_execution.py
 
 ### GPU and simulator tests
 
-The main pull-request workflow runs the Python suite on GitHub-hosted Linux and
-macOS runners; neither currently supplies a GPU. When that suite runs on a host
-with an accessible GPU and the matching PyTorch build, its GPU backend tests run
-on that device instead of being skipped. The vLLM GPU integration fixtures
-currently require NVIDIA CUDA. Linux CI also sets `TRITON_INTERPRET=1`.
-PantheonSim runner tests are skipped on macOS; its manual CI job is Linux-only.
+The main pull-request workflow runs CPU tests on GitHub-hosted Linux and macOS
+runners and selected CUDA and ROCm tests in separate Linux PantheonSim jobs.
+Run hardware tests with a matching PyTorch build and `pytest -m cuda` or
+`pytest -m rocm`. The vLLM GPU fixtures select a visible device for either
+backend; individual tests may require a specific backend.
 
 ## Tests
 
@@ -296,6 +295,11 @@ Qwen3.8-27B dummy model: one Gated DeltaNet layer followed by one full-attention
 layer. The original model repeats three Gated DeltaNet layers and one
 full-attention layer; the reduced model fits on smaller test GPUs and does not
 load pretrained weights.
+
+Qwen3.8 FP8 parity tests cover the FX round trip and IREE VMFB execution on
+supported CUDA and ROCm devices, plus direct kernel launches on CUDA. The
+ROCm VMFB test requires a ROCm-enabled embedded IREE build; it is not selected
+by the required MI300X simulator job.
 
 On CPU, the test initializes attention output only when vLLM skips attention
 during its dummy profiling pass. Real prefill and decode use vLLM's normal

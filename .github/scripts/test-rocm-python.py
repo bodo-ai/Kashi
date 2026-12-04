@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 
-def run_with_overlay(shim_dir):
+def run_with_overlay(shim_dir, pytest_args):
     # The SDK opens HIP by absolute path, so LD_LIBRARY_PATH alone is not enough.
     with TemporaryDirectory() as tmp:
         overlay = Path(tmp)
@@ -38,10 +38,12 @@ def run_with_overlay(shim_dir):
         env["LD_LIBRARY_PATH"] = os.pathsep.join(
             (*library_paths, env["LD_LIBRARY_PATH"])
         )
-        return subprocess.call([sys.executable, "-u", __file__, "overlay"], env=env)
+        return subprocess.call(
+            [sys.executable, "-u", __file__, "--overlay", *pytest_args], env=env
+        )
 
 
-def run_tests(shim_dir):
+def run_tests(shim_dir, pytest_args):
     ctypes.CDLL("libamdhip64.so.7", mode=ctypes.RTLD_GLOBAL)
     ctypes.CDLL("libhsa-runtime64.so.1", mode=ctypes.RTLD_GLOBAL)
 
@@ -61,10 +63,14 @@ def run_tests(shim_dir):
     print(f"ROCm PyTorch {torch.__version__}: ReLU passed on {props.name}")
 
     return pytest.main(
-        ["-v", "-m", "rocm and not integration", "--cov", "--cov-report="]
+        pytest_args
+        or ["-v", "-m", "rocm and not integration", "--cov", "--cov-report="]
     )
 
 
 if __name__ == "__main__":
     shim_dir = Path(os.environ["VGPU_SHIM_DIR"])
-    sys.exit(run_with_overlay(shim_dir) if len(sys.argv) == 1 else run_tests(shim_dir))
+    args = sys.argv[1:]
+    if args[:1] == ["--overlay"]:
+        sys.exit(run_tests(shim_dir, args[1:]))
+    sys.exit(run_with_overlay(shim_dir, args))

@@ -2,7 +2,7 @@
 
 ## Goal
 
-Run small GPU execution tests on CPU-hosted Linux pull-request runners using PantheonSim. Cover CUDA and ROCm from Python and C++. Preserve existing CPU coverage and keep GPU compiler-only tests on CPU. Simulation checks correctness, not performance or hardware parity.
+Run small CUDA and ROCm Python execution tests on CPU-hosted Linux pull-request runners using PantheonSim. Preserve existing CPU coverage and keep GPU compiler-only tests on CPU. Simulation checks correctness, not performance or hardware parity.
 
 ## Approach
 
@@ -22,6 +22,7 @@ Register Python markers and use strict marker validation. CPU test and coverage 
 
 ## Simulator and CI contract
 
-- Both GPU jobs build PantheonSim from pinned source on CPU-hosted Linux runners instead of using the published Docker image.
+- The H100 job uses the digest-pinned PantheonSim CUDA Docker image for CUDA launch and sigmoid parity tests. The MI300X job builds pinned PantheonSim source with HIPK support and uses locked ROCm PyTorch for sigmoid and direct HIP launch coverage. Both jobs use `vgpu run` without physical GPUs.
+- The MI300X job uses the published CPU-only embedded IREE SDK and excludes vLLM integration tests. Qwen3.8 IREE parity on ROCm requires a ROCm-enabled embedded compiler and is not part of required simulator CI.
 - Existing CPU test, coverage, and mutation jobs keep their CPU selections. Production dependency locks remain unchanged.
 - Combine Linux CPU, H100, and MI300X Python line and branch coverage before applying the changed-line gate. Include GPU execution code in the gate; use the Linux native report for C++.
