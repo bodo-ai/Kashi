@@ -1,16 +1,36 @@
-"""CPU execution coverage for the IREE importer's sigmoid promotion."""
+"""CPU, CUDA, and HIP execution coverage for IREE sigmoid promotion."""
 
 import iree.compiler
 import iree.runtime as rt
 import pytest
 import torch
 from fx_test_utils import RecordExamples
+from gpu_test_utils import skip_iree_gpu_on_macos
 from kashi.importer import _import_fx
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 
+@pytest.mark.parametrize(
+    ("driver", "backend", "target"),
+    [
+        ("local-task", "llvm-cpu", "--iree-llvmcpu-target-cpu=generic"),
+        pytest.param(
+            "cuda",
+            "cuda",
+            "--iree-cuda-target=sm_80",
+            marks=[pytest.mark.cuda, skip_iree_gpu_on_macos],
+        ),
+        pytest.param(
+            "hip",
+            "rocm",
+            "--iree-rocm-target=gfx942",
+            marks=[pytest.mark.rocm, skip_iree_gpu_on_macos],
+        ),
+    ],
+    ids=["cpu", "h100", "mi300x"],
+)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
-def test_iree_sigmoid_gate_matches_pytorch_on_cpu(dtype):
+def test_iree_sigmoid_gate_matches_pytorch(dtype, driver, backend, target):
     """The sigmoid must round to the input dtype before its consumer multiplies."""
     # The first pair differs by one FP16 step when IREE computes sigmoid in FP16.
     gate = torch.tensor(
@@ -33,15 +53,14 @@ def test_iree_sigmoid_gate_matches_pytorch_on_cpu(dtype):
         RecordExamples(gm).run(mode.from_tensor(gate), mode.from_tensor(value))
 
     imported = _import_fx(gm, promote_iree_sigmoid=True)
-    # The embedded VMVX target cannot lower FP16 arithmetic; use IREE's CPU
-    # compiler and runtime so the promoted graph is still executed end to end.
+    # Use IREE's compiler and runtime to execute the imported graph end to end.
     vmfb = iree.compiler.compile_str(
         str(imported.module),
-        target_backends=["llvm-cpu"],
+        target_backends=[backend],
         input_type="torch",
-        extra_args=["--iree-llvmcpu-target-cpu=generic"],
+        extra_args=[target],
     )
-    config = rt.Config("local-task")
+    config = rt.Config(driver)
     module = rt.VmModule.from_flatbuffer(config.vm_instance, vmfb, warn_if_copy=False)
     bound = rt.load_vm_module(module, config=config)
     actual = torch.from_numpy(

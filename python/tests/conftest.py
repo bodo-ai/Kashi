@@ -22,7 +22,7 @@ def repo_root():
 @pytest.fixture(scope="session")
 def vllm_gpu_device():
     """Select one visible GPU because vLLM retains its mapping process-wide."""
-    if not torch.version.cuda or not torch.cuda.is_available():
+    if not (torch.version.cuda or torch.version.hip) or not torch.cuda.is_available():
         return None
     # Prefer a device that can run the large FP8 test, but permit the smaller
     # SimpleVllm test (which budgets 50%) when no GPU can run Qwen3.8.
@@ -30,7 +30,7 @@ def vllm_gpu_device():
         min_free_bytes=0,
         min_gpu_memory_utilization=0.5,
         preferred_free_bytes=7 * 1024**3,
-        preferred_cuda_major=8,
+        preferred_cuda_major=8 if torch.version.cuda else 0,
     )
 
 

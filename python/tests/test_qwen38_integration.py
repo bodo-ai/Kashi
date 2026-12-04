@@ -207,14 +207,30 @@ def _compare(model_dir, compilation_config, *, expect_fp8, rtol=1e-4, gpu_device
 @pytest.mark.parametrize(
     "reduced_precision", [False, True], ids=["fp32-accum", "default-bf16"]
 )
-@pytest.mark.parametrize("mode", ["fx", "cuda", "iree"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        pytest.param("fx", marks=[pytest.mark.cuda, pytest.mark.rocm]),
+        pytest.param("cuda", marks=pytest.mark.cuda),
+        pytest.param("iree", marks=pytest.mark.cuda),
+    ],
+)
 def test_qwen38_fp8_gpu_matches_uncompiled(
     request, monkeypatch, tmp_path, mode, reduced_precision, vllm_device
 ):
     """Match 0.6B's FX, direct CUDA, and IREE-runtime parity tests using FP8."""
+    if mode != "fx" and not torch.version.cuda:
+        pytest.skip("IREE execution requires CUDA")
     gpu_test_utils.require_gpu(
-        vllm_device, min_free_bytes=_MIN_GPU_BYTES, min_cuda_major=8
+        vllm_device,
+        min_free_bytes=_MIN_GPU_BYTES,
+        min_cuda_major=8 if torch.version.cuda else 0,
     )
+    if torch.version.hip:
+        from vllm.platforms import current_platform
+
+        if not current_platform.supports_fp8():
+            pytest.skip("selected ROCm device does not support FP8")
 
     import backend_spy
     from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode

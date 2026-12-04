@@ -3,11 +3,10 @@
 Graphs are plain Python functions traced with ``make_fx`` on fake tensors.
 """
 
-import sys
-
 import pytest
 import torch
 import vllm._custom_ops  # noqa # registers torch.ops._C
+from gpu_test_utils import cuda_codegen_only, cuda_gpu_required
 from kashi.decompose import DECOMPOSED_FROM_KEY, decompose_custom_ops
 from kashi.importer import import_fx
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -317,7 +316,7 @@ def test_import_without_flag_keeps_custom_ops():
     assert "kashi.decomposed" not in asm
 
 
-@pytest.mark.skipif(sys.platform == "darwin", reason="IREE CUDA compilation")
+@cuda_codegen_only
 def test_partitioned_artifact_keeps_tags(tmp_path):
     """Tags survive the IREE pipeline into ``partitioned.mlir``."""
     from kashi.iree_backend import compile_iree_fx
@@ -334,7 +333,7 @@ def test_partitioned_artifact_keeps_tags(tmp_path):
 # --- Parity with vLLM's real kernels (CUDA only). -----------------------------
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="vLLM _C kernels need CUDA")
+@cuda_gpu_required
 @pytest.mark.parametrize(
     "program, inputs",
     [
