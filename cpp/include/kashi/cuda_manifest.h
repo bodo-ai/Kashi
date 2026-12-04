@@ -8,8 +8,9 @@
 
 namespace kashi {
 
-// Names returned by identifyCudaKernels are interned in the invocation's MLIR
-// context and remain valid while that context lives.
+// Kernel identities are interned in the invocation's MLIR context and remain
+// valid while that context lives. The Flow renaming logic is shared by CUDA
+// and HIP so linked exports can be traced back to their original dispatches.
 struct KernelIdentity {
   // Original Flow executable symbol, the outer manifest key.
   llvm::StringRef executable;
@@ -32,5 +33,10 @@ identifyCudaKernels(mlir::ModuleOp module);
 mlir::LogicalResult
 writeCudaManifest(mlir::ModuleOp module, const std::filesystem::path &directory,
                   const std::vector<KernelIdentity> &identities);
+
+// Resolve the same Flow identities against HIP exports and write HSACO images.
+mlir::LogicalResult
+writeHipManifest(mlir::ModuleOp module, const std::filesystem::path &directory,
+                 const std::vector<KernelIdentity> &identities);
 
 } // namespace kashi

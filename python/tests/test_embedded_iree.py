@@ -1,6 +1,10 @@
 """Exercise the private compiler without a compiler executable or CUDA device."""
 
+import os
+from pathlib import Path
+
 import pytest
+import torch
 from iree.compiler import ir
 from kashi import _native
 
@@ -27,6 +31,42 @@ def test_parse_error_does_not_poison_next_invocation(tmp_path):
     )
     assert "func.func @main" in (good / "driver.mlir").read_text()
     assert (good / "flow.mlir").is_file()
+
+
+def test_rocm_driver_only_graph_requires_no_gpu_or_target(tmp_path):
+    """Driver-only ROCm graphs need neither a GPU nor ROCm code generation."""
+    _native.compile_iree(
+        "module { func.func @main() { return } }", str(tmp_path), target="rocm"
+    )
+    assert (tmp_path / "driver.mlir").is_file()
+    assert not (tmp_path / "module.vmfb").exists()
+
+
+@pytest.mark.skipif(
+    not torch.version.hip and os.environ.get("KASHI_TEST_ROCM_COMPILER") != "1",
+    reason="ROCm-enabled embedded compiler required",
+)
+def test_rocm_compiler_emits_hsaco_without_system_rocm(tmp_path, monkeypatch):
+    """The embedded ROCm compiler must find its packaged device bitcode."""
+    from iree.compiler.tools.binaries import find_tool
+
+    # The private C++ entry point has no Python backend to expose IREE's linker.
+    monkeypatch.setenv(
+        "PATH", str(Path(find_tool("iree-lld")).parent), prepend=os.pathsep
+    )
+    _native.compile_iree(
+        """module {
+          func.func @main(%x: !torch.vtensor<[4],f32>) -> !torch.vtensor<[4],f32> {
+            %y = torch.aten.relu %x : !torch.vtensor<[4],f32> -> !torch.vtensor<[4],f32>
+            return %y : !torch.vtensor<[4],f32>
+          }
+        }""",
+        str(tmp_path),
+        target="rocm",
+        rocm_target="gfx942",
+    )
+    assert (tmp_path / "module.vmfb").is_file()
+    assert list(tmp_path.glob("kernel_*.hsaco"))
 
 
 def test_partition_preserves_resource_payload_and_source_location(tmp_path):

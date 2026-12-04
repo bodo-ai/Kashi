@@ -69,13 +69,16 @@ def test_cpu_triton_round_trip_preserves_mutation_and_dynamic_grid(meta_key):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
-@pytest.mark.parametrize("mode", ["fx", "cuda", "iree"])
+@pytest.mark.parametrize("mode", ["fx", "hip" if torch.version.hip else "cuda", "iree"])
 def test_triton_launch_preserves_mutation_and_dynamic_grid(tmp_path, monkeypatch, mode):
     """A later compiled operation must consume the values written by Triton."""
     from kashi.backend import compile_fx
     from kashi.iree_backend import compile_iree_fx
 
-    monkeypatch.setenv("KASHI_IREE_EXECUTION", mode if mode != "fx" else "cuda")
+    monkeypatch.setenv(
+        "KASHI_IREE_EXECUTION",
+        mode if mode != "fx" else ("hip" if torch.version.hip else "cuda"),
+    )
     torch._dynamo.reset()
 
     def backend(gm, inputs):

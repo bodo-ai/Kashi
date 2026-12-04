@@ -116,10 +116,11 @@ module {
   Operation *allocation = nullptr;
   Operation *mutation = nullptr;
   for (Operation &op : main.getBody().front()) {
-    if (op.getName().getStringRef() == "torch.aten.zeros")
+    if (op.getName().getStringRef() == "torch.aten.zeros") {
       allocation = &op;
-    else if (op.getName().getStringRef() == "torch.operator")
+    } else if (op.getName().getStringRef() == "torch.operator") {
       mutation = &op;
+    }
   }
   REQUIRE(allocation);
   REQUIRE(mutation);
@@ -342,12 +343,13 @@ module {
   Operation *mutation = nullptr;
   for (Operation &op : body) {
     auto name = op.getName().getStringRef();
-    if (name == "torch.aten.split_with_sizes")
+    if (name == "torch.aten.split_with_sizes") {
       split = &op;
-    else if (name == "torch.prim.ListUnpack")
+    } else if (name == "torch.prim.ListUnpack") {
       unpack = &op;
-    else if (name == "torch.operator")
+    } else if (name == "torch.operator") {
       mutation = &op;
+    }
   }
   REQUIRE(split);
   REQUIRE(unpack);

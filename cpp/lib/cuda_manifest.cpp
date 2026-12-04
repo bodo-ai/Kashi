@@ -5,6 +5,12 @@
 #include "iree/hal/utils/executable_header.h"
 #include "iree/schemas/cuda_executable_def_reader.h"
 #include "iree/schemas/cuda_executable_def_verifier.h"
+#ifdef KASHI_ENABLE_ROCM_CODEGEN
+#include "iree/schemas/hip_executable_def_reader.h"
+#include "iree/schemas/hip_executable_def_verifier.h"
+#include "llvm/Object/ObjectFile.h"
+#include "llvm/Support/MemoryBufferRef.h"
+#endif
 #include "mlir/IR/SymbolTable.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
@@ -180,6 +186,98 @@ LogicalResult extractCudaBinary(IREE::HAL::ExecutableBinaryOp binary,
   }
   return success();
 }
+
+#ifdef KASHI_ENABLE_ROCM_CODEGEN
+// HIP serializes HSACO ELF images rather than PTX. Verify each export against
+// the ELF symbol table before publishing a manifest for the direct launcher.
+LogicalResult extractHipBinary(IREE::HAL::ExecutableBinaryOp binary,
+                               const std::filesystem::path &directory,
+                               size_t &nextImage,
+                               llvm::StringMap<KernelLocation> &locations) {
+  auto data = dyn_cast<DenseIntElementsAttr>(binary.getData());
+  if (!data || !data.getElementType().isInteger(8) || data.isSplat()) {
+    return binary.emitError("expected a byte array for the HIP executable");
+  }
+  auto raw = data.getRawData();
+  iree_const_byte_span_t flatbuffer{};
+  auto status = iree_hal_read_executable_flatbuffer_header(
+      iree_make_const_byte_span(raw.data(), raw.size()), false,
+      iree_hal_hip_ExecutableDef_file_identifier, &flatbuffer);
+  if (!iree_status_is_ok(status)) {
+    iree_status_ignore(status);
+    return binary.emitError("invalid serialized HIP executable header");
+  }
+  if (iree_hal_hip_ExecutableDef_verify_as_root(flatbuffer.data,
+                                                flatbuffer.data_length)) {
+    return binary.emitError("invalid serialized HIP executable FlatBuffer");
+  }
+
+  auto root = iree_hal_hip_ExecutableDef_as_root(flatbuffer.data);
+  auto modules = iree_hal_hip_ExecutableDef_modules(root);
+  auto exports = iree_hal_hip_ExecutableDef_exports(root);
+  struct Image {
+    std::string file;
+    llvm::DenseSet<StringRef> entries;
+  };
+  SmallVector<Image> images;
+  for (size_t i = 0, e = iree_hal_hip_ModuleDef_vec_len(modules); i < e; ++i) {
+    auto hsaco = iree_hal_hip_ModuleDef_hsaco_image(
+        iree_hal_hip_ModuleDef_vec_at(modules, i));
+    if (!hsaco) {
+      return binary.emitError("missing serialized HIP HSACO image");
+    }
+    StringRef bytes(hsaco, flatbuffers_string_len(hsaco));
+    auto file = "kernel_" + std::to_string(nextImage++) + ".hsaco";
+    auto object = llvm::object::ObjectFile::createObjectFile(
+        llvm::MemoryBufferRef(bytes, file));
+    if (!object) {
+      llvm::consumeError(object.takeError());
+      return binary.emitError("invalid serialized HIP HSACO image");
+    }
+    llvm::DenseSet<StringRef> entries;
+    for (const auto &symbol : (*object)->symbols()) {
+      auto name = symbol.getName();
+      auto type = symbol.getType();
+      if (!name || !type) {
+        if (!name) {
+          llvm::consumeError(name.takeError());
+        }
+        if (!type) {
+          llvm::consumeError(type.takeError());
+        }
+        return binary.emitError("invalid serialized HIP symbol table");
+      }
+      if (*type == llvm::object::SymbolRef::ST_Function) {
+        entries.insert(*name);
+      }
+    }
+    if (failed(writeFile(binary, directory / file,
+                         [&](auto &out) { out << bytes; }))) {
+      return failure();
+    }
+    images.push_back({std::move(file), std::move(entries)});
+  }
+  for (size_t i = 0, e = iree_hal_hip_ExportDef_vec_len(exports); i < e; ++i) {
+    auto entry = iree_hal_hip_ExportDef_vec_at(exports, i);
+    auto ordinal = iree_hal_hip_ExportDef_module_ordinal(entry);
+    auto kernel = iree_hal_hip_ExportDef_kernel_name(entry);
+    if (!kernel || ordinal >= images.size()) {
+      return binary.emitError(
+          "serialized HIP export has no matching HSACO entry");
+    }
+    StringRef name(kernel, flatbuffers_string_len(kernel));
+    const auto &image = images[ordinal];
+    if (!image.entries.contains(name)) {
+      return binary.emitError(
+          "serialized HIP export has no matching HSACO entry");
+    }
+    if (!locations.try_emplace(name, KernelLocation{image.file, name}).second) {
+      return binary.emitError("ambiguous serialized HIP export: ") << name;
+    }
+  }
+  return success();
+}
+#endif
 } // namespace
 
 /// CUDA linking merges executable-local symbols, and the serialized export
@@ -236,25 +334,40 @@ FailureOr<std::vector<KernelIdentity>> identifyCudaKernels(ModuleOp module) {
   return identities;
 }
 
-/// Map original Flow exports to verified linked CUDA images and entries.
-LogicalResult writeCudaManifest(ModuleOp module,
-                                const std::filesystem::path &directory,
-                                const std::vector<KernelIdentity> &identities) {
+namespace {
+/// Join original Flow exports to the linked image and entry for either GPU.
+LogicalResult writeManifest(ModuleOp module,
+                            const std::filesystem::path &directory,
+                            const std::vector<KernelIdentity> &identities,
+                            bool hip) {
+#ifndef KASHI_ENABLE_ROCM_CODEGEN
+  if (hip) {
+    return module.emitError(
+        "embedded IREE compiler was built without ROCm support");
+  }
+#endif
   llvm::StringMap<KernelLocation> locations;
   size_t nextImage = 0;
   for (auto executable : module.getOps<IREE::HAL::ExecutableOp>()) {
     for (auto binary : executable.getOps<IREE::HAL::ExecutableBinaryOp>()) {
-      if (binary.getFormat() == "cuda-nvptx-fb" &&
+      if (!hip && binary.getFormat() == "cuda-nvptx-fb" &&
           failed(extractCudaBinary(binary, directory, nextImage, locations))) {
         return failure();
       }
+#ifdef KASHI_ENABLE_ROCM_CODEGEN
+      if (hip && binary.getFormat() == "rocm-hsaco-fb" &&
+          failed(extractHipBinary(binary, directory, nextImage, locations))) {
+        return failure();
+      }
+#endif
     }
   }
   llvm::json::Object manifest;
   for (const auto &identity : identities) {
     auto it = locations.find(identity.stableName);
     if (it == locations.end()) {
-      return module.emitError("missing serialized CUDA export for ")
+      return module.emitError(hip ? "missing serialized HIP export for "
+                                  : "missing serialized CUDA export for ")
              << identity.executable << "::" << identity.exportName;
     }
     if (!manifest.getObject(identity.executable)) {
@@ -268,5 +381,18 @@ LogicalResult writeCudaManifest(ModuleOp module,
   return writeFile(module, directory / "kernel_manifest.json", [&](auto &out) {
     out << llvm::json::Value(std::move(manifest)) << '\n';
   });
+}
+} // namespace
+
+LogicalResult writeCudaManifest(ModuleOp module,
+                                const std::filesystem::path &directory,
+                                const std::vector<KernelIdentity> &identities) {
+  return writeManifest(module, directory, identities, false);
+}
+
+LogicalResult writeHipManifest(ModuleOp module,
+                               const std::filesystem::path &directory,
+                               const std::vector<KernelIdentity> &identities) {
+  return writeManifest(module, directory, identities, true);
 }
 } // namespace kashi

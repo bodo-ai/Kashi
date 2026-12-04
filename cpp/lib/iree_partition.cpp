@@ -51,18 +51,22 @@ bool isCustomOp(Operation &op) {
 }
 
 bool containsTensor(Type type) {
-  if (isa<Torch::BaseTensorType>(type))
+  if (isa<Torch::BaseTensorType>(type)) {
     return true;
-  if (auto list = dyn_cast<Torch::ListType>(type))
+  }
+  if (auto list = dyn_cast<Torch::ListType>(type)) {
     return containsTensor(list.getContainedType());
+  }
   return false;
 }
 
 bool containsInt(Type type) {
-  if (isa<Torch::IntType>(type))
+  if (isa<Torch::IntType>(type)) {
     return true;
-  if (auto list = dyn_cast<Torch::ListType>(type))
+  }
+  if (auto list = dyn_cast<Torch::ListType>(type)) {
     return containsInt(list.getContainedType());
+  }
   return false;
 }
 
@@ -70,8 +74,9 @@ bool isDriverList(Operation &op, const PartitionPlan &plan) {
   StringRef name = op.getName().getStringRef();
   if (name == Torch::PrimListConstructOp::getOperationName()) {
     auto list = dyn_cast<Torch::ListType>(op.getResult(0).getType());
-    if (!list)
+    if (!list) {
       return false;
+    }
     Type element = list.getContainedType();
     return containsTensor(element) ||
            (containsInt(element) &&
@@ -122,14 +127,17 @@ FailureOr<bool> isDriverBoundary(
       isCustomOp(op) || isExplicitBoundary(name) || isDriverList(op, plan);
   if (name.starts_with("torch.aten.") && schema) {
     auto [it, inserted] = schemaCache.try_emplace(name);
-    if (inserted)
+    if (inserted) {
       it->second = schema(std::string_view(name.data(), name.size()));
-    if (!it->second)
+    }
+    if (!it->second) {
       return op.emitError("unknown ATen schema: ") << name;
+    }
     boundary = boundary || *it->second;
   } else if (name.starts_with("torch.aten.")) {
-    if (!op.getName().isRegistered())
+    if (!op.getName().isRegistered()) {
       return op.emitError("unknown ATen operation: ") << name;
+    }
     boundary = boundary || !op.hasTrait<Torch::OpTrait::HasValueSemantics>();
   }
   if (!boundary && !name.starts_with("torch.aten.") &&
@@ -137,8 +145,9 @@ FailureOr<bool> isDriverBoundary(
       name != Torch::ValueTensorLiteralOp::getOperationName() &&
       name != Torch::PrimListConstructOp::getOperationName() &&
       name != Torch::PrimListUnpackOp::getOperationName()) {
-    if (!op.getName().isRegistered())
+    if (!op.getName().isRegistered()) {
       return op.emitError("unknown Torch operation: ") << name;
+    }
     boundary = !op.hasTrait<Torch::OpTrait::HasValueSemantics>();
   }
   return boundary;
@@ -165,8 +174,9 @@ LogicalResult classifySourceOps(
       return op.emitError("unsupported source operation: ") << name;
     }
     auto boundary = isDriverBoundary(op, plan, schema, schemaCache);
-    if (failed(boundary))
+    if (failed(boundary)) {
       return failure();
+    }
     // FailureOr hides has_value(); the failed() check above proves success.
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
     if (*boundary) {

@@ -1,7 +1,9 @@
 """Integration tests for the opt-in IREE compilation and graph reassembly path."""
 
 import json
+import os
 import re
+import shutil
 import sys
 
 import pytest
@@ -73,6 +75,86 @@ def _depends_on(node, source):
     return isinstance(node, torch.fx.Node) and any(
         _depends_on(parent, source) for parent in node.all_input_nodes
     )
+
+
+@pytest.mark.skipif(
+    not torch.version.hip and os.environ.get("KASHI_TEST_ROCM_COMPILER") != "1",
+    reason="ROCm-enabled embedded compiler required",
+)
+def test_rocm_backend_finds_bundled_lld(tmp_path, monkeypatch):
+    """ROCm compilation finds IREE's packaged linker even with an empty PATH."""
+    from kashi.iree_backend import compile_iree_fx
+
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setenv("KASHI_IREE_EXECUTION", "hip")
+    result = compile_iree_fx(
+        _graph_with_mutating_boundary(), output_dir=tmp_path, rocm_target="gfx942"
+    )
+    assert result.hsaco_files
+    assert os.environ["PATH"] == ""
+
+
+def test_rocm_driver_only_graph_needs_no_linker(tmp_path, monkeypatch):
+    """An absent linker must not prevent compiling a graph with no GPU segments."""
+    from iree.compiler.tools import binaries
+    from kashi.iree_backend import compile_iree_fx
+
+    def missing_linker(name):
+        assert name == "iree-lld"
+        raise ValueError("linker unavailable")
+
+    monkeypatch.setattr(binaries, "find_tool", missing_linker)
+    monkeypatch.setenv("KASHI_IREE_EXECUTION", "hip")
+    compiled = compile_iree_fx(
+        _alias_only_graph(), output_dir=tmp_path, rocm_target="gfx942"
+    )
+    source = torch.arange(4.0)
+    torch.testing.assert_close(compiled.graph(source), source.view(2, 2))
+    assert compiled.kernel_manifest is None
+
+
+def test_rocm_linker_path_is_restored_after_error(tmp_path, monkeypatch):
+    """Temporarily exposing the bundled linker must not leak PATH changes."""
+    from kashi.iree_backend import _rocm_linker_path
+
+    linker = tmp_path / "iree-lld"
+    linker.write_text("#!/bin/sh\nexit 0\n")
+    linker.chmod(0o755)
+    monkeypatch.setenv("IREE_TOOL_PATH", str(tmp_path))
+    monkeypatch.delenv("PATH", raising=False)
+    with (
+        pytest.raises(RuntimeError, match="compilation failed"),
+        _rocm_linker_path(True),
+    ):
+        assert shutil.which("iree-lld") == str(linker)
+        raise RuntimeError("compilation failed")
+    assert "PATH" not in os.environ
+
+
+def test_compile_rejects_conflicting_gpu_targets(tmp_path):
+    """The caller must select one architecture rather than silently ignoring one."""
+    from kashi.iree_backend import compile_iree_fx
+
+    with pytest.raises(ValueError, match="cuda_target and rocm_target"):
+        compile_iree_fx(
+            _alias_only_graph(),
+            output_dir=tmp_path,
+            cuda_target="sm_80",
+            rocm_target="gfx942",
+        )
+
+
+def test_missing_linked_kernel_is_reported(tmp_path):
+    """A broken Flow-to-manifest join identifies the missing kernel."""
+    from kashi.iree_backend import _annotate_kernel_metadata
+    from kashi.iree_reassembly import IreeKernel
+
+    graph = torch.fx.Graph()
+    kernel = graph.call_function(IreeKernel("executable", "export"), ())
+    graph.output(kernel)
+    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+    with pytest.raises(RuntimeError, match=r"Missing linked ptx kernel:.*export"):
+        _annotate_kernel_metadata(gm, tmp_path, {}, kind="ptx")
 
 
 @pytest.mark.skipif(
@@ -155,18 +237,27 @@ module {
     assert devices == [torch.device("cuda:2")]
 
 
-@pytest.mark.parametrize("mode", ["cuda", "iree"])
-def test_alias_only_graph_executes_without_iree_segments(tmp_path, monkeypatch, mode):
-    """A graph containing only alias-sensitive operations needs no VMFB."""
+@pytest.mark.parametrize(
+    ("mode", "rocm"),
+    [("cuda", False), ("iree", False), ("hip", True), ("iree", True)],
+)
+def test_alias_only_graph_executes_without_iree_segments(
+    tmp_path, monkeypatch, mode, rocm
+):
+    """Driver-only graphs need no GPU target, including on ROCm builds."""
     from kashi.iree_backend import compile_iree_fx
 
     monkeypatch.setenv("KASHI_IREE_EXECUTION", mode)
+    if rocm:
+        monkeypatch.setattr(torch.version, "hip", "7.15")
+        monkeypatch.delenv("IREE_ROCM_TARGET", raising=False)
     monkeypatch.delenv("IREE_CUDA_TARGET", raising=False)
 
     def no_cuda(*args):
         raise RuntimeError("no CUDA device available")
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", no_cuda)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", no_cuda)
     gm = _alias_only_graph()
     compiled = compile_iree_fx(gm, output_dir=tmp_path)
     source = torch.arange(4.0)

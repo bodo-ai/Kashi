@@ -141,6 +141,11 @@ constexpr StringLiteral cudaExtraFlags[] = {"--iree-cuda-use-ptxas=false"};
 constexpr BackendConfig backendConfigs[] = {
     {IreeBackend::CUDA, "cuda", "--iree-hal-target-device=cuda",
      StringLiteral("--iree-cuda-target="), cudaExtraFlags},
+    {IreeBackend::ROCM,
+     "rocm",
+     "--iree-hal-target-device=hip",
+     StringLiteral("--iree-rocm-target="),
+     {}},
     {IreeBackend::VMVX,
      "vmvx",
      "--iree-hal-target-backends=vmvx",
@@ -162,7 +167,7 @@ const BackendConfig &getBackendConfig(const IreeCompileOptions &options,
       return config;
     }
   }
-  diagnostics.fail("configuration", "expected target cuda or vmvx");
+  diagnostics.fail("configuration", "expected target cuda, rocm or vmvx");
 }
 
 Session createSession(Diagnostics &diagnostics) {
@@ -314,8 +319,9 @@ PartitionResult partitionInput(Invocation &invocation, const fs::path &dir,
   writeModule(*partition.segments, dir / "partitioned.mlir", diagnostics);
   writeModule(*partition.driver, dir / "driver.mlir", diagnostics);
   bool empty = partition.segments->getBody()->empty();
-  if (empty)
+  if (empty) {
     return {std::move(partition.sourceDevice), true};
+  }
   invocation.putModule(std::move(partition.segments),
                        "verify partitioned module");
   return {std::move(partition.sourceDevice), false};
@@ -371,8 +377,7 @@ checkpointPasses(Phase phase, IreeBackend backend,
 }
 
 std::vector<KernelIdentity> captureFlow(Invocation &invocation,
-                                        const fs::path &dir,
-                                        IreeBackend backend,
+                                        const fs::path &dir, bool gpu,
                                         Diagnostics &diagnostics) {
   auto flow = invocation.takeModule();
   // FX reassembly reads dispatch references from this snapshot. Save it before
@@ -384,7 +389,7 @@ std::vector<KernelIdentity> captureFlow(Invocation &invocation,
                 });
   writeModule(*flow, dir / "phases" / "module.flow.mlir", diagnostics);
   std::vector<KernelIdentity> identities;
-  if (backend == IreeBackend::CUDA) {
+  if (gpu) {
     identities = diagnostics.require(identifyCudaKernels(*flow),
                                      "identify Flow exports");
   }
@@ -392,12 +397,16 @@ std::vector<KernelIdentity> captureFlow(Invocation &invocation,
   return identities;
 }
 
-void emitCudaManifest(Invocation &invocation, const fs::path &dir,
-                      const std::vector<KernelIdentity> &identities,
-                      Diagnostics &diagnostics) {
+void emitGpuManifest(Invocation &invocation, const fs::path &dir,
+                     IreeBackend backend,
+                     const std::vector<KernelIdentity> &identities,
+                     Diagnostics &diagnostics) {
   auto hal = invocation.takeModule();
-  if (failed(writeCudaManifest(*hal, dir, identities))) {
-    diagnostics.fail("resolve linked CUDA exports");
+  auto result = backend == IreeBackend::ROCM
+                    ? writeHipManifest(*hal, dir, identities)
+                    : writeCudaManifest(*hal, dir, identities);
+  if (failed(result)) {
+    diagnostics.fail("resolve linked GPU exports");
   }
   invocation.putModule(std::move(hal), "verify linked HAL module");
 }
@@ -433,14 +442,16 @@ void lowerWithCheckpoints(Invocation &invocation, const fs::path &dir,
                           std::optional<IreeTestPipeline> testPipeline,
                           Diagnostics &diagnostics) {
   std::vector<KernelIdentity> identities;
+  // The Flow identities and the HAL manifest are one contract: their backend
+  // selection must agree or the manifest cannot resolve the original exports.
+  const bool gpu = backend == IreeBackend::CUDA || backend == IreeBackend::ROCM;
   mlir::iree_compiler::enumerateIREEVMPipelinePhases(
       [&](Phase phase, llvm::StringRef name, llvm::StringRef) {
         const auto pipeline = checkpointPasses(phase, backend, testPipeline);
         const bool flowSnapshot = phase == Phase::Flow;
         const bool phaseSnapshot =
             phase == Phase::Stream || phase == Phase::ExecutableTargets;
-        const bool manifest =
-            backend == IreeBackend::CUDA && phase == Phase::HAL;
+        const bool manifest = gpu && phase == Phase::HAL;
         if (!pipeline && !flowSnapshot && !phaseSnapshot && !manifest) {
           return;
         }
@@ -451,7 +462,7 @@ void lowerWithCheckpoints(Invocation &invocation, const fs::path &dir,
           invocation.runPasses(name, *pipeline);
         }
         if (flowSnapshot) {
-          identities = captureFlow(invocation, dir, backend, diagnostics);
+          identities = captureFlow(invocation, dir, gpu, diagnostics);
         }
         if (phaseSnapshot) {
           capturePhase(invocation,
@@ -459,7 +470,7 @@ void lowerWithCheckpoints(Invocation &invocation, const fs::path &dir,
                        diagnostics);
         }
         if (manifest) {
-          emitCudaManifest(invocation, dir, identities, diagnostics);
+          emitGpuManifest(invocation, dir, backend, identities, diagnostics);
         }
       });
   invocation.lowerTo("end");
@@ -474,24 +485,37 @@ compile(const std::string &assembly, const IreeCompileOptions &options,
   const fs::path dir = fs::absolute(options.artifactDir);
   Diagnostics diagnostics(dir / "iree-compile.log");
   const auto &backend = getBackendConfig(options, diagnostics);
-  if (!backend.architectureFlag && options.cudaTarget)
+  if (options.cudaTarget && backend.backend != IreeBackend::CUDA) {
     diagnostics.fail("configuration", "cuda_target is required only for CUDA");
-  // CPU-only IREE builds do not register CUDA flags. Parse and partition with
-  // common flags first, so driver-only graphs need no CUDA backend at all.
+  }
+  if (options.rocmTarget && backend.backend != IreeBackend::ROCM) {
+    diagnostics.fail("configuration", "rocm_target is required only for ROCM");
+  }
+  // CPU-only SDKs may omit GPU target flags. Driver-only graphs still work
+  // because target configuration is deferred until a segment needs lowering.
   const auto session = createSession(diagnostics);
   const auto source = wrapSource(session, assembly, diagnostics);
   Invocation invocation(session, diagnostics);
   invocation.parse(source);
   auto partition = partitionInput(invocation, dir, options, diagnostics);
-  if (partition.empty)
+  if (partition.empty) {
     return std::move(partition.sourceDevice);
-  if (backend.architectureFlag && !options.cudaTarget)
-    diagnostics.fail("configuration", "cuda_target is required only for CUDA");
-  configureBackend(session, backend, options.cudaTarget, diagnostics);
+  }
+  const auto &architecture = backend.backend == IreeBackend::ROCM
+                                 ? options.rocmTarget
+                                 : options.cudaTarget;
+  if (backend.architectureFlag && !architecture) {
+    diagnostics.fail("configuration",
+                     backend.backend == IreeBackend::ROCM
+                         ? "rocm_target is required only for ROCM"
+                         : "cuda_target is required only for CUDA");
+  }
+  configureBackend(session, backend, architecture, diagnostics);
   std::error_code error;
   fs::create_directories(dir / "phases", error);
-  if (error)
+  if (error) {
     diagnostics.fail("create phase directory", error.message());
+  }
   lowerWithCheckpoints(invocation, dir, backend.backend, testPipeline,
                        diagnostics);
   return std::move(partition.sourceDevice);

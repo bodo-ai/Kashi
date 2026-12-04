@@ -52,6 +52,13 @@ else()
     "${CMAKE_CURRENT_BINARY_DIR}/iree/llvm-project/tools/mlir/include")
   target_include_directories(kashi_core SYSTEM PRIVATE ${KASHI_IREE_INCLUDE_DIRS})
 endif()
+if(IREE_TARGET_BACKEND_ROCM)
+  target_compile_definitions(kashi_core PRIVATE KASHI_ENABLE_ROCM_CODEGEN)
+  if(NOT KASHI_IREE_SDK_DIR)
+    target_link_libraries(kashi_core PRIVATE
+      iree::schemas::hip_executable_def_c_fbs LLVMObject)
+  endif()
+endif()
 if(KASHI_MUTATION)
   target_compile_options(kashi_core PRIVATE
     -O0 -g -UNDEBUG -grecord-command-line "-fpass-plugin=${KASHI_MULL_PLUGIN}")

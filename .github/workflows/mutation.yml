@@ -55,7 +55,7 @@ jobs:
           ) 2>&1 | tee -a "$RUNNER_TEMP/mutation.log"
       - uses: prefix-dev/setup-pixi@v0.11.3
         with:
-          pixi-version: v0.82.0
+          pixi-version: v0.84.2
           run-install: false
       - name: Install mutation build dependencies
         id: mutation-dependencies

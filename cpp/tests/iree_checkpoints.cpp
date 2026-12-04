@@ -183,12 +183,32 @@ TEST_CASE("Nonempty CUDA partitions require a target after partitioning") {
   REQUIRE_FALSE(fs::exists(artifacts.directory / "module.vmfb"));
 }
 
+TEST_CASE("ROCm partitions defer target configuration until code is needed") {
+  Artifacts empty;
+  kashi::IreeCompileOptions options{empty.directory, IreeBackend::ROCM, {}};
+  SECTION("without an architecture") {}
+  SECTION("with an architecture") { options.rocmTarget = "gfx942"; }
+  REQUIRE_FALSE(
+      kashi::compileIree("module { func.func @main() { return } }", options));
+  REQUIRE(fs::exists(empty.directory / "driver.mlir"));
+  REQUIRE_FALSE(fs::exists(empty.directory / "module.vmfb"));
+
+  Artifacts nonempty;
+  REQUIRE_THROWS_WITH(
+      kashi::compileIree(fixture, {nonempty.directory, IreeBackend::ROCM, {}}),
+      Catch::Matchers::ContainsSubstring("configuration failed"));
+  REQUIRE(nonempty.read("iree-compile.log")
+              .find("rocm_target is required only for ROCM") !=
+          std::string::npos);
+}
+
 TEST_CASE(
     "Compiler reports configuration and artifact failures at their stage") {
   Artifacts artifacts;
   const auto dir = artifacts.directory;
   REQUIRE(kashi::parseIreeBackend("vmvx") == IreeBackend::VMVX);
   REQUIRE(kashi::parseIreeBackend("cuda") == IreeBackend::CUDA);
+  REQUIRE(kashi::parseIreeBackend("rocm") == IreeBackend::ROCM);
   REQUIRE_FALSE(kashi::parseIreeBackend("unknown"));
 
   SECTION("CUDA architecture cannot be passed to VMVX") {
@@ -197,6 +217,16 @@ TEST_CASE(
         Catch::Matchers::ContainsSubstring("configuration failed"));
     REQUIRE(artifacts.read("iree-compile.log")
                 .find("cuda_target is required only for CUDA") !=
+            std::string::npos);
+  }
+  SECTION("ROCm architecture cannot be passed to VMVX") {
+    kashi::IreeCompileOptions options{dir, IreeBackend::VMVX, {}};
+    options.rocmTarget = "gfx942";
+    REQUIRE_THROWS_WITH(
+        kashi::compileIree(fixture, options),
+        Catch::Matchers::ContainsSubstring("configuration failed"));
+    REQUIRE(artifacts.read("iree-compile.log")
+                .find("rocm_target is required only for ROCM") !=
             std::string::npos);
   }
   SECTION("the diagnostic log cannot be opened") {
@@ -233,7 +263,8 @@ TEST_CASE(
                            {dir, kashi::parseIreeBackend("unknown"), {}}),
         Catch::Matchers::ContainsSubstring("configuration failed"));
     REQUIRE(artifacts.read("iree-compile.log")
-                .find("expected target cuda or vmvx") != std::string::npos);
+                .find("expected target cuda, rocm or vmvx") !=
+            std::string::npos);
   }
 }
 
@@ -375,6 +406,22 @@ TEST_CASE("CUDA manifest errors identify the failed join or output") {
   CHECK(!fs::exists(artifacts.directory / "kernel_manifest.json"));
 }
 
+#ifndef KASHI_TEST_ROCM_CODEGEN
+TEST_CASE("HIP manifests require a ROCm-enabled compiler") {
+  Artifacts artifacts;
+  mlir::MLIRContext context;
+  auto module = makeCudaExecutable(context, ".entry kernel() {}", 0);
+  std::string diagnostic;
+  mlir::ScopedDiagnosticHandler handler(
+      &context, [&](mlir::Diagnostic &d) { diagnostic = d.str(); });
+  REQUIRE(
+      mlir::failed(kashi::writeHipManifest(*module, artifacts.directory, {})));
+  REQUIRE(diagnostic ==
+          "embedded IREE compiler was built without ROCm support");
+  REQUIRE_FALSE(fs::exists(artifacts.directory / "kernel_manifest.json"));
+}
+#endif
+
 #ifdef __linux__
 // Force a real write failure at the Flow snapshot stage.
 TEST_CASE("Compiler artifact write errors are recoverable") {
@@ -436,5 +483,49 @@ TEST_CASE("CUDA checkpoints preserve colliding Flow export identities") {
   auto ptx = split.read("kernel_0.ptx");
   REQUIRE(ptx.find(".entry kashi_kernel_0(") != std::string::npos);
   REQUIRE(ptx.find(".entry kashi_kernel_1(") != std::string::npos);
+}
+
+TEST_CASE("CUDA compilation reports manifest output failures") {
+  Artifacts artifacts;
+  REQUIRE(fs::create_directory(artifacts.directory / "kernel_manifest.json"));
+  REQUIRE_THROWS_WITH(
+      kashi::compileIree(fixture,
+                         {artifacts.directory, IreeBackend::CUDA, "sm_80"}),
+      Catch::Matchers::ContainsSubstring("resolve linked GPU exports failed"));
+  REQUIRE(artifacts.read("iree-compile.log").find("cannot open") !=
+          std::string::npos);
+}
+#endif
+
+#ifdef KASHI_TEST_ROCM_CODEGEN
+TEST_CASE("ROCm manifest maps Flow exports to linked kernels") {
+  Artifacts artifacts;
+  kashi::IreeCompileOptions options{artifacts.directory, IreeBackend::ROCM, {}};
+  options.rocmTarget = "gfx942";
+  kashi::compileIree(fixture, options);
+
+  const auto flow = artifacts.read("flow.mlir");
+  auto manifest = llvm::json::parse(artifacts.read("kernel_manifest.json"));
+  REQUIRE(static_cast<bool>(manifest));
+  auto *executables = manifest->getAsObject();
+  REQUIRE(executables);
+  REQUIRE_FALSE(executables->empty());
+  for (const auto &executable : *executables) {
+    REQUIRE(flow.find(executable.first.str()) != std::string::npos);
+    auto *exports = executable.second.getAsObject();
+    REQUIRE(exports);
+    REQUIRE_FALSE(exports->empty());
+    for (const auto &exported : *exports) {
+      REQUIRE(flow.find(exported.first.str()) != std::string::npos);
+      auto *kernel = exported.second.getAsObject();
+      REQUIRE(kernel);
+      auto file = kernel->getString("file");
+      auto entry = kernel->getString("entry");
+      REQUIRE(file);
+      REQUIRE(entry);
+      REQUIRE_FALSE(entry->empty());
+      REQUIRE(fs::file_size(artifacts.directory / file->str()) > 0);
+    }
+  }
 }
 #endif

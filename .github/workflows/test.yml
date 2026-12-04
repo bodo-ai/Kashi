@@ -33,7 +33,7 @@ jobs:
         run: echo 'CMAKE_LINKER_TYPE=MOLD' >> "$GITHUB_ENV"
       - uses: prefix-dev/setup-pixi@v0.11.3
         with:
-          pixi-version: v0.82.0
+          pixi-version: v0.84.2
           locked: true
           cache-key: pixi-lint-${{ hashFiles('cmake/iree-sdk.json') }}-
       - name: Check Python and C++
@@ -66,14 +66,14 @@ jobs:
         if: runner.os == 'Linux'
         id: pixi
         with:
-          pixi-version: v0.82.0
+          pixi-version: v0.84.2
           locked: true
           environments: default cpp-coverage
           cache-key: pixi-test-${{ hashFiles('cmake/iree-sdk.json') }}-
       - uses: prefix-dev/setup-pixi@v0.11.3
         if: runner.os == 'macOS'
         with:
-          pixi-version: v0.82.0
+          pixi-version: v0.84.2
           run-install: false
       - name: Install macOS dependencies and editable package
         if: runner.os == 'macOS'

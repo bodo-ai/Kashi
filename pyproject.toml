@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Python and MLIR compiler development skeleton"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["iree-base-compiler==3.14.0"]
+dependencies = ["iree-base-compiler==3.14.0", "pyelftools>=0.33,<0.34"]
 
 [tool.scikit-build]
 wheel.packages = ["python/src/kashi"]
@@ -31,7 +31,7 @@ extend-select = ["I"]
 
 [tool.pixi.workspace]
 channels = ["conda-forge"]
-requires-pixi = ">=0.82.0"
+requires-pixi = ">=0.84.2"
 platforms = [
   { name = "linux-64-cuda", platform = "linux-64", cuda = { driver = "13.0", arch = "7.5" }, glibc = "2.39" },
   { name = "linux-64-rocm", platform = "linux-64", amdgpu = true, glibc = "2.39" },
@@ -67,6 +67,7 @@ iree-base-runtime = "==3.14.0"
 tabulate = "*"
 
 [tool.pixi.tasks]
+build = "python -m pip install --no-deps -e ."
 test-python = "python -m pytest"
 coverage-python = "python -m pytest --cov=kashi --cov-branch --cov-report=term-missing --cov-report=xml:build/coverage/python.xml --cov-report=markdown:build/coverage/python.md"
 test-cpp = "python scripts/test_cpp.py"
