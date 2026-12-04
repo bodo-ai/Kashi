@@ -138,6 +138,9 @@ struct BackendConfig {
 };
 
 constexpr StringLiteral cudaExtraFlags[] = {"--iree-cuda-use-ptxas=false"};
+// System libraries can be loaded both by IREE and by the direct CPU launcher.
+constexpr StringLiteral cpuExtraFlags[] = {"--iree-llvmcpu-link-embedded=false",
+                                           "--iree-llvmcpu-target-cpu=host"};
 constexpr BackendConfig backendConfigs[] = {
     {IreeBackend::CUDA, "cuda", "--iree-hal-target-device=cuda",
      StringLiteral("--iree-cuda-target="), cudaExtraFlags},
@@ -151,6 +154,8 @@ constexpr BackendConfig backendConfigs[] = {
      "--iree-hal-target-backends=vmvx",
      std::nullopt,
      {}},
+    {IreeBackend::LLVMCPU, "llvm-cpu", "--iree-hal-target-backends=llvm-cpu",
+     std::nullopt, cpuExtraFlags},
 };
 
 // Used only with StringLiteral flags and IREE's literal phase names. The
@@ -167,7 +172,8 @@ const BackendConfig &getBackendConfig(const IreeCompileOptions &options,
       return config;
     }
   }
-  diagnostics.fail("configuration", "expected target cuda, rocm or vmvx");
+  diagnostics.fail("configuration",
+                   "expected target cuda, rocm, vmvx or llvm-cpu");
 }
 
 Session createSession(Diagnostics &diagnostics) {
@@ -189,7 +195,15 @@ Session createSession(Diagnostics &diagnostics) {
 void configureBackend(const Session &session, const BackendConfig &backend,
                       const std::optional<std::string> &architecture,
                       Diagnostics &diagnostics) {
-  llvm::SmallVector<const char *, 3> flags = {
+#ifndef KASHI_ENABLE_LLVMCPU_CODEGEN
+  if (backend.backend == IreeBackend::LLVMCPU) {
+    diagnostics.fail(
+        "configuration",
+        "this IREE SDK lacks LLVM CPU codegen; rebuild with "
+        "KASHI_USE_PUBLISHED_IREE_SDK=OFF and no KASHI_IREE_SDK_DIR");
+  }
+#endif
+  llvm::SmallVector<const char *, 4> flags = {
       terminatedData(backend.deviceFlag)};
   llvm::SmallString<32> archFlag;
   if (backend.architectureFlag && architecture) {
@@ -377,7 +391,7 @@ checkpointPasses(Phase phase, IreeBackend backend,
 }
 
 std::vector<KernelIdentity> captureFlow(Invocation &invocation,
-                                        const fs::path &dir, bool gpu,
+                                        const fs::path &dir, bool native,
                                         Diagnostics &diagnostics) {
   auto flow = invocation.takeModule();
   // FX reassembly reads dispatch references from this snapshot. Save it before
@@ -389,7 +403,7 @@ std::vector<KernelIdentity> captureFlow(Invocation &invocation,
                 });
   writeModule(*flow, dir / "phases" / "module.flow.mlir", diagnostics);
   std::vector<KernelIdentity> identities;
-  if (gpu) {
+  if (native) {
     identities = diagnostics.require(identifyCudaKernels(*flow),
                                      "identify Flow exports");
   }
@@ -397,16 +411,19 @@ std::vector<KernelIdentity> captureFlow(Invocation &invocation,
   return identities;
 }
 
-void emitGpuManifest(Invocation &invocation, const fs::path &dir,
-                     IreeBackend backend,
-                     const std::vector<KernelIdentity> &identities,
-                     Diagnostics &diagnostics) {
+void emitNativeManifest(Invocation &invocation, const fs::path &dir,
+                        IreeBackend backend,
+                        const std::vector<KernelIdentity> &identities,
+                        Diagnostics &diagnostics) {
   auto hal = invocation.takeModule();
-  auto result = backend == IreeBackend::ROCM
-                    ? writeHipManifest(*hal, dir, identities)
-                    : writeCudaManifest(*hal, dir, identities);
+  auto result =
+      backend == IreeBackend::LLVMCPU ? writeCpuManifest(*hal, dir, identities)
+      : backend == IreeBackend::ROCM  ? writeHipManifest(*hal, dir, identities)
+                                     : writeCudaManifest(*hal, dir, identities);
   if (failed(result)) {
-    diagnostics.fail("resolve linked GPU exports");
+    diagnostics.fail(backend == IreeBackend::LLVMCPU
+                         ? "resolve linked CPU exports"
+                         : "resolve linked GPU exports");
   }
   invocation.putModule(std::move(hal), "verify linked HAL module");
 }
@@ -444,14 +461,14 @@ void lowerWithCheckpoints(Invocation &invocation, const fs::path &dir,
   std::vector<KernelIdentity> identities;
   // The Flow identities and the HAL manifest are one contract: their backend
   // selection must agree or the manifest cannot resolve the original exports.
-  const bool gpu = backend == IreeBackend::CUDA || backend == IreeBackend::ROCM;
+  const bool native = backend != IreeBackend::VMVX;
   mlir::iree_compiler::enumerateIREEVMPipelinePhases(
       [&](Phase phase, llvm::StringRef name, llvm::StringRef) {
         const auto pipeline = checkpointPasses(phase, backend, testPipeline);
         const bool flowSnapshot = phase == Phase::Flow;
         const bool phaseSnapshot =
             phase == Phase::Stream || phase == Phase::ExecutableTargets;
-        const bool manifest = gpu && phase == Phase::HAL;
+        const bool manifest = native && phase == Phase::HAL;
         if (!pipeline && !flowSnapshot && !phaseSnapshot && !manifest) {
           return;
         }
@@ -462,7 +479,7 @@ void lowerWithCheckpoints(Invocation &invocation, const fs::path &dir,
           invocation.runPasses(name, *pipeline);
         }
         if (flowSnapshot) {
-          identities = captureFlow(invocation, dir, gpu, diagnostics);
+          identities = captureFlow(invocation, dir, native, diagnostics);
         }
         if (phaseSnapshot) {
           capturePhase(invocation,
@@ -470,7 +487,7 @@ void lowerWithCheckpoints(Invocation &invocation, const fs::path &dir,
                        diagnostics);
         }
         if (manifest) {
-          emitGpuManifest(invocation, dir, backend, identities, diagnostics);
+          emitNativeManifest(invocation, dir, backend, identities, diagnostics);
         }
       });
   invocation.lowerTo("end");

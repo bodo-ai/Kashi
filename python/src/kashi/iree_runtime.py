@@ -1,12 +1,8 @@
-"""Execute partitioned IREE functions as FX calls on PyTorch GPU tensors.
+"""Execute partitioned IREE functions as FX calls on PyTorch tensors.
 
-This code is triggered when KASHI_IREE_EXECUTION=iree is set.
-IREE's Python DLPack bindings only exchange memory; they do not establish
-stream dependencies. The synchronous VM export waits for IREE's completion,
-while we explicitly wait for the caller's PyTorch stream before entering it.
-Fresh results are copied device-to-device into PyTorch-owned storage before
-returning: a foreign DLPack allocation has no PyTorch allocator stream tracking
-and can otherwise be freed while an asynchronous consumer still uses it.
+This code is triggered when KASHI_IREE_EXECUTION=iree is set. GPU DLPack
+imports need explicit stream waits, and fresh results are copied into
+PyTorch-owned storage. CPU buffers use host imports and synchronous copies.
 """
 
 import ctypes
@@ -15,9 +11,11 @@ import os
 import re
 import threading
 from collections.abc import Callable
+from contextlib import nullcontext
 from pathlib import Path
 
 import iree.runtime as rt
+import numpy as np
 import torch
 
 from kashi.iree_reassembly import (
@@ -45,6 +43,33 @@ _TENSOR_DTYPES = {
     "f32": torch.float32,
     "f64": torch.float64,
 }
+
+_HAL_DTYPES = {
+    torch.bool: rt.HalElementType.BOOL_8,
+    torch.int8: rt.HalElementType.SINT_8,
+    torch.int16: rt.HalElementType.SINT_16,
+    torch.int32: rt.HalElementType.SINT_32,
+    torch.int64: rt.HalElementType.SINT_64,
+    torch.uint8: rt.HalElementType.UINT_8,
+    torch.uint16: rt.HalElementType.UINT_16,
+    torch.uint32: rt.HalElementType.UINT_32,
+    torch.uint64: rt.HalElementType.UINT_64,
+    torch.float16: rt.HalElementType.FLOAT_16,
+    torch.bfloat16: rt.HalElementType.BFLOAT_16,
+    torch.float32: rt.HalElementType.FLOAT_32,
+    torch.float64: rt.HalElementType.FLOAT_64,
+}
+_HAL_RESULT_DTYPES = {
+    element_type: dtype for dtype, element_type in _HAL_DTYPES.items()
+}
+_HAL_RESULT_DTYPES.update(
+    {
+        rt.HalElementType.INT_8: torch.int8,
+        rt.HalElementType.INT_16: torch.int16,
+        rt.HalElementType.INT_32: torch.int32,
+        rt.HalElementType.INT_64: torch.int64,
+    }
+)
 
 
 def _result_dtype(type_text: str):
@@ -122,8 +147,8 @@ class _RuntimeModule:
         self._instances = {}
         self._lock = threading.Lock()
 
-    def instance(self, index: int):
-        """Get a cached IREE device and bound exports for a PyTorch GPU index.
+    def instance(self, index: int | str):
+        """Get a cached IREE device and exports for CPU or a GPU index.
 
         PyTorch calls ROCm devices cuda:N too. HIP's logical ordinal already
         reflects its visibility masks; its UUID identifies the same device in
@@ -132,6 +157,14 @@ class _RuntimeModule:
         with self._lock:
             if index in self._instances:
                 return self._instances[index]
+            if index == "cpu":
+                device = rt.get_driver("local-task").create_default_device()
+                config = rt.Config(device=device)
+                module = rt.VmModule.mmap(config.vm_instance, str(self.path))
+                bound = rt.load_vm_module(module, config=config)
+                instance = (device, bound, {name: bound[name] for name in self.names})
+                self._instances[index] = instance
+                return instance
             properties = torch.cuda.get_device_properties(index)
             is_hip = bool(torch.version.hip)
             driver_name = "hip" if is_hip else "cuda"
@@ -176,18 +209,21 @@ class _RuntimeModule:
             self._instances[index] = instance
             return instance
 
-    def device_index(self, args) -> int:
-        """Choose the actual input tensor device, or require an explicit hint."""
+    def device_index(self, args) -> int | str:
+        """Choose the input device, or require an explicit scalar-only hint."""
         devices = set()
 
         def visit(value):
             """Collect tensor devices from nested segment arguments."""
             if isinstance(value, torch.Tensor):
-                if value.device.type != "cuda" or value.device.index is None:
+                if value.device.type == "cpu":
+                    devices.add("cpu")
+                elif value.device.type == "cuda" and value.device.index is not None:
+                    devices.add(value.device.index)
+                else:
                     raise RuntimeError(
-                        f"IREE runtime requires CUDA tensors, got {value.device}"
+                        f"Unsupported IREE tensor device: {value.device}"
                     )
-                devices.add(value.device.index)
             elif isinstance(value, (tuple, list)):
                 for item in value:
                     visit(item)
@@ -196,19 +232,28 @@ class _RuntimeModule:
             visit(arg)
         if len(devices) > 1:
             raise RuntimeError(
-                f"IREE segment received tensors on multiple CUDA devices: {devices}"
+                f"IREE segment received tensors on multiple devices: {devices}"
             )
         if devices:
-            return next(iter(devices))
+            index = next(iter(devices))
+            if self.device is not None and (index == "cpu") != (
+                self.device.type == "cpu"
+            ):
+                raise RuntimeError(
+                    "IREE segment tensor device does not match its device hint"
+                )
+            return index
+        if self.device is not None and self.device.type == "cpu":
+            return "cpu"
         if (
-            self.device is None
-            or self.device.type != "cuda"
-            or self.device.index is None
+            self.device is not None
+            and self.device.type == "cuda"
+            and self.device.index is not None
         ):
-            raise RuntimeError(
-                "IREE segment without CUDA tensor inputs requires an explicit CUDA device index"
-            )
-        return self.device.index
+            return self.device.index
+        raise RuntimeError(
+            "IREE segment without tensor inputs requires an explicit CPU or CUDA device index"
+        )
 
 
 class _SegmentTarget:
@@ -239,19 +284,19 @@ class _SegmentTarget:
                 f"{self.name} expected {self.inputs} arguments, got {len(args)}"
             )
         index = self.runtime.device_index(args)
-        with torch.cuda.device(index):
-            if torch.cuda.is_current_stream_capturing():
+        with nullcontext() if index == "cpu" else torch.cuda.device(index):
+            if index != "cpu" and torch.cuda.is_current_stream_capturing():
                 raise RuntimeError(
                     "IREE runtime execution does not support CUDA graph capture"
                 )
             device, _bound, functions = self.runtime.instance(index)
-            stream = torch.cuda.current_stream(index)
+            stream = None if index == "cpu" else torch.cuda.current_stream(index)
             imports = []
             converted = [_import_argument(arg, device, imports) for arg in args]
-            # Imported buffers do not carry a producer fence. This wait also
-            # covers any contiguous materializations enqueued above, and all
-            # preceding custom-op mutations on this current PyTorch stream.
-            stream.synchronize()
+            # GPU imported buffers do not carry a producer fence; CPU imports
+            # are immediately visible and have no PyTorch stream to wait for.
+            if stream is not None:
+                stream.synchronize()
             result = functions[self.name](*converted)
             if self.outputs == 0:
                 if result is not None:
@@ -293,11 +338,10 @@ class _SegmentHandler:
 
 
 def _import_argument(value, device, imports):
-    """Import tensors with DLPack and recursively preserve integer lists.
+    """Import dense tensor storage and recursively preserve segment arguments.
 
-    IREE's HAL buffer views require dense row-major storage. A non-contiguous
-    tensor is packed on the GPU; the original and packed views are retained so
-    returned input aliases can be restored rather than silently detached.
+    Non-contiguous tensors are packed; original and packed views are retained
+    until the synchronous invocation finishes so input aliases remain valid.
     """
     if isinstance(value, torch.Tensor):
         if value.layout != torch.strided:
@@ -305,81 +349,120 @@ def _import_argument(value, device, imports):
                 f"IREE cannot import tensor layout {value.layout}"
             )
         packed = value.detach().resolve_conj().resolve_neg().contiguous()
-        capsule = torch.utils.dlpack.to_dlpack(packed)
-        buffer_view = device.from_dlpack_capsule(capsule)
-        imports.append((value, packed))
+        if value.device.type == "cpu":
+            try:
+                element_type = _HAL_DTYPES[value.dtype]
+            except KeyError as error:
+                raise NotImplementedError(
+                    f"Unsupported IREE input dtype: {value.dtype}"
+                ) from error
+            # Keep the Python buffer and HAL wrapper alive: the local allocator
+            # borrows the PyTorch allocation and does not own it.
+            data = packed.reshape(-1).view(torch.uint8).numpy()
+            buffer = device.allocator.import_host_allocation(
+                data,
+                memory_type=int(
+                    rt.MemoryType.HOST_LOCAL | rt.MemoryType.DEVICE_VISIBLE
+                ),
+                allowed_usage=int(rt.BufferUsage.DEFAULT),
+            )
+            buffer_view = rt.HalBufferView(buffer, tuple(packed.shape), element_type)
+            imports.append((value, packed, data, buffer))
+        else:
+            capsule = torch.utils.dlpack.to_dlpack(packed)
+            buffer_view = device.from_dlpack_capsule(capsule)
+            imports.append((value, packed))
         return buffer_view
     if isinstance(value, (tuple, list)):
         return type(value)(_import_argument(item, device, imports) for item in value)
+    if isinstance(value, (bool, torch.SymBool)):
+        # IREE's dynamic argument packer recognizes int, not Python bool.
+        return int(value)
     if isinstance(value, (int, torch.SymInt)):
         return int(value)
+    if isinstance(value, (float, torch.SymFloat)):
+        return float(value)
     raise TypeError(f"Unsupported IREE segment argument: {type(value).__name__}")
+
+
+def _pool_result(value, dtype, boolean, pooled):
+    """Collect HAL views for copying without retaining them in a closure cycle."""
+    if isinstance(value, rt.VmRef):
+        view = value.deref(rt.HalBufferView, True)
+        if view is not None:
+            value = view
+        else:
+            vm_list = value.deref(rt.VmVariantList, True)
+            if vm_list is None:
+                raise TypeError("Unsupported IREE VM result reference")
+            return [
+                _pool_result(vm_list.get_variant(i), dtype, boolean, pooled)
+                for i in range(len(vm_list))
+            ]
+    if isinstance(value, rt.DeviceArray):
+        value = value._buffer_view
+    if isinstance(value, rt.HalBufferView):
+        # Container metadata may omit element types; use the HAL view in
+        # that case, while explicit Torch types retain unsignedness.
+        if dtype is None:
+            dtype = _HAL_RESULT_DTYPES.get(value.element_type)
+            if dtype is None:
+                raise NotImplementedError(
+                    f"Unsupported IREE tensor element type: {value.element_type}"
+                )
+        position = len(pooled)
+        pooled.append((value, dtype))
+        return _PooledResult(position)
+    if isinstance(value, (tuple, list)):
+        return type(value)(_pool_result(item, dtype, boolean, pooled) for item in value)
+    if isinstance(value, (int, float, bool)) or value is None:
+        return bool(value) if boolean and value is not None else value
+    raise TypeError(f"Unsupported IREE result: {type(value).__name__}")
 
 
 def _export_results(
     results,
     device,
-    index: int,
+    index: int | str,
     stream,
     output_types,
     output_aliases,
     source_args,
 ):
-    """Export VM results, preserving aliases and safe GPU allocation lifetime.
+    """Export VM results, preserving SSA aliases and PyTorch ownership.
 
-    Exact source SSA identities restore repeated results and input aliases.
-    Fresh outputs are copied into PyTorch-owned GPU storage and synchronized:
-    PyTorch's allocator cannot track asynchronous uses of IREE-owned memory.
-    No tensor data passes through host memory.
+    Fresh CPU and GPU results are copied into independent PyTorch storage.
+    GPU copies synchronize because PyTorch cannot track IREE-owned memory.
     """
     pooled = []
 
-    def convert(value, dtype):
-        """Convert IREE values to scalars, containers, or pending tensor copies."""
-        if isinstance(value, rt.VmRef):
-            view = value.deref(rt.HalBufferView, True)
-            if view is not None:
-                value = view
-            else:
-                vm_list = value.deref(rt.VmVariantList, True)
-                if vm_list is None:
-                    raise TypeError("Unsupported IREE VM result reference")
-                return [
-                    convert(vm_list.get_variant(i), dtype) for i in range(len(vm_list))
-                ]
-        if isinstance(value, rt.DeviceArray):
-            value = value._buffer_view
-        if isinstance(value, rt.HalBufferView):
-            # Fresh source results need independent PyTorch-owned storage even
-            # if IREE shares their buffers or cannot export them via DLPack.
-            if dtype is None:
-                raise NotImplementedError(
-                    "Missing Torch dtype metadata for IREE tensor result"
-                )
-            position = len(pooled)
-            pooled.append((value, dtype))
-            return _PooledResult(position)
-        if isinstance(value, (tuple, list)):
-            return type(value)(convert(item, dtype) for item in value)
-        if isinstance(value, (int, float, bool)) or value is None:
-            return value
-        raise TypeError(f"Unsupported IREE result: {type(value).__name__}")
-
     dtypes = [_result_dtype(type_text) for type_text in output_types]
     converted = []
-    for result, dtype, alias in zip(results, dtypes, output_aliases, strict=True):
-        if alias is not None and alias[0] == "input":
-            converted.append(source_args[alias[1]])
-        elif alias is not None and alias[0] == "output":
-            converted.append(converted[alias[1]])
-        else:
-            converted.append(convert(result, dtype))
+    for result, dtype, type_text, alias in zip(
+        results, dtypes, output_types, output_aliases, strict=True
+    ):
+        boolean = type_text == "!torch.bool" or type_text == "!torch.list<bool>"
+        converted.append(
+            _pool_result(result, dtype, boolean, pooled) if alias is None else None
+        )
 
     pooled_outputs = []
     for view, dtype in pooled:
-        output = torch.empty(tuple(view.shape), dtype=dtype, device=f"cuda:{index}")
+        output = torch.empty(
+            tuple(view.shape),
+            dtype=dtype,
+            device="cpu" if index == "cpu" else f"cuda:{index}",
+        )
         if view.byte_length != output.numel() * output.element_size():
             raise RuntimeError("IREE pooled result has an incompatible byte length")
+        if index == "cpu":
+            # Map bytes rather than NumPy dtypes: NumPy cannot represent bf16,
+            # and the copy must outlive the mapped IREE allocation.
+            if view.byte_length:
+                data = view.map().asarray((view.byte_length,), np.dtype(np.uint8))
+                output.reshape(-1).view(torch.uint8).copy_(torch.from_numpy(data))
+            pooled_outputs.append(output)
+            continue
         # The IREE copy runs on its own stream, so first complete work ordered
         # before this allocation on PyTorch's stream and then wait for the copy.
         stream.synchronize()
@@ -404,7 +487,15 @@ def _export_results(
             return type(value)(replace(item) for item in value)
         return value
 
-    return tuple(replace(result) for result in converted)
+    resolved = []
+    for value, alias in zip(converted, output_aliases, strict=True):
+        if alias is not None and alias[0] == "input":
+            resolved.append(source_args[alias[1]])
+        elif alias is not None and alias[0] == "output":
+            resolved.append(resolved[alias[1]])
+        else:
+            resolved.append(replace(value))
+    return tuple(resolved)
 
 
 class _PooledResult:
@@ -421,9 +512,9 @@ def runtime_segment_handlers(
     """Create VMFB handlers using signatures and aliases from native IR.
 
     Each handler accepts ``(graph, args)`` and returns the segment's flat FX
-    live-outs. The first call on a GPU loads and caches its VM context.
-    Scalar-only segments require ``device`` to name a PyTorch ``cuda:N``
-    index, including on ROCm. Stream waits preclude GPU graph capture.
+    live-outs. The first call on a device loads and caches its VM context.
+    Scalar-only segments require an explicit ``cpu`` or ``cuda:N`` hint.
+    Stream waits preclude GPU graph capture.
     """
     functions = _segment_functions(partitioned_module)
     runtime = _RuntimeModule(vmfb_path, device, tuple(functions))

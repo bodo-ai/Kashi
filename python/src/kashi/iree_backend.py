@@ -1,4 +1,4 @@
-"""Opt-in FX to IREE GPU compilation and executable graph reconstruction."""
+"""Opt-in FX to IREE compilation and executable graph reconstruction."""
 
 import json
 import os
@@ -71,7 +71,7 @@ class IreeCompilation:
     compiled segments, the VMFB module, compiler log, phase dumps and raw
     kernel files. ``flow_ir`` and ``vmfb_path`` are None when no segments
     require compilation. ``kernels_ptx`` is None when no PTX was emitted.
-    ``kernel_manifest`` maps Flow exports to their linked GPU entry points.
+    ``kernel_manifest`` maps Flow exports to their linked entry points.
     """
 
     graph: torch.fx.GraphModule
@@ -158,7 +158,7 @@ def _annotate_kernel_metadata(
     *,
     kind: str,
 ) -> None:
-    """Attach the linked GPU image and entry to each opaque kernel call."""
+    """Attach the linked image and entry to each opaque kernel call."""
     for node in graph.graph.nodes:
         target = node.target
         if not isinstance(target, IreeKernel):
@@ -228,7 +228,7 @@ def compile_iree_fx(
     rocm_target: str | None = None,
     decompose_custom_ops: bool = False,
 ) -> IreeCompilation:
-    """Compile an FX graph to GPU kernels and reconstruct an executable FX graph.
+    """Compile an FX graph to IREE kernels and reconstruct an executable FX graph.
 
     Args:
         gm: Graph with Dynamo/FakeTensor metadata suitable for ``import_fx``.
@@ -243,7 +243,7 @@ def compile_iree_fx(
 
     Returns:
         The executable graph and paths to the flow IR, VMFB and kernel artifacts.
-        ``KASHI_IREE_EXECUTION`` selects ``cuda``, ``hip``, or ``iree``.
+        ``KASHI_IREE_EXECUTION`` selects ``native`` (CPU), ``cuda``, ``hip``, or ``iree``.
 
     Raises:
         NotImplementedError: If a segment cannot be represented or rebuilt.
@@ -251,13 +251,9 @@ def compile_iree_fx(
     """
     if cuda_target is not None and rocm_target is not None:
         raise ValueError("cuda_target and rocm_target cannot both be set")
-    rocm = rocm_target is not None or (cuda_target is None and bool(torch.version.hip))
-    native_mode = "hip" if rocm else "cuda"
-    mode = os.environ.get("KASHI_IREE_EXECUTION", native_mode)
-    if mode not in (native_mode, "iree"):
-        raise ValueError(
-            f"KASHI_IREE_EXECUTION must be {native_mode!r} or 'iree', got {mode!r}"
-        )
+    mode = os.environ.get("KASHI_IREE_EXECUTION")
+    if mode is not None and mode not in ("native", "cuda", "hip", "iree"):
+        raise ValueError(f"Invalid KASHI_IREE_EXECUTION: {mode!r}")
     imported = _import_fx(
         gm, decompose_custom_ops=decompose_custom_ops, promote_iree_sigmoid=True
     )
@@ -271,21 +267,46 @@ def compile_iree_fx(
     artifact_dir = Path(tempfile.mkdtemp(prefix="kashi-iree-", dir=output_dir))
     target_error = None
     target = None
+    device_hint = None
     try:
         device_hint = _source_device(gm, _imported_device(imported.module))
-        target = (_rocm_target if rocm else _cuda_target)(
-            rocm_target if rocm else cuda_target, device_hint
-        )
     except (ValueError, NotImplementedError) as error:
-        # A driver-only graph needs neither a unique device nor a GPU target.
+        # A driver-only graph need not have a unique device.
         target_error = error
+    # Explicit GPU targets support cross-compilation of CPU-backed examples.
+    cpu = (
+        cuda_target is None
+        and rocm_target is None
+        and (
+            (device_hint is not None and torch.device(device_hint).type == "cpu")
+            or (device_hint is None and not (torch.version.cuda or torch.version.hip))
+        )
+    )
+    rocm = not cpu and (
+        rocm_target is not None or (cuda_target is None and bool(torch.version.hip))
+    )
+    native_mode = "native" if cpu else "hip" if rocm else "cuda"
+    mode = mode or native_mode
+    if mode not in (native_mode, "iree"):
+        raise ValueError(
+            f"KASHI_IREE_EXECUTION must be {native_mode!r} or 'iree', got {mode!r}"
+        )
+    if not cpu and target_error is None:
+        try:
+            target = (_rocm_target if rocm else _cuda_target)(
+                rocm_target if rocm else cuda_target, device_hint
+            )
+        except ValueError as error:
+            target_error = error
     try:
         with _rocm_linker_path(rocm):
             partition_device = _native.compile_iree(
                 imported.module.operation.get_asm(enable_debug_info=True),
                 artifact_dir,
                 **(
-                    {"target": "rocm", "rocm_target": target}
+                    {"target": "llvm-cpu"}
+                    if cpu
+                    else {"target": "rocm", "rocm_target": target}
                     if rocm
                     else {"target": "cuda", "cuda_target": target}
                 ),
@@ -312,7 +333,7 @@ def compile_iree_fx(
         graph = rebuild_fx(driver, imported.out_spec, segment_handlers={})
         return IreeCompilation(graph, artifact_dir, None, (), None, None, mode, None)
 
-    device = _source_device(gm, partition_device)
+    device = _source_device(gm, partition_device) or ("cpu" if cpu else None)
     flow_ir = artifact_dir / "flow.mlir"
     vmfb_path = artifact_dir / "module.vmfb"
     kernel_manifest = artifact_dir / "kernel_manifest.json"
@@ -327,13 +348,15 @@ def compile_iree_fx(
         )
 
     if mode == native_mode:
-        if rocm:
+        if cpu:
+            from kashi.iree_cpu import create_cpu_kernel as create_kernel
+        elif rocm:
             from kashi.iree_hip import create_hip_kernel as create_kernel
         else:
             from kashi.iree_cuda import create_cuda_kernel as create_kernel
 
         def kernel_factory(executable, export):
-            """Bind a flow dispatch to its linked GPU launch metadata."""
+            """Bind a flow dispatch to its linked launch metadata."""
             return create_kernel(executable, export, artifact_dir=artifact_dir)
 
         handlers = flow_segment_handlers(
@@ -347,7 +370,10 @@ def compile_iree_fx(
     graph = rebuild_fx(driver, imported.out_spec, segment_handlers=handlers)
     if mode == native_mode:
         _annotate_kernel_metadata(
-            graph, artifact_dir, manifest, kind="hsaco" if rocm else "ptx"
+            graph,
+            artifact_dir,
+            manifest,
+            kind="cpu" if cpu else "hsaco" if rocm else "ptx",
         )
     return IreeCompilation(
         graph,
@@ -378,9 +404,9 @@ class _IreeBackendCallable:
 def compile_iree_backend(gm: torch.fx.GraphModule, example_inputs):
     """Compile an FX graph for ``torch.compile`` or a vLLM backend setting.
 
-    ``KASHI_IREE_EXECUTION`` selects direct CUDA or HIP kernels by default, or
-    ``iree`` for VMFB segment calls. Artifacts remain available for the lifetime
-    of the returned callable and are removed when that callable is released.
+    ``KASHI_IREE_EXECUTION`` selects direct CPU, CUDA, or HIP kernels by
+    default, or ``iree`` for VMFB segment calls. Artifacts remain available for
+    the lifetime of the returned callable and are removed when it is released.
     ``example_inputs`` is provided by Dynamo; input metadata is read from ``gm``.
     """
     workspace = tempfile.TemporaryDirectory(prefix="kashi-iree-backend-")

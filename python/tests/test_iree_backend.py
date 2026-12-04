@@ -36,7 +36,7 @@ def _fill(out, value):
 _LIB.impl("fill", _fill, "CompositeExplicitAutograd")
 
 
-def _graph_with_mutating_boundary():
+def _graph_with_mutating_boundary(device="cpu"):
     """Build two tensor computations separated by a mutating custom operator."""
     graph = torch.fx.Graph()
     x = graph.placeholder("x")
@@ -47,22 +47,22 @@ def _graph_with_mutating_boundary():
     )
     neg = graph.call_function(torch.ops.aten.neg.default, (out,))
     graph.output({"result": (neg,)})
-    with FakeTensorMode() as mode:
-        value = mode.from_tensor(torch.empty(4, 8))
+    with FakeTensorMode():
+        value = torch.empty(4, 8, device=device)
         for node in (x, out, relu, neg):
             node.meta["val"] = value
         write.meta["val"] = None
     return torch.fx.GraphModule(torch.nn.Module(), graph)
 
 
-def _alias_only_graph():
+def _alias_only_graph(device="cpu"):
     """Build a graph whose view must retain its input's storage."""
     graph = torch.fx.Graph()
     x = graph.placeholder("x")
     view = graph.call_function(torch.ops.aten.view.default, (x, [2, 2]))
     graph.output(view)
-    with FakeTensorMode() as fake_mode:
-        value = fake_mode.from_tensor(torch.empty(4))
+    with FakeTensorMode():
+        value = torch.empty(4, device=device)
         x.meta["val"] = value
         view.meta["val"] = value.view(2, 2)
     return torch.fx.GraphModule(torch.nn.Module(), graph)
@@ -256,7 +256,7 @@ def test_alias_only_graph_executes_without_iree_segments(
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", no_cuda)
     monkeypatch.setattr(torch.cuda, "get_device_properties", no_cuda)
-    gm = _alias_only_graph()
+    gm = _alias_only_graph(device="cuda:0")
     compiled = compile_iree_fx(gm, output_dir=tmp_path)
     source = torch.arange(4.0)
     result = compiled.graph(source)
@@ -298,7 +298,9 @@ def test_nonempty_graph_reports_missing_cuda_target(tmp_path, monkeypatch):
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", no_cuda)
     with pytest.raises(ValueError, match="cuda_target or IREE_CUDA_TARGET"):
-        compile_iree_fx(_graph_with_mutating_boundary(), output_dir=tmp_path)
+        compile_iree_fx(
+            _graph_with_mutating_boundary(device="cuda:0"), output_dir=tmp_path
+        )
 
 
 def test_backend_executes_alias_only_graph_and_retains_artifacts(monkeypatch):
@@ -307,7 +309,7 @@ def test_backend_executes_alias_only_graph_and_retains_artifacts(monkeypatch):
 
     from kashi.iree_backend import compile_iree_backend
 
-    monkeypatch.setenv("KASHI_IREE_EXECUTION", "cuda")
+    monkeypatch.setenv("KASHI_IREE_EXECUTION", "native")
     compiled = compile_iree_backend(_alias_only_graph(), ())
     artifact_dir = compiled.compilation.artifact_dir
     source = torch.arange(4.0)
