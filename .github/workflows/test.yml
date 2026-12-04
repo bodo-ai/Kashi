@@ -204,6 +204,27 @@ jobs:
           name: rocm-coverage-data
           path: build/coverage/python.rocm
           if-no-files-found: error
+      - name: Isolate FlyDSL MLIR support library for the trial
+        if: github.event_name == 'push'
+        run: |
+          sudo apt-get install -y --no-install-recommends patchelf
+          pixi run --locked --no-install bash -eu <<'SH'
+          # Both wheels use libMLIRPythonSupport-mlir.so for different builds.
+          root=$(python -c 'from importlib.util import find_spec; from pathlib import Path; print(Path(find_spec("flydsl").origin).parent)')
+          lib="$root/_mlir/_mlir_libs"
+          old=libMLIRPythonSupport-mlir.so
+          new=libMLIRPythonSupport-flydsl.so
+          while IFS= read -r -d '' file; do
+            needed=$(patchelf --print-needed "$file")
+            if grep -Fxq "$old" <<< "$needed"; then
+              patchelf --replace-needed "$old" "$new" "$file"
+            fi
+          done < <(find "$root" -type f -name '*.so*' -print0)
+          patchelf --set-soname "$new" "$lib/$old"
+          mv "$lib/$old" "$lib/$new"
+          python -c 'from iree.compiler import ir; from flydsl._mlir import ir'
+          python -c 'from flydsl._mlir import ir; from iree.compiler import ir'
+          SH
       - name: Try Qwen3.8 FX parity on MI300X
         if: github.event_name == 'push'
         timeout-minutes: 10
