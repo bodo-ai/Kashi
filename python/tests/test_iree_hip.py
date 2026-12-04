@@ -343,6 +343,7 @@ def test_hip_launch_passes_grid_stream_and_parameters(monkeypatch):
     )
 
 
+@pytest.mark.rocm
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is None,
     reason="PyTorch ROCm device required",
