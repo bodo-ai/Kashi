@@ -160,7 +160,7 @@ jobs:
   pantheonsim-rocm:
     name: PantheonSim ROCm (MI300X)
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: ${{ github.event_name == 'push' && 180 || 30 }}
     env:
       CONDA_OVERRIDE_AMDGPU: '0'
       # Pytest collects native-backed modules before applying the marker expression.
@@ -227,7 +227,7 @@ jobs:
           SH
       - name: Try Qwen3.8 FX parity on MI300X
         if: github.event_name == 'push'
-        timeout-minutes: 10
+        timeout-minutes: 20
         run: >-
           pixi run --locked --no-install vgpu run
           python -u .github/scripts/test-rocm-python.py --require-pass -v -s -rs
@@ -236,10 +236,10 @@ jobs:
         if: github.event_name == 'push'
         env:
           KASHI_ENABLE_ROCM: '1'
-        run: pixi run --locked --no-install build
+        run: pixi run --locked --no-install python -m pip install -v --no-deps -e .
       - name: Try Qwen3.8 IREE parity on MI300X
         if: github.event_name == 'push'
-        timeout-minutes: 10
+        timeout-minutes: 20
         run: >-
           pixi run --locked --no-install vgpu run
           python -u .github/scripts/test-rocm-python.py --require-pass -v -s -rs

@@ -155,12 +155,13 @@ def _assert_hybrid_attention_layers(*, expect_fp8):
     if expect_fp8:
         from vllm.scalar_type import scalar_types
 
+        # vLLM converts block-scaled weights to FNUZ on MI300-series GPUs.
         fp8_tensor = any(
             isinstance(
                 value := node.meta.get("val", node.meta.get("example_value")),
                 torch.Tensor,
             )
-            and value.dtype == torch.float8_e4m3fn
+            and value.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
             for node in nodes
         )
         # Marlin stores FP8 codes packed into int32 tensors on GPUs without
