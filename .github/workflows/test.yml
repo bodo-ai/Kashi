@@ -92,7 +92,7 @@ jobs:
       - *sccache
       - uses: prefix-dev/setup-pixi@v0.11.3
         with:
-          pixi-version: v0.82.0
+          pixi-version: v0.84.2
           run-install: false
       - name: Install macOS dependencies and editable package
         # Pixi resolves against the locked macOS 14 target. Pip uses the
@@ -135,7 +135,7 @@ jobs:
           persist-credentials: false
       - uses: prefix-dev/setup-pixi@v0.11.3
         with:
-          pixi-version: v0.82.0
+          pixi-version: v0.84.2
           run-install: false
       - name: Install locked CUDA environment
         run: pixi install --locked --platform linux-64-cuda
@@ -175,7 +175,7 @@ jobs:
           persist-credentials: false
       - uses: prefix-dev/setup-pixi@v0.11.3
         with:
-          pixi-version: v0.82.0
+          pixi-version: v0.84.2
           run-install: false
       - name: Install Python test dependencies
         # PyTorch constructs the FX graph on the host; IREE executes it on HIP.
@@ -204,7 +204,7 @@ jobs:
           persist-credentials: false
       - uses: prefix-dev/setup-pixi@v0.11.3
         with:
-          pixi-version: v0.82.0
+          pixi-version: v0.84.2
           run-install: false
       - name: Install coverage tool
         run: pixi install --locked --platform linux-64-cpu --only coverage
