@@ -33,10 +33,15 @@ jobs:
           pixi-version: v0.84.2
           run-install: false
       - name: Install native build dependencies
-        run: >-
-          pixi install --locked --only python --only cmake --only ninja
-          --only catch2 --only nanobind --only cxx-compiler --only clangxx
-          --only mold
+        env:
+          SDK_BACKEND: ${{ matrix.backend }}
+        run: |
+          packages=(--only python --only cmake --only ninja --only catch2
+                    --only nanobind --only cxx-compiler --only clangxx --only mold)
+          if [ "$SDK_BACKEND" = rocm ]; then
+            packages+=(--only iree-base-compiler)
+          fi
+          pixi install --locked "${packages[@]}"
       - name: Build, package, and verify SDK
         env:
           CMAKE_LINKER_TYPE: MOLD
@@ -62,6 +67,10 @@ jobs:
           rm -rf build/sdk-producer
           configure build/sdk-consumer "$PWD/build/sdk-extract/iree-sdk"
           cmake --build build/sdk-consumer --target _native kashi_native_tests
+          if [ "$SDK_BACKEND" = rocm ]; then
+            linker=$(python -c 'from iree.compiler.tools.binaries import find_tool; print(find_tool("iree-lld"))')
+            export PATH="$(dirname "$linker"):$PATH"
+          fi
           ctest --test-dir build/sdk-consumer --output-on-failure
           PYTHONPATH="$PWD/build/sdk-consumer" python -c 'import _native'
           cmake --install build/sdk-consumer --prefix "$PWD/build/sdk-install"
