@@ -209,7 +209,7 @@ jobs:
         timeout-minutes: 10
         run: >-
           pixi run --locked --no-install vgpu run
-          python -u .github/scripts/test-rocm-python.py -v -s -rs
+          python -u .github/scripts/test-rocm-python.py --require-pass -v -s -rs
           'python/tests/test_qwen38_integration.py::test_qwen38_fp8_gpu_matches_uncompiled[fx-fp32-accum]'
       - name: Build ROCm-enabled embedded IREE
         if: github.event_name == 'push'
@@ -221,7 +221,7 @@ jobs:
         timeout-minutes: 10
         run: >-
           pixi run --locked --no-install vgpu run
-          python -u .github/scripts/test-rocm-python.py -v -s -rs
+          python -u .github/scripts/test-rocm-python.py --require-pass -v -s -rs
           'python/tests/test_qwen38_integration.py::test_qwen38_fp8_gpu_matches_uncompiled[iree-fp32-accum]'
 
   coverage:

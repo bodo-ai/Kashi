@@ -36,8 +36,15 @@ def run_with_overlay(shim_dir, pytest_args):
                 (lib / source.name).symlink_to(source)
             library_paths.extend((str(lib), str(lib / "rocm_sysdeps" / "lib")))
 
+        # AITER discovers the runtime architecture by running a tool from PATH.
+        bin_dir = overlay / "bin"
+        bin_dir.mkdir()
+        rocminfo = (shim_dir.parent / "vgpu-rocminfo").resolve(strict=True)
+        (bin_dir / "rocminfo").symlink_to(rocminfo)
+
         env = os.environ.copy()
         env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["PATH"] = os.pathsep.join((str(bin_dir), env["PATH"]))
         env["PYTHONPATH"] = os.pathsep.join(filter(None, (tmp, env.get("PYTHONPATH"))))
         env["LD_LIBRARY_PATH"] = os.pathsep.join(
             (*library_paths, env["LD_LIBRARY_PATH"])
@@ -47,11 +54,34 @@ def run_with_overlay(shim_dir, pytest_args):
         )
 
 
+def run_pytest(args):
+    import pytest
+
+    if args[:1] != ["--require-pass"]:
+        return pytest.main(
+            args or ["-v", "-m", "rocm and not integration", "--cov", "--cov-report="]
+        )
+
+    class RequirePass:
+        passed = 0
+
+        def pytest_runtest_logreport(self, report):
+            if report.when == "call" and report.passed:
+                self.passed += 1
+
+        def pytest_sessionfinish(self, session, exitstatus):
+            expected = session.testscollected
+            if exitstatus == pytest.ExitCode.OK and self.passed != expected:
+                print(f"Expected {expected} passes, got {self.passed}")
+                session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+    return pytest.main(args[1:], plugins=[RequirePass()])
+
+
 def run_tests(shim_dir, pytest_args):
     ctypes.CDLL("libamdhip64.so.7", mode=ctypes.RTLD_GLOBAL)
     ctypes.CDLL("libhsa-runtime64.so.1", mode=ctypes.RTLD_GLOBAL)
 
-    import pytest
     import torch
 
     shim = (shim_dir / "libamdhip64.so.7").resolve(strict=True)
@@ -77,10 +107,9 @@ def run_tests(shim_dir, pytest_args):
     finally:
         amdsmi.amdsmi_shut_down()
 
-    return pytest.main(
-        pytest_args
-        or ["-v", "-m", "rocm and not integration", "--cov", "--cov-report="]
-    )
+    rocminfo = subprocess.check_output(["rocminfo"], text=True)
+    assert any(line.split() == ["Name:", "gfx942"] for line in rocminfo.splitlines())
+    return run_pytest(pytest_args)
 
 
 if __name__ == "__main__":
