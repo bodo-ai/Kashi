@@ -9,7 +9,7 @@ permissions:
 jobs:
   linux-sdk:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: ${{ matrix.backend == 'rocm' && 210 || 120 }}
     strategy:
       fail-fast: false
       matrix:
@@ -18,8 +18,11 @@ jobs:
             disable-cuda: '1'
           - backend: cuda
             disable-cuda: '0'
+          - backend: rocm
+            disable-cuda: '1'
     env:
       KASHI_DISABLE_CUDA: ${{ matrix.disable-cuda }}
+      KASHI_ENABLE_ROCM: ${{ matrix.backend == 'rocm' && '1' || '0' }}
       CMAKE_BUILD_PARALLEL_LEVEL: 4
     steps:
       - uses: actions/checkout@v6
