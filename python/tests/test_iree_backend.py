@@ -86,7 +86,7 @@ def test_rocm_backend_finds_bundled_lld(tmp_path, monkeypatch):
     from kashi.iree_backend import compile_iree_fx
 
     monkeypatch.setenv("PATH", "")
-    monkeypatch.setenv("KASHI_IREE_EXECUTION", "native")
+    monkeypatch.setenv("KASHI_IREE_EXECUTION", "hip")
     result = compile_iree_fx(
         _graph_with_mutating_boundary(), output_dir=tmp_path, rocm_target="gfx942"
     )
@@ -104,7 +104,7 @@ def test_rocm_driver_only_graph_needs_no_linker(tmp_path, monkeypatch):
         raise ValueError("linker unavailable")
 
     monkeypatch.setattr(binaries, "find_tool", missing_linker)
-    monkeypatch.setenv("KASHI_IREE_EXECUTION", "native")
+    monkeypatch.setenv("KASHI_IREE_EXECUTION", "hip")
     compiled = compile_iree_fx(
         _alias_only_graph(), output_dir=tmp_path, rocm_target="gfx942"
     )
@@ -239,7 +239,7 @@ module {
 
 @pytest.mark.parametrize(
     ("mode", "rocm"),
-    [("cuda", False), ("iree", False), ("native", True), ("iree", True)],
+    [("cuda", False), ("iree", False), ("hip", True), ("iree", True)],
 )
 def test_alias_only_graph_executes_without_iree_segments(
     tmp_path, monkeypatch, mode, rocm

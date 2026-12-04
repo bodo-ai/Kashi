@@ -243,7 +243,7 @@ def compile_iree_fx(
 
     Returns:
         The executable graph and paths to the flow IR, VMFB and kernel artifacts.
-        ``KASHI_IREE_EXECUTION`` selects a native kernel path or ``iree``.
+        ``KASHI_IREE_EXECUTION`` selects ``cuda``, ``hip``, or ``iree``.
 
     Raises:
         NotImplementedError: If a segment cannot be represented or rebuilt.
@@ -252,7 +252,7 @@ def compile_iree_fx(
     if cuda_target is not None and rocm_target is not None:
         raise ValueError("cuda_target and rocm_target cannot both be set")
     rocm = rocm_target is not None or (cuda_target is None and bool(torch.version.hip))
-    native_mode = "native" if rocm else "cuda"
+    native_mode = "hip" if rocm else "cuda"
     mode = os.environ.get("KASHI_IREE_EXECUTION", native_mode)
     if mode not in (native_mode, "iree"):
         raise ValueError(

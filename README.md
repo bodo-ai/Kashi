@@ -184,7 +184,7 @@ not create GPU graphs itself; native launches can participate in external graph
 capture and replay, while runtime execution cannot.
 
 - `cuda` (default on NVIDIA): launch individual IREE-generated PTX kernels.
-- `native` (default on AMD): launch individual IREE-generated HSACO kernels
+- `hip` (default on AMD): launch individual IREE-generated HSACO kernels
   through HIP. PyTorch exposes ROCm devices through its `cuda` namespace.
 - `iree`: execute each compiled segment through the IREE VM runtime. This mode
   synchronizes the calling stream and copies fresh results device-to-device
