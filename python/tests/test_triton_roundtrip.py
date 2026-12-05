@@ -76,7 +76,10 @@ def test_triton_launch_preserves_mutation_and_dynamic_grid(tmp_path, monkeypatch
     from kashi.backend import compile_fx
     from kashi.iree_backend import compile_iree_fx
 
-    monkeypatch.setenv("KASHI_IREE_EXECUTION", mode if mode != "fx" else "cuda")
+    monkeypatch.setenv(
+        "KASHI_IREE_EXECUTION",
+        mode if mode != "fx" else ("hip" if torch.version.hip else "cuda"),
+    )
     torch._dynamo.reset()
 
     def backend(gm, inputs):

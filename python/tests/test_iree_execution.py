@@ -3,8 +3,8 @@
 import pytest
 import torch
 
-# PyTorch names its HIP devices "cuda", but Kashi's direct AMD mode is native.
-_NATIVE_MODE = "native" if torch.version.hip else "cuda"
+# PyTorch exposes HIP devices through its "cuda" namespace.
+_NATIVE_MODE = "hip" if torch.version.hip else "cuda"
 
 _LIB = torch.library.Library("kashi_iree_execution", "FRAGMENT")
 _LIB.define("write(Tensor(a!) out, Tensor value) -> ()")
