@@ -82,6 +82,7 @@ def test_rocm_target_uses_the_graph_device(monkeypatch):
     assert devices == [torch.device("cuda:1")]
 
 
+@pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
 @pytest.mark.parametrize(
     "mode", [None, _NATIVE_MODE, "iree"], ids=["default", "native", "iree"]
@@ -116,6 +117,7 @@ def test_iree_graph_executes_dynamic_tensors_on_current_stream(
     stream.synchronize()
 
 
+@pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
 @pytest.mark.parametrize("mode", [_NATIVE_MODE, "iree"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -148,6 +150,7 @@ def test_iree_reduced_precision_sigmoid_matches_torch(
     torch.testing.assert_close(actual, model(gate, value), rtol=0, atol=0)
 
 
+@pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
 @pytest.mark.parametrize("mode", [_NATIVE_MODE, "iree"])
 def test_iree_graph_preserves_mutating_custom_boundary(tmp_path, monkeypatch, mode):
@@ -175,6 +178,7 @@ def test_iree_graph_preserves_mutating_custom_boundary(tmp_path, monkeypatch, mo
     torch.testing.assert_close(actual, -expected)
 
 
+@pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
 @pytest.mark.parametrize("mode", [_NATIVE_MODE, "iree"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -200,6 +204,7 @@ def test_iree_graph_matmul_matches_torch(tmp_path, monkeypatch, mode, dtype):
     torch.testing.assert_close(actual, model(a, b))
 
 
+@pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
 @pytest.mark.parametrize("mode", [_NATIVE_MODE, "iree"])
 @pytest.mark.parametrize("destination", ["cuda", "cpu"])
@@ -227,6 +232,7 @@ def test_iree_to_copy_preserves_noncontiguous_input(
     assert source.count_nonzero() == 19
 
 
+@pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
 @pytest.mark.parametrize("mode", [_NATIVE_MODE, "iree"])
 def test_iree_graph_preserves_split_view_mutation(tmp_path, monkeypatch, mode):
@@ -257,6 +263,7 @@ def test_iree_graph_preserves_split_view_mutation(tmp_path, monkeypatch, mode):
     assert right.untyped_storage().data_ptr() == x.untyped_storage().data_ptr()
 
 
+@pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
 @pytest.mark.parametrize("mode", [_NATIVE_MODE, "iree"])
 def test_iree_graph_keeps_distinct_outputs_independent(tmp_path, monkeypatch, mode):
@@ -283,6 +290,7 @@ def test_iree_graph_keeps_distinct_outputs_independent(tmp_path, monkeypatch, mo
     torch.testing.assert_close(second, expected)
 
 
+@pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
 @pytest.mark.parametrize("mode", [_NATIVE_MODE, "iree"])
 def test_torch_compile_iree_backend_keeps_artifacts_alive(monkeypatch, mode):
@@ -305,6 +313,7 @@ def test_torch_compile_iree_backend_keeps_artifacts_alive(monkeypatch, mode):
     torch.testing.assert_close(compiled(x + 2), -(x + 2))
 
 
+@pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
 def test_direct_gpu_backend_supports_graph_replay(monkeypatch):
     """Direct launches participate in CUDA graph capture and replay."""
@@ -329,6 +338,7 @@ def test_direct_gpu_backend_supports_graph_replay(monkeypatch):
     torch.testing.assert_close(output, -x)
 
 
+@pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
 @pytest.mark.parametrize("mode", [_NATIVE_MODE, "iree"])
 def test_iree_graph_preserves_unsigned_dtype(monkeypatch, mode):
@@ -347,6 +357,7 @@ def test_iree_graph_preserves_unsigned_dtype(monkeypatch, mode):
     torch.testing.assert_close(result, model(x))
 
 
+@pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
 @pytest.mark.parametrize("mode", [_NATIVE_MODE, "iree"])
 def test_iree_zero_buffer_preserves_partial_mutation(monkeypatch, mode):

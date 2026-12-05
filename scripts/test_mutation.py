@@ -422,9 +422,8 @@ def main():
     print(build_output, end="", flush=True)
     if "Using some defaults" in build_output or "Failed to load passes" in build_output:
         raise MutationError("Mull plugin or configuration failed during compilation")
-    output = run(
-        ["ctest", "--test-dir", BUILD, "--show-only=json-v1"], env=env, capture=True
-    )
+    ctest = ["ctest", "--test-dir", BUILD, "-LE", "^(cuda|rocm)$"]
+    output = run([*ctest, "--show-only=json-v1"], env=env, capture=True)
     try:
         tests = checked_tests(json.loads(output)["tests"])
     except (ValueError, KeyError) as error:
@@ -434,7 +433,7 @@ def main():
             "native test sources exist but CTest discovered no enabled tests"
         )
     run(
-        ["ctest", "--test-dir", BUILD, "--output-on-failure", "--no-tests=error"],
+        [*ctest, "--output-on-failure", "--no-tests=error"],
         env=env,
     )
 

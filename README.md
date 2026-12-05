@@ -252,12 +252,11 @@ pixi run --locked test-python -v python/tests/test_iree_execution.py
 
 ### GPU and simulator tests
 
-The main pull-request workflow runs the Python suite on GitHub-hosted Linux and
-macOS runners; neither currently supplies a GPU. When that suite runs on a host
-with an accessible GPU and the matching PyTorch build, its GPU backend tests run
-on that device instead of being skipped. The vLLM GPU integration fixtures
-currently require NVIDIA CUDA. Linux CI also sets `TRITON_INTERPRET=1`.
-PantheonSim runner tests are skipped on macOS; its manual CI job is Linux-only.
+The main pull-request workflow runs CPU tests on GitHub-hosted Linux and macOS
+runners and selected CUDA and ROCm tests in separate Linux PantheonSim jobs.
+Run hardware tests with a matching PyTorch build and `pytest -m cuda` or
+`pytest -m rocm`. The vLLM GPU fixtures select a visible device for either
+backend; individual tests may require a specific backend.
 
 ## Tests
 
@@ -279,6 +278,9 @@ test command configures and builds its own tree on each run. Until genuine
 C++ tests are added, it reports `no native tests yet` rather than claiming
 that an empty suite passed.
 
+`python -m pytest -m cuda` selects both CUDA compilation and execution tests.
+The CPU test and coverage tasks still run CUDA compilation tests without a GPU.
+
 Linux CPU CI sets `TRITON_INTERPRET=1` for the Python coverage run because
 vLLM's Triton CPU sampler can fail with an illegal instruction on some CI
 processors. The vLLM Qwen3 parity test still runs, but this job does not test
@@ -293,6 +295,11 @@ Qwen3.8-27B dummy model: one Gated DeltaNet layer followed by one full-attention
 layer. The original model repeats three Gated DeltaNet layers and one
 full-attention layer; the reduced model fits on smaller test GPUs and does not
 load pretrained weights.
+
+Qwen3.8 FP8 parity tests cover the FX round trip and IREE VMFB execution on
+supported CUDA and ROCm devices, plus direct kernel launches on CUDA. The
+ROCm VMFB test requires a ROCm-enabled embedded IREE build. The MI300X
+simulator job requires both FX and VMFB parity in FP32-accumulation mode.
 
 On CPU, the test initializes attention output only when vLLM skips attention
 during its dummy profiling pass. Real prefill and decode use vLLM's normal
@@ -333,26 +340,22 @@ leave room for the separate native build.
 
 Reports are written to `build/coverage/`: `python.xml` and `python.md` for
 Python, `cpp.txt` and (when coverage is available) `cpp.json` and `cpp.lcov` for C++. GitHub
-Actions posts a summary and uploads the machine-readable reports and native
-summary as `coverage-reports`. On pull requests, more than 90% of added or
-modified executable lines must be covered across `python/src/kashi/`,
-`cpp/lib/`, and `cpp/include/`. Linux CPU-only CI explicitly excludes the GPU
-executor modules `iree_cuda.py`, `iree_hip.py`, and `iree_runtime.py` from this
-gate; they remain visible in the full coverage report. The summary names any
-excluded changed files.
+Actions combines Linux CPU and PantheonSim CUDA/ROCm Python line and branch coverage,
+then uploads the merged Python XML and native reports as `coverage-reports`.
+On pull requests, more than 90% of added or modified executable lines must be
+covered across `python/src/kashi/`, `cpp/lib/`, and `cpp/include/`, including
+GPU execution code.
 Linux CPU CI sets `TRITON_INTERPRET=1` to exercise Triton-launch reconstruction
 and checks reduced-precision sigmoid lowering with IREE's LLVM CPU backend;
 neither replaces the CUDA execution tests.
-All other changed source files must have coverage data. Lines are compared
-against the PR base; test-only changes do not affect the percentage. Push runs
-report coverage without enforcing it.
+Lines are compared against the PR base; test-only changes do not affect the
+percentage.
 Missing coverage data fails the check for changed C++ translation units and
 Python files. With a native report present, headers without LLVM line records
 contribute no executable lines.
 
-For a local GPU-inclusive changed-line check, run the coverage tasks above,
-then run `python scripts/check_diff_coverage.py <base-commit>` without
-`--exclude-gpu`.
+To check local reports against a base commit, run
+`python scripts/check_diff_coverage.py <base-commit>`.
 
 
 ## Native mutation testing
