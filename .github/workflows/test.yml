@@ -190,8 +190,21 @@ jobs:
         with:
           pixi-version: v0.84.2
           run-install: false
-      - name: Install locked ROCm environment with the published IREE CPU SDK
+      - name: Install locked ROCm environment with the published IREE ROCm SDK
+        env:
+          KASHI_ENABLE_ROCM: '1'
         run: pixi install --locked --platform linux-64-rocm
+      - name: Install the isolated FlyDSL wheel
+        run: |
+          sha=f7f8de4fb8528828ea685ac601a7f42e59bd2ccaeb1c9b5748a01f2ca1784d32
+          wheel=flydsl-0.4.0-cp312-cp312-linux_x86_64.whl
+          dir=$(mktemp -d)
+          trap 'rm -rf "$dir"' EXIT
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://kashi-iree-sdk-427443013497-us-east-2.s3.us-east-2.amazonaws.com/flydsl/$sha/$wheel" \
+            --output "$dir/$wheel"
+          echo "$sha  $dir/$wheel" | sha256sum --check
+          pixi run --locked --no-install python -m pip install --no-deps --force-reinstall "$dir/$wheel"
       - name: Python ROCm tests with coverage
         run: >-
           pixi run --locked --no-install vgpu run
@@ -202,6 +215,13 @@ jobs:
           name: rocm-coverage-data
           path: build/coverage/python.rocm
           if-no-files-found: error
+      - name: Qwen3.8 FP8 FX and IREE parity on MI300X
+        timeout-minutes: 20
+        run: >-
+          pixi run --locked --no-install vgpu run
+          python -u .github/scripts/test-rocm-python.py --require-pass -v -rs
+          'python/tests/test_qwen38_integration.py::test_qwen38_fp8_gpu_matches_uncompiled[fx-fp32-accum]'
+          'python/tests/test_qwen38_integration.py::test_qwen38_fp8_gpu_matches_uncompiled[iree-fp32-accum]'
 
   coverage:
     name: Changed-line coverage

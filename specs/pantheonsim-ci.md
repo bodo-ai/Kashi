@@ -23,6 +23,6 @@ Register Python markers and use strict marker validation. CPU test and coverage 
 ## Simulator and CI contract
 
 - The H100 job uses the digest-pinned PantheonSim CUDA Docker image for CUDA launch and sigmoid parity tests. The MI300X job builds pinned PantheonSim source with HIPK support and uses locked ROCm PyTorch for sigmoid and direct HIP launch coverage. Both jobs use `vgpu run` without physical GPUs.
-- The MI300X job uses the published CPU-only embedded IREE SDK and excludes vLLM integration tests. Qwen3.8 IREE parity on ROCm requires a ROCm-enabled embedded compiler and is not part of required simulator CI.
+- The MI300X job uses the published ROCm IREE SDK and a checksum-pinned FlyDSL wheel with isolated MLIR bindings. In addition to smoke tests, it requires Qwen3.8 FP8 FX and IREE VMFB parity in FP32-accumulation mode; skips fail the parity step.
 - Existing CPU test, coverage, and mutation jobs keep their CPU selections. Production dependency locks remain unchanged.
 - Combine Linux CPU, H100, and MI300X Python line and branch coverage before applying the changed-line gate. Include GPU execution code in the gate; use the Linux native report for C++.
