@@ -966,7 +966,7 @@ def _functionalize_triton(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
     graph.erase_node(node)
     # The buffers, and allocations made from them, are now unused; dead-code
     # elimination removes them. Check the new call, whose operands name each
-    # tensor once. As for mrope, later nodes are not normalized yet.
+    # tensor once.
     written_operands = [tensor for tensor in mutated if tensor not in buffers]
     check_in_place(graph, result, written_operands, "Triton launch")
 
@@ -1005,9 +1005,11 @@ def _allocation_size(node: torch.fx.Node) -> list | None:
 
 
 def _materialize_size(graph: torch.fx.Graph, size: list) -> list:
-    """Replace each ``(tensor, dim)`` in ``size`` with a new ``sym_size``
-    node, read when the graph runs as the allocation it replaces did, even
-    where the example's dimension is static."""
+    """Turn each ``(tensor, dim)`` placeholder in ``size`` into a
+    ``sym_size(tensor, dim)`` node, so the size is read from ``tensor`` at run
+    time, as the ``*_like`` allocation it replaces did. This holds even for
+    dimensions that are static in the traced example: they are never folded
+    to constants."""
     materialized = []
     for item in size:
         if isinstance(item, tuple):
