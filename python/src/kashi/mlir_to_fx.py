@@ -304,12 +304,22 @@ def _build_mrope(graph, op, operands):
 
 def _restore_mrope(graph):
     """Replace each ``kashi.mrope`` with vLLM's op, which rotates ``query`` and
-    ``key`` in place. The results become those operands, without copies.
+    ``key`` in place. The outputs are replaced with those operands.
 
-    Restoring a call makes its old and new values the same nodes, so reads of
-    the old ones must be rejected first, while they are still distinct. Calls
-    are restored in graph order: if one rotates the results of another, its
-    check also finds later reads of those results.
+    Rejects cases where the operands are used after the call since writing them
+    inplace would make the later read invalid. For example,
+
+        r   = kashi.mrope(pos, q, k, ...)
+        q_r = getitem(r, 0)
+        k_r = getitem(r, 1)
+        z   = add(q, 1)            # wants the UNROTATED q
+        y   = attn(q_r, k_r)       # wants the ROTATED q
+
+    cannot be replaced with:
+
+        vllm.mrope(pos, q, k, ...)
+        z = add(q, 1)              # now reads the rotated q: wrong result
+        y = attn(q, k)
     """
     for node in graph.find_nodes(
         op="call_function", target=torch.ops.kashi.mrope.default
