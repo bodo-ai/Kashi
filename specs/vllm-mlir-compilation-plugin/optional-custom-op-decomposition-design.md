@@ -30,6 +30,10 @@ used to be one `_C.rms_norm`".
 - Tag every op from a decomposition with its origin, so the tag survives
   into IREE's later IR.
 
+`_C.silu_and_mul` is functionalized before this pass runs, so its rule matches
+`kashi.silu_and_mul(input, size)` and replaces its result. Its tag still names
+`_C.silu_and_mul`. See [Functional Attention](functional-attention.md#rocm-qwen38-ops).
+
 ## Non-goals
 
 - `vllm.unified_kv_cache_update` and `vllm.unified_attention_with_output`.
