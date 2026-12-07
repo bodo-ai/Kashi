@@ -720,6 +720,120 @@ def test_rebuild_allows_mrope_operand_read_before_call():
     assert _output_args(gm) == (before, query)
 
 
+# --- kashi.triton_launch_functional is restored as the in-place launch. -----
+
+_TENSORS = "!torch.list<vtensor>"
+TRITON = torch.ops.kashi.triton_launch.default
+
+
+def _triton_call(
+    result="%t", tensors="%query, %key", written="%int1", sizes="", allocations="[]"
+):
+    """Launch on ``tensors`` and new ``allocations`` of ``sizes``, writing the
+    tensors at the indices ``written``."""
+    count = len(written.split(","))
+    size_types = ", ".join(["!torch.int"] * len(sizes.split(",")) if sizes else [])
+    allocations = allocations.replace('"', "\\22")
+    return f"""%tensors = torch.prim.ListConstruct {tensors} : ({Q}, {K}) -> {_TENSORS}
+  %integers = torch.prim.ListConstruct %int3 : (!torch.int) -> !torch.list<int>
+  %sizes = torch.prim.ListConstruct {sizes} : ({size_types}) -> !torch.list<int>
+  %template = torch.constant.str "unused"
+  %allocations = torch.constant.str "{allocations}"
+  %written = torch.prim.ListConstruct {written} : ({", ".join(["!torch.int"] * count)}) -> !torch.list<int>
+  {result}_list = torch.operator "torch.kashi.triton_launch_functional"(%tensors, %integers, %sizes, %template, %allocations, %written) : ({_TENSORS}, !torch.list<int>, !torch.list<int>, !torch.str, !torch.str, !torch.list<int>) -> {_TENSORS}"""
+
+
+def test_rebuild_restores_triton_launch_in_place():
+    gm = rebuild_fx(
+        _mrope_module(
+            _triton_call(),
+            f"%t = torch.prim.ListUnpack %t_list : {_TENSORS} -> {K}",
+            returns=[("%t", K)],
+        )
+    )
+
+    query, key, launch = _call_nodes(gm)
+    # No copies, and no functional op or getitem is left.
+    assert (launch.target, launch.args) == (TRITON, ([query, key], [3], "unused"))
+    assert _output_args(gm) is key
+
+
+def test_rebuild_restores_triton_launch_with_unused_result():
+    gm = rebuild_fx(
+        _mrope_module(
+            "%int0 = torch.constant.int 0",
+            _triton_call(written="%int0, %int1"),
+            f"%t:2 = torch.prim.ListUnpack %t_list : {_TENSORS} -> {Q}, {K}",
+            returns=[("%t#1", K)],
+        )
+    )
+
+    _, key, launch = _call_nodes(gm)
+    assert launch.target is TRITON
+    assert _output_args(gm) is key
+
+
+def test_rebuild_allocates_triton_launch_buffers():
+    """Buffers the functional op allocates are allocated before the launch,
+    at their positions among its tensors, and are its results."""
+    allocations = '[[0,2,"float32","cpu",false],[3,1,"bfloat16","cpu",true]]'
+    gm = rebuild_fx(
+        _mrope_module(
+            _triton_call(
+                written="%int1, %int3",
+                sizes="%int3, %int16, %int8",
+                allocations=allocations,
+            ),
+            f"%t:2 = torch.prim.ListUnpack %t_list : {_TENSORS} -> {K}, {K}",
+            returns=[("%t#0", K), ("%t#1", K)],
+        )
+    )
+
+    query, key, empty, zeros, launch = _call_nodes(gm)
+    assert (empty.target, empty.args, empty.kwargs) == (
+        torch.ops.aten.empty.memory_format,
+        ([3, 16],),
+        {"dtype": torch.float32, "device": torch.device("cpu")},
+    )
+    assert (zeros.target, zeros.args, zeros.kwargs) == (
+        torch.ops.aten.zeros.default,
+        ([8],),
+        {"dtype": torch.bfloat16, "device": torch.device("cpu")},
+    )
+    assert launch.args == ([empty, query, key, zeros], [3], "unused")
+    assert _output_args(gm) == (query, zeros)
+
+
+@pytest.mark.parametrize(
+    "body, returns, match",
+    [
+        # The old value of the written operand is read after the launch.
+        (
+            [
+                _triton_call(),
+                f"%t = torch.prim.ListUnpack %t_list : {_TENSORS} -> {K}",
+            ],
+            [("%t", K), ("%key", K)],
+            "alias",
+        ),
+        # The list of results is used whole, not unpacked.
+        (
+            [
+                _triton_call(),
+                "%int0 = torch.constant.int 0",
+                f"%t = torch.aten.cat %t_list, %int0 : {_TENSORS}, !torch.int -> {K}",
+            ],
+            [("%t", K)],
+            "used whole",
+        ),
+    ],
+)
+def test_rebuild_rejects_unsafe_triton_launch(body, returns, match):
+    module = _mrope_module(*body, returns=returns)
+    with pytest.raises(NotImplementedError, match=rf"Triton launch.*{match}"):
+        rebuild_fx(module)
+
+
 _FLATTEN = f"%v = torch.aten.view %query, %flat : {Q}, !torch.list<int> -> {FLAT}"
 
 
