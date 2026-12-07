@@ -9,9 +9,9 @@ import torch
 from backend_spy import VLLM_BACKEND, VLLM_SPY
 from vllm_test_utils import (
     QWEN_MAX_TOKENS,
-    QWEN_PROMPTS,
     assert_outputs_match,
     generate_qwen38,
+    qwen38_prompts,
 )
 
 pytestmark = pytest.mark.integration
@@ -173,9 +173,9 @@ def _assert_hybrid_attention_layers(*, expect_fp8):
         )
         assert fp8_tensor or packed_fp8, "expected FP8 weights or an FP8 Marlin GEMM"
     counts = set(VLLM_SPY.token_counts)
-    lengths = [len(prompt["prompt_token_ids"]) for prompt in QWEN_PROMPTS]
+    lengths = [len(prompt["prompt_token_ids"]) for prompt in qwen38_prompts()]
     assert sum(lengths) in counts or set(lengths) <= counts
-    assert any(count in counts for count in range(1, len(QWEN_PROMPTS) + 1))
+    assert any(count in counts for count in range(1, len(lengths) + 1))
 
 
 def _compare(model_dir, compilation_config, *, expect_fp8, rtol=1e-4, gpu_device=None):
@@ -194,7 +194,7 @@ def _compare(model_dir, compilation_config, *, expect_fp8, rtol=1e-4, gpu_device
     assert_outputs_match(
         compiled,
         reference,
-        num_prompts=len(QWEN_PROMPTS),
+        num_prompts=len(qwen38_prompts()),
         max_tokens=QWEN_MAX_TOKENS,
         check_logprob_length=True,
         check_finite=True,

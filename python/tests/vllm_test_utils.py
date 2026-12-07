@@ -45,6 +45,19 @@ QWEN_PROMPTS = [
 ]
 QWEN_MAX_TOKENS = 4
 _QWEN38_WEIGHT_SEED = 20
+# Same prompt lengths, with distinct top-two BF16 scores on simulated H100.
+_QWEN38_TRITON_PROMPTS = [
+    {"prompt_token_ids": [1, 2, 3, 4, 6]},
+    {"prompt_token_ids": [10, 11, 12, 13, 14, 15, 16, 17, 19]},
+]
+
+
+def qwen38_prompts():
+    return (
+        _QWEN38_TRITON_PROMPTS
+        if os.environ.get("KASHI_TEST_QWEN38_TRITON") == "1"
+        else QWEN_PROMPTS
+    )
 
 
 @contextmanager
@@ -335,7 +348,7 @@ def generate_qwen38(
         return generate(
             model_dir,
             compilation_config,
-            QWEN_PROMPTS,
+            qwen38_prompts(),
             weight_seed=_QWEN38_WEIGHT_SEED,
             weight_scale=0.15,
             dtype="bfloat16",
