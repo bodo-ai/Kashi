@@ -8,7 +8,7 @@ import torch
 import vllm._custom_ops  # noqa # registers torch.ops._C
 from gpu_test_utils import cuda_codegen_only, cuda_gpu_required
 from kashi.decompose import DECOMPOSED_FROM_KEY, decompose_custom_ops
-from kashi.importer import import_fx
+from kashi.importer import _normalize, import_fx
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.proxy_tensor import make_fx
 
@@ -32,10 +32,9 @@ def _custom_ops(gm):
 
 
 def _decompose(program, *inputs):
-    """Trace and decompose ``program``; a leftover ``_C`` op would run on CPU."""
-    gm = _trace(program, *inputs)
-    decompose_custom_ops(gm.graph)
-    gm.recompile()
+    """Trace, functionalize and decompose ``program``; a leftover custom op would
+    run on CPU."""
+    gm = _normalize(_trace(program, *inputs), decompose_custom_ops=True)
     assert not _custom_ops(gm)
     return gm
 
@@ -259,12 +258,14 @@ def test_unrepresentable_writes_raise(program, inputs, match):
 def test_each_call_gets_its_own_tag():
     """Each call's nodes get a unique ``<op>#<n>`` tag; existing nodes don't."""
     gm = _trace(_two_norms_then_silu, torch.randn(3, 8), torch.randn(8))
-    untouched = [n for n in gm.graph.nodes if n not in _custom_ops(gm)]
-    decompose_custom_ops(gm.graph)
+    existing = {n.name for n in gm.graph.nodes}
+    gm = _normalize(gm, decompose_custom_ops=True)
 
     tags = {n.meta.get(DECOMPOSED_FROM_KEY) for n in gm.graph.nodes} - {None}
     assert tags == {"_C.rms_norm#0", "_C.rms_norm#1", "_C.silu_and_mul#0"}
-    assert all(DECOMPOSED_FROM_KEY not in n.meta for n in untouched)
+    assert all(
+        DECOMPOSED_FROM_KEY not in n.meta for n in gm.graph.nodes if n.name in existing
+    )
 
 
 def test_uses_the_graph_fake_mode_inside_a_dynamo_backend():
@@ -313,6 +314,7 @@ def test_import_without_flag_keeps_custom_ops():
     asm = _import(decompose=False).operation.get_asm(enable_debug_info=True)
 
     assert 'torch.operator "torch._C.rms_norm"' in asm
+    assert 'torch.operator "torch.kashi.silu_and_mul"' in asm
     assert "kashi.decomposed" not in asm
 
 

@@ -4,6 +4,8 @@ vLLM's ``_C`` operators write their results into argument buffers instead of
 returning them. Each decomposition emits ATen nodes computing the new values,
 then redirects reads of a mutated argument that follow the call to its new
 value. Writes that would be observable through another alias are rejected.
+``_C.silu_and_mul`` is the exception: the importer has already replaced it with
+the functional ``kashi.silu_and_mul``, whose result is redirected instead.
 
 Every emitted node records which call it came from under
 ``meta[DECOMPOSED_FROM_KEY]`` (for example ``"_C.rms_norm#2"``); the importer
@@ -11,7 +13,6 @@ turns that into an MLIR ``NameLoc`` so later IREE passes can still group them.
 """
 
 import math
-import operator
 from collections import Counter
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -20,30 +21,11 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensor
 from torch.utils import _pytree as pytree
 
+from kashi.aliasing import check_aliases
+
 DECOMPOSED_FROM_KEY = "kashi_decomposed_from"
 
 aten = torch.ops.aten
-
-
-def _is_view(node: torch.fx.Node) -> bool:
-    """Whether ``node`` shares storage with its first argument.
-
-    Covers every ATen op whose schema marks its result as a read-only alias of
-    its input (view, slice, select, unsqueeze, transpose, expand, split, ...),
-    ``getitem`` of such a multi-output view, and ``_unsafe_view``.
-    """
-    if node.op != "call_function" or not node.args:
-        return False
-    target = node.target
-    if target is operator.getitem:
-        return isinstance(node.args[0], torch.fx.Node) and _is_view(node.args[0])
-    if target is aten._unsafe_view.default:
-        return True
-    if not isinstance(target, torch._ops.OpOverload):
-        return False
-    returns = target._schema.returns
-    alias = returns[0].alias_info if returns else None
-    return alias is not None and not alias.is_write
 
 
 class _Emitter:
@@ -96,12 +78,12 @@ def _fused_add_rms_norm(emit: _Emitter, args: list) -> dict:
 
 
 def _silu_and_mul(emit: _Emitter, args: list) -> dict:
-    """_C.silu_and_mul(result, x) replaced with silu(x[..., :d]) * x[..., d:]."""
-    result, x = args
+    """kashi.silu_and_mul(x, size) replaced with silu(x[..., :d]) * x[..., d:]."""
+    x, _size = args
     half = x.meta["val"].shape[-1] // 2
     gate = emit(aten.slice.Tensor, x, -1, 0, half)
     up = emit(aten.slice.Tensor, x, -1, half, 2 * half)
-    return {result: emit(aten.mul.Tensor, emit(aten.silu.default, gate), up)}
+    return {emit.before: emit(aten.mul.Tensor, emit(aten.silu.default, gate), up)}
 
 
 def _rotary_embedding(emit: _Emitter, args: list) -> dict:
@@ -185,12 +167,15 @@ def _rotary_embedding(emit: _Emitter, args: list) -> dict:
 _DECOMPOSITIONS: dict[str, _Rule] = {
     "_C::rms_norm": _rms_norm,
     "_C::fused_add_rms_norm": _fused_add_rms_norm,
-    "_C::silu_and_mul": _silu_and_mul,
+    "kashi::silu_and_mul": _silu_and_mul,
     "_C::rotary_embedding": _rotary_embedding,
 }
 
+# Tags name the vLLM operator, not the functional version that replaced it.
+_TAG_NAMES = {"kashi::silu_and_mul": "_C.silu_and_mul"}
 
-def _bind(node: torch.fx.Node) -> list:
+
+def bind_arguments(node: torch.fx.Node) -> list:
     """Return a call's arguments in schema order, filling in defaults."""
     bound = []
     for i, argument in enumerate(node.target._schema.arguments):
@@ -201,30 +186,6 @@ def _bind(node: torch.fx.Node) -> list:
         else:
             bound.append(argument.default_value)
     return bound
-
-
-def _check_aliases(mutated, op, tag, position, op_position):
-    """Reject writes still observable through a graph input or another alias."""
-    base = mutated
-    while _is_view(base):
-        base = base.args[0]
-    if base.op == "placeholder":
-        raise NotImplementedError(
-            f"{tag} mutates a graph input {base.name}: {op.format_node()}"
-        )
-    aliases, pending = {base}, [base]
-    while pending:
-        for user in pending.pop().users:
-            if _is_view(user) and user not in aliases:
-                aliases.add(user)
-                pending.append(user)
-    for alias in aliases:
-        for user in alias.users:
-            if user not in aliases and position.get(user, op_position) > op_position:
-                raise NotImplementedError(
-                    f"{tag} writes {mutated.name}, but {user.name} reads an alias "
-                    f"of it ({alias.name}) after the call: {op.format_node()}"
-                )
 
 
 def decompose_custom_ops(graph: torch.fx.Graph) -> None:
@@ -245,10 +206,10 @@ def decompose_custom_ops(graph: torch.fx.Graph) -> None:
         # Add tag to decomposed nodes indicating the operator they originated from, for
         # example: "_C.rms_norm#2" if the node originated from the 3rd rm_norm in the
         # graph. The FxImporter uses this tag to generate a NameLoc.
-        tag = f"{name.replace('::', '.')}#{counts[name]}"
+        tag = f"{_TAG_NAMES.get(name, name.replace('::', '.'))}#{counts[name]}"
         counts[name] += 1
         op_position = position[op]
-        replacements = rule(_Emitter(graph, op, tag), _bind(op))
+        replacements = rule(_Emitter(graph, op, tag), bind_arguments(op))
         for mutated, value in replacements.items():
             old, new = mutated.meta["val"], value.meta["val"]
             if old.shape != new.shape or old.dtype != new.dtype:
@@ -260,5 +221,5 @@ def decompose_custom_ops(graph: torch.fx.Graph) -> None:
                 value,
                 delete_user_cb=lambda user, at=op_position: position.get(user, at) > at,
             )
-            _check_aliases(mutated, op, tag, position, op_position)
+            check_aliases(mutated, op, tag, position, op_position)
         graph.erase_node(op)

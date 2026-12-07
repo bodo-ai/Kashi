@@ -312,6 +312,84 @@ def test_cpu_multimodal_rotary_embedding_round_trip():
     assert_tree_close(compiled(positions, query, key), expected)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+def test_mrope_kernel_round_trip():
+    """vLLM's real in-place MRoPE kernel gives the same result when rebuilt."""
+    import vllm.model_executor.layers.rotary_embedding.mrope  # noqa: F401
+    from kashi.backend import compile_fx
+
+    def rotate(positions, q, k, cache):
+        q, k = q * 2, k * 2
+        before = q + 1
+        torch.ops.vllm.mrope(positions, q, k, cache, 8, 8, 2, 1, 1, True, True)
+        return before, q.reshape(q.shape), k.reshape(k.shape)
+
+    positions = torch.tensor([[0, 1, 2], [1, 2, 3], [2, 3, 4]], device="cuda")
+    q, k, cache = (
+        torch.randn(shape, dtype=torch.bfloat16, device="cuda")
+        for shape in ((3, 16), (3, 8), (32, 8))
+    )
+    inputs = positions, q, k, cache
+    expected = rotate(*inputs)
+    assert not torch.equal(expected[1], q * 2)  # the kernel rotated its input
+    torch._dynamo.reset()
+    compiled = torch.compile(rotate, backend=compile_fx, fullgraph=True)
+
+    saved = q.clone(), k.clone()
+    for actual, value in zip(compiled(*inputs), expected, strict=True):
+        torch.testing.assert_close(actual, value, rtol=0, atol=0)
+    # The in-place op must not write to the caller's tensors.
+    assert torch.equal(q, saved[0]) and torch.equal(k, saved[1])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+@pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
+def test_split_mrope_kernel_round_trip(dynamic):
+    """Attention without query/key norms rotates two pieces of one split. The
+    third piece, which shares their storage, is read afterwards."""
+    import vllm.model_executor.layers.rotary_embedding.mrope  # noqa: F401
+    from kashi.backend import compile_fx
+
+    def rotate(positions, hidden, cache):
+        q, k, v = (hidden * 2).split([16, 8, 8], dim=-1)
+        q_shape, k_shape = q.shape, k.shape
+        torch.ops.vllm.mrope(positions, q, k, cache, 8, 8, 2, 1, 1, True, True)
+        return q.reshape(q_shape), k.reshape(k_shape), v + 1
+
+    positions = torch.tensor([[0, 1, 2], [1, 2, 3], [2, 3, 4]], device="cuda")
+    hidden, cache = (
+        torch.randn(shape, dtype=torch.bfloat16, device="cuda")
+        for shape in ((3, 32), (32, 8))
+    )
+    inputs = positions, hidden, cache
+    expected = rotate(*inputs)
+    assert not torch.equal(expected[0], hidden[:, :16] * 2)
+    torch._dynamo.reset()
+    compiled = torch.compile(
+        rotate, backend=compile_fx, fullgraph=True, dynamic=dynamic
+    )
+    for actual, value in zip(compiled(*inputs), expected, strict=True):
+        torch.testing.assert_close(actual, value, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+def test_silu_and_mul_kernel_round_trip():
+    """vLLM's real silu_and_mul kernel gives the same result when rebuilt."""
+    import vllm._custom_ops  # noqa: F401
+    from kashi.backend import compile_fx
+
+    def silu_and_mul(x):
+        out = torch.empty((x.shape[0], 4), dtype=x.dtype, device=x.device)
+        torch.ops._C.silu_and_mul(out, x)
+        return out
+
+    x = torch.randn(3, 8, dtype=torch.bfloat16, device="cuda")
+    expected = silu_and_mul(x)
+    torch._dynamo.reset()
+    compiled = torch.compile(silu_and_mul, backend=compile_fx, fullgraph=True)
+    torch.testing.assert_close(compiled(x), expected, rtol=0, atol=0)
+
+
 def test_split_literal_sections_preserve_nested_tuple_output():
     """Fixed split sections preserve tuple outputs nested in other containers."""
     graph = torch.fx.Graph()

@@ -3,7 +3,10 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-import vllm.model_executor.layers.attention.attention  # noqa: F401 (torch.ops.vllm)
+import vllm._custom_ops
+import vllm.model_executor.layers.attention.attention
+import vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn
+import vllm.model_executor.layers.rotary_embedding.mrope  # noqa: F401
 from fx_test_utils import call_targets
 from iree.compiler import ir
 from kashi.mlir_to_fx import rebuild_fx
@@ -472,7 +475,9 @@ def test_rebuild_unified_attention_requires_one_result():
         rebuild_fx(_parse(src))
 
 
-# --- kashi.cpu_gdn_attention_core expands to vLLM CPU GDN attention. --------
+# --- kashi GDN attention (CPU and Qwen) expands to the vLLM op. -------------
+
+GDN_OPS = ["cpu_gdn_attention_core", "qwen_gdn_attention_core"]
 
 GDN = """
 func.func @main(%arg0: !torch.vtensor<[?,10],f16>, %arg1: !torch.vtensor<[?,2],f16>, %arg2: !torch.vtensor<[?,2],f16>, %arg3: !torch.any, %arg4: !torch.int) -> !torch.vtensor<[?,2,5],f16> {
@@ -485,8 +490,9 @@ func.func @main(%arg0: !torch.vtensor<[?,10],f16>, %arg1: !torch.vtensor<[?,2],f
 """
 
 
-def test_rebuild_expands_cpu_gdn_attention():
-    gm = rebuild_fx(_parse(GDN))
+@pytest.mark.parametrize("op_name", GDN_OPS)
+def test_rebuild_expands_gdn_attention(op_name):
+    gm = rebuild_fx(_parse(GDN.replace("cpu_gdn_attention_core", op_name)))
 
     qkv, b, a, layer_name, rows = gm.graph.find_nodes(op="placeholder")
     zeros, gdn = _call_nodes(gm)
@@ -496,7 +502,7 @@ def test_rebuild_expands_cpu_gdn_attention():
         {},
     )
     assert (gdn.target, gdn.args, gdn.kwargs) == (
-        torch.ops.vllm.cpu_gdn_attention_core.default,
+        getattr(torch.ops.vllm, op_name).default,
         (qkv, b, a, zeros, layer_name),
         {},
     )
@@ -530,8 +536,31 @@ def test_rebuilt_cpu_gdn_attention_returns_zeros_when_kernel_skips_write():
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
 
-def test_rebuild_cpu_gdn_attention_requires_one_result():
-    src = GDN.replace("%1 = torch.operator", "torch.operator").replace(
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+def test_rebuilt_qwen_gdn_attention_returns_zeros_when_kernel_skips_write():
+    """As above, for the op registered on GPUs. The stand-in layer writes
+    nothing: the real early return also warms up the layer's kernels."""
+    gm = rebuild_fx(
+        _parse(GDN.replace("cpu_gdn_attention_core", "qwen_gdn_attention_core"))
+    )
+    qkv = torch.ones(3, 10, dtype=torch.float16, device="cuda")
+    b = a = torch.ones(3, 2, dtype=torch.float16, device="cuda")
+    calls = []
+    layer = SimpleNamespace(_forward_core=lambda **kwargs: calls.append(kwargs))
+    context = SimpleNamespace(no_compile_layers={"layer.0": layer}, attn_metadata=None)
+
+    with override_forward_context(context):
+        result = gm(qkv, b, a, "layer.0", 3)
+
+    assert len(calls) == 1
+    expected = torch.zeros(3, 2, 5, dtype=torch.float16, device="cuda")
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("op_name", GDN_OPS)
+def test_rebuild_gdn_attention_requires_one_result(op_name):
+    src = GDN.replace("cpu_gdn_attention_core", op_name)
+    src = src.replace("%1 = torch.operator", "torch.operator").replace(
         "!torch.any) -> !torch.vtensor<[?,2,5],f16>\n  return %1 : "
         "!torch.vtensor<[?,2,5],f16>",
         "!torch.any) -> ()\n  return %arg0 : !torch.vtensor<[?,10],f16>",
@@ -542,3 +571,417 @@ def test_rebuild_cpu_gdn_attention_requires_one_result():
     )
     with pytest.raises(NotImplementedError, match="expected 1 result .*found 0"):
         rebuild_fx(_parse(src))
+
+
+# --- kashi.silu_and_mul expands to vLLM's op. -------------------------------
+
+SILU_AND_MUL = """
+func.func @main(%arg0: !torch.vtensor<[?,8],f32>, %arg1: !torch.int) -> !torch.vtensor<[?,4],f32> {
+  %int4 = torch.constant.int 4
+  %0 = torch.prim.ListConstruct %arg1, %int4 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.operator "torch.kashi.silu_and_mul"(%arg0, %0) : (!torch.vtensor<[?,8],f32>, !torch.list<int>) -> !torch.vtensor<[?,4],f32>
+  return %1 : !torch.vtensor<[?,4],f32>
+}
+"""
+
+
+def test_rebuild_expands_silu_and_mul():
+    gm = rebuild_fx(_parse(SILU_AND_MUL))
+
+    x, rows = gm.graph.find_nodes(op="placeholder")
+    buffer, silu = _call_nodes(gm)
+    assert (buffer.target, buffer.args, buffer.kwargs) == (
+        torch.ops.aten.new_empty.default,
+        (x, [rows, 4]),
+        {},
+    )
+    assert (silu.target, silu.args, silu.kwargs) == (
+        torch.ops._C.silu_and_mul.default,
+        (buffer, x),
+        {},
+    )
+    (output,) = gm.graph.find_nodes(op="output")
+    assert output.args[0] is buffer
+
+
+def test_rebuild_silu_and_mul_requires_one_result():
+    src = """
+func.func @main(%arg0: !torch.vtensor<[3,8],f32>) -> !torch.vtensor<[3,8],f32> {
+  %int4 = torch.constant.int 4
+  %0 = torch.prim.ListConstruct %int4 : (!torch.int) -> !torch.list<int>
+  torch.operator "torch.kashi.silu_and_mul"(%arg0, %0) : (!torch.vtensor<[3,8],f32>, !torch.list<int>) -> ()
+  return %arg0 : !torch.vtensor<[3,8],f32>
+}
+"""
+    with pytest.raises(NotImplementedError, match="expected 1 result .*found 0"):
+        rebuild_fx(_parse(src))
+
+
+# --- kashi.mrope is restored as vLLM's in-place op. -------------------------
+
+Q, K = "!torch.vtensor<[3,16],f32>", "!torch.vtensor<[3,8],f32>"
+FLAT = "!torch.vtensor<[48],f32>"
+MROPE = torch.ops.vllm.mrope.default
+MROPE_CONFIG = (8, 8, 2, 1, 1, True, True)
+
+
+def _mrope_call(result="%r", query="%query", key="%key", key_type=K):
+    return (
+        f'{result}:2 = torch.operator "torch.kashi.mrope"(%pos, {query}, {key}, '
+        "%cache, %int8, %int8, %int2, %int1, %int1, %true, %true) : "
+        f"(!torch.vtensor<[3,3],si64>, {Q}, {key_type}, !torch.vtensor<[32,8],f32>, "
+        "!torch.int, !torch.int, !torch.int, !torch.int, !torch.int, !torch.bool, "
+        f"!torch.bool) -> ({Q}, {key_type})"
+    )
+
+
+def _add_one(result, source, type_):
+    return (
+        f"{result} = torch.aten.add.Scalar {source}, %int1, %int1 : "
+        f"{type_}, !torch.int, !torch.int -> {type_}"
+    )
+
+
+def _mrope_module(*body, returns=(("%r#0", Q), ("%r#1", K))):
+    """``body`` follows ``%query = %q * 2`` and ``%key = %k * 2``."""
+    values, types = (", ".join(column) for column in zip(*returns, strict=True))
+    lines = "\n  ".join(body)
+    return _parse(f"""
+func.func @main(%pos: !torch.vtensor<[3,3],si64>, %q: {Q}, %k: {K}, %cache: !torch.vtensor<[32,8],f32>) -> ({types}) {{
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %int3 = torch.constant.int 3
+  %int8 = torch.constant.int 8
+  %int16 = torch.constant.int 16
+  %int48 = torch.constant.int 48
+  %true = torch.constant.bool true
+  %flat = torch.prim.ListConstruct %int48 : (!torch.int) -> !torch.list<int>
+  %shape = torch.prim.ListConstruct %int3, %int16 : (!torch.int, !torch.int) -> !torch.list<int>
+  %query = torch.aten.mul.Scalar %q, %int2 : {Q}, !torch.int -> {Q}
+  %key = torch.aten.mul.Scalar %k, %int2 : {K}, !torch.int -> {K}
+  {lines}
+  return {values} : {types}
+}}
+""")
+
+
+def _output_args(gm):
+    (output,) = gm.graph.find_nodes(op="output")
+    return output.args[0]
+
+
+def test_rebuild_restores_mrope_in_place():
+    gm = rebuild_fx(_mrope_module(_mrope_call()))
+
+    positions, _, _, cache = gm.graph.find_nodes(op="placeholder")
+    # No copies, and no functional op or getitem is left.
+    query, key, mrope = _call_nodes(gm)
+    assert query.target is key.target is torch.ops.aten.mul.Scalar
+    assert (mrope.target, mrope.args, mrope.kwargs) == (
+        MROPE,
+        (positions, query, key, cache, *MROPE_CONFIG),
+        {},
+    )
+    assert _output_args(gm) == (query, key)
+
+
+def test_rebuild_restores_mrope_with_unused_result():
+    gm = rebuild_fx(_mrope_module(_mrope_call(), returns=[("%r#1", K)]))
+
+    _, key, mrope = _call_nodes(gm)
+    assert mrope.target is MROPE
+    assert _output_args(gm) is key
+
+
+def test_rebuild_restores_chained_mrope():
+    second = _mrope_call("%s", "%r#0", "%r#1")
+    gm = rebuild_fx(
+        _mrope_module(_mrope_call(), second, returns=[("%s#0", Q), ("%s#1", K)])
+    )
+
+    query, key, *calls = _call_nodes(gm)
+    assert [call.target for call in calls] == [MROPE, MROPE]
+    assert all(call.args[1:3] == (query, key) for call in calls)
+    assert _output_args(gm) == (query, key)
+
+
+def test_rebuild_allows_mrope_operand_read_before_call():
+    gm = rebuild_fx(
+        _mrope_module(
+            _add_one("%before", "%query", Q),
+            _mrope_call(),
+            returns=[("%before", Q), ("%r#0", Q)],
+        )
+    )
+
+    query, _, before, mrope = _call_nodes(gm)
+    assert before.target is torch.ops.aten.add.Scalar
+    assert mrope.target is MROPE
+    assert _output_args(gm) == (before, query)
+
+
+# --- kashi.triton_launch_functional is restored as the in-place launch. -----
+
+_TENSORS = "!torch.list<vtensor>"
+TRITON = torch.ops.kashi.triton_launch.default
+
+
+def _triton_call(
+    result="%t", tensors="%query, %key", written="%int1", sizes="", allocations="[]"
+):
+    """Launch on ``tensors`` and new ``allocations`` of ``sizes``, writing the
+    tensors at the indices ``written``."""
+    count = len(written.split(","))
+    size_types = ", ".join(["!torch.int"] * len(sizes.split(",")) if sizes else [])
+    allocations = allocations.replace('"', "\\22")
+    return f"""%tensors = torch.prim.ListConstruct {tensors} : ({Q}, {K}) -> {_TENSORS}
+  %integers = torch.prim.ListConstruct %int3 : (!torch.int) -> !torch.list<int>
+  %sizes = torch.prim.ListConstruct {sizes} : ({size_types}) -> !torch.list<int>
+  %template = torch.constant.str "unused"
+  %allocations = torch.constant.str "{allocations}"
+  %written = torch.prim.ListConstruct {written} : ({", ".join(["!torch.int"] * count)}) -> !torch.list<int>
+  {result}_list = torch.operator "torch.kashi.triton_launch_functional"(%tensors, %integers, %sizes, %template, %allocations, %written) : ({_TENSORS}, !torch.list<int>, !torch.list<int>, !torch.str, !torch.str, !torch.list<int>) -> {_TENSORS}"""
+
+
+def test_rebuild_restores_triton_launch_in_place():
+    gm = rebuild_fx(
+        _mrope_module(
+            _triton_call(),
+            f"%t = torch.prim.ListUnpack %t_list : {_TENSORS} -> {K}",
+            returns=[("%t", K)],
+        )
+    )
+
+    query, key, launch = _call_nodes(gm)
+    # No copies, and no functional op or getitem is left.
+    assert (launch.target, launch.args) == (TRITON, ([query, key], [3], "unused"))
+    assert _output_args(gm) is key
+
+
+def test_rebuild_restores_triton_launch_with_unused_result():
+    gm = rebuild_fx(
+        _mrope_module(
+            "%int0 = torch.constant.int 0",
+            _triton_call(written="%int0, %int1"),
+            f"%t:2 = torch.prim.ListUnpack %t_list : {_TENSORS} -> {Q}, {K}",
+            returns=[("%t#1", K)],
+        )
+    )
+
+    _, key, launch = _call_nodes(gm)
+    assert launch.target is TRITON
+    assert _output_args(gm) is key
+
+
+def test_rebuild_allocates_triton_launch_buffers():
+    """Buffers the functional op allocates are allocated before the launch,
+    at their positions among its tensors, and are its results."""
+    allocations = '[[0,2,"float32","cpu",false],[3,1,"bfloat16","cpu",true]]'
+    gm = rebuild_fx(
+        _mrope_module(
+            _triton_call(
+                written="%int1, %int3",
+                sizes="%int3, %int16, %int8",
+                allocations=allocations,
+            ),
+            f"%t:2 = torch.prim.ListUnpack %t_list : {_TENSORS} -> {K}, {K}",
+            returns=[("%t#0", K), ("%t#1", K)],
+        )
+    )
+
+    query, key, empty, zeros, launch = _call_nodes(gm)
+    assert (empty.target, empty.args, empty.kwargs) == (
+        torch.ops.aten.empty.memory_format,
+        ([3, 16],),
+        {"dtype": torch.float32, "device": torch.device("cpu")},
+    )
+    assert (zeros.target, zeros.args, zeros.kwargs) == (
+        torch.ops.aten.zeros.default,
+        ([8],),
+        {"dtype": torch.bfloat16, "device": torch.device("cpu")},
+    )
+    assert launch.args == ([empty, query, key, zeros], [3], "unused")
+    assert _output_args(gm) == (query, zeros)
+
+
+@pytest.mark.parametrize(
+    "body, returns, match",
+    [
+        # The old value of the written operand is read after the launch.
+        (
+            [
+                _triton_call(),
+                f"%t = torch.prim.ListUnpack %t_list : {_TENSORS} -> {K}",
+            ],
+            [("%t", K), ("%key", K)],
+            "alias",
+        ),
+        # The list of results is used whole, not unpacked.
+        (
+            [
+                _triton_call(),
+                "%int0 = torch.constant.int 0",
+                f"%t = torch.aten.cat %t_list, %int0 : {_TENSORS}, !torch.int -> {K}",
+            ],
+            [("%t", K)],
+            "used whole",
+        ),
+    ],
+)
+def test_rebuild_rejects_unsafe_triton_launch(body, returns, match):
+    module = _mrope_module(*body, returns=returns)
+    with pytest.raises(NotImplementedError, match=rf"Triton launch.*{match}"):
+        rebuild_fx(module)
+
+
+_FLATTEN = f"%v = torch.aten.view %query, %flat : {Q}, !torch.list<int> -> {FLAT}"
+
+
+@pytest.mark.parametrize(
+    "body, returns, match",
+    [
+        (
+            [_mrope_call(), _add_one("%x", "%query", Q)],
+            [("%r#0", Q), ("%x", Q)],
+            "alias",
+        ),
+        ([_mrope_call()], [("%r#0", Q), ("%key", K)], "alias"),
+        (
+            [_FLATTEN, _mrope_call(), _add_one("%x", "%v", FLAT)],
+            [("%r#0", Q), ("%x", FLAT)],
+            "alias",
+        ),
+        (
+            [_mrope_call(), _FLATTEN, _add_one("%x", "%v", FLAT)],
+            [("%r#0", Q), ("%x", FLAT)],
+            "alias",
+        ),
+        (
+            [
+                f"%v = torch.aten.view %query, %shape : {Q}, !torch.list<int> -> {Q}",
+                _mrope_call(query="%v"),
+                _add_one("%x", "%query", Q),
+            ],
+            [("%r#0", Q), ("%x", Q)],
+            "alias",
+        ),
+        ([_mrope_call(query="%q")], [("%r#0", Q)], "graph input"),
+        (
+            [
+                f"%v = torch.aten.reshape %q, %shape : {Q}, !torch.list<int> -> {Q}",
+                _mrope_call(query="%v"),
+            ],
+            [("%r#0", Q)],
+            "graph input",
+        ),
+        (
+            [_mrope_call(key="%query", key_type=Q)],
+            [("%r#0", Q), ("%r#1", Q)],
+            "shares storage",
+        ),
+        (
+            [_mrope_call(), _mrope_call("%s", "%r#0", "%r#1")],
+            [("%r#0", Q), ("%s#0", Q)],
+            "alias",
+        ),
+    ],
+    ids=[
+        "query-read",
+        "key-returned",
+        "view-before",
+        "view-after",
+        "base-read",
+        "block-argument",
+        "block-argument-view",
+        "same-value",
+        "chained",
+    ],
+)
+def test_rebuild_rejects_unsafe_mrope(body, returns, match):
+    module = _mrope_module(*body, returns=returns)
+    with pytest.raises(NotImplementedError, match=rf"vllm\.mrope.*{match}"):
+        rebuild_fx(module)
+
+
+_LIST = "!torch.list<vtensor<[3,16],f32>>"
+
+# Ops that can return their input's storage as ``%v``, though their schemas do
+# not declare a view. ``{x}`` is the input.
+_HIDDEN_ALIASES = {
+    "type_as": f"%v = torch.aten.type_as {{x}}, {{x}} : {Q}, {Q} -> {Q}",
+    "dropout": f"""%false = torch.constant.bool false
+  %p = torch.constant.float 0.0
+  %v = torch.aten.dropout {{x}}, %p, %false : {Q}, !torch.float, !torch.bool -> {Q}""",
+    "unsafe_split": f"""%int0 = torch.constant.int 0
+  %l = torch.operator "torch.aten.unsafe_split.Tensor"({{x}}, %int3, %int0) : ({Q}, !torch.int, !torch.int) -> {_LIST}
+  %v = torch.prim.ListUnpack %l : {_LIST} -> {Q}""",
+    "broadcast_tensors": f"""%i = torch.prim.ListConstruct {{x}} : ({Q}) -> {_LIST}
+  %l = torch.aten.broadcast_tensors %i : {_LIST} -> {_LIST}
+  %v = torch.prim.ListUnpack %l : {_LIST} -> {Q}""",
+    "mul_": f'%v = torch.operator "torch.aten.mul_.Scalar"({{x}}, %int2) : ({Q}, !torch.int) -> {Q}',
+}
+
+
+@pytest.mark.parametrize("alias", _HIDDEN_ALIASES.values(), ids=_HIDDEN_ALIASES)
+@pytest.mark.parametrize(
+    "source, returns, match",
+    [
+        ("%query", [("%r#0", Q), ("%query", Q)], "alias"),
+        ("%q", [("%r#0", Q)], "graph input"),
+    ],
+    ids=["old-read", "graph-input"],
+)
+def test_rebuild_rejects_mrope_of_hidden_alias(alias, source, returns, match):
+    module = _mrope_module(
+        alias.format(x=source), _mrope_call(query="%v"), returns=returns
+    )
+    with pytest.raises(NotImplementedError, match=rf"vllm\.mrope.*{match}"):
+        rebuild_fx(module)
+
+
+def test_rebuild_rejects_read_of_hidden_alias_after_mrope():
+    """The alias is made from the operand, not the other way around."""
+    module = _mrope_module(
+        _HIDDEN_ALIASES["type_as"].format(x="%query"),
+        _mrope_call(),
+        returns=[("%r#0", Q), ("%v", Q)],
+    )
+    with pytest.raises(NotImplementedError, match=r"vllm\.mrope.*alias"):
+        rebuild_fx(module)
+
+
+def test_rebuild_rejects_in_place_write_to_old_value_after_mrope():
+    """The write is not read, but it would change the restored result."""
+    module = _mrope_module(
+        _mrope_call(),
+        _HIDDEN_ALIASES["mul_"].format(x="%query"),
+        returns=[("%r#0", Q), ("%r#1", K)],
+    )
+    with pytest.raises(NotImplementedError, match=r"vllm\.mrope.*alias"):
+        rebuild_fx(module)
+
+
+def test_rebuild_restores_mrope_of_linear_output():
+    """``linear`` is composite like ``type_as``, but its result is always new."""
+    weight = "!torch.vtensor<[16,16],f32>"
+    gm = rebuild_fx(
+        _mrope_module(
+            "%none = torch.constant.none",
+            f"%sizes = torch.prim.ListConstruct %int16, %int16 : (!torch.int, !torch.int) -> !torch.list<int>\n"
+            f"  %w = torch.aten.new_zeros %q, %sizes, %none, %none, %none, %none : {Q}, !torch.list<int>, !torch.none, !torch.none, !torch.none, !torch.none -> {weight}\n"
+            f"  %v = torch.aten.linear %q, %w, %none : {Q}, {weight}, !torch.none -> {Q}",
+            _mrope_call(query="%v"),
+        )
+    )
+
+    (linear,) = gm.graph.find_nodes(
+        op="call_function", target=torch.ops.aten.linear.default
+    )
+    (mrope,) = gm.graph.find_nodes(op="call_function", target=MROPE)
+    assert mrope.args[1] is linear
+
+
+def test_rebuild_mrope_requires_two_results():
+    call = _mrope_call().replace("%r:2 =", "%r =").replace(f"-> ({Q}, {K})", f"-> {Q}")
+    with pytest.raises(NotImplementedError, match="expected 2 results .*found 1"):
+        rebuild_fx(_mrope_module(call, returns=[("%r", Q)]))
