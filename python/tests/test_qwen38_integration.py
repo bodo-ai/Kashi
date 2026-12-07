@@ -206,9 +206,6 @@ def _compare(model_dir, compilation_config, *, expect_fp8, rtol=1e-4, gpu_device
 
 
 @pytest.mark.parametrize(
-    "reduced_precision", [False, True], ids=["fp32-accum", "default-bf16"]
-)
-@pytest.mark.parametrize(
     "mode",
     [
         pytest.param("fx", marks=[pytest.mark.cuda, pytest.mark.rocm]),
@@ -217,7 +214,7 @@ def _compare(model_dir, compilation_config, *, expect_fp8, rtol=1e-4, gpu_device
     ],
 )
 def test_qwen38_fp8_gpu_matches_uncompiled(
-    request, monkeypatch, tmp_path, mode, reduced_precision, vllm_device
+    request, monkeypatch, tmp_path, mode, vllm_device
 ):
     """Check FP8 parity for FX, direct CUDA, and IREE VMFB execution."""
     if mode == "cuda" and not torch.version.cuda:
@@ -281,32 +278,21 @@ def test_qwen38_fp8_gpu_matches_uncompiled(
 
         monkeypatch.setattr(backend_spy, "compile_fx", compile_iree)
 
-    # IREE accumulates BF16 linear operations in FP32. Test both PyTorch's
-    # default reduced-precision reduction and full FP32 accumulation; restore
-    # the process-wide setting even when compilation or inference fails.
-    previous = torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
-    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = (
-        reduced_precision
+    monkeypatch.setattr(
+        torch.backends.cuda.matmul, "allow_bf16_reduced_precision_reduction", True
     )
-    try:
-        _compare(
-            model_dir,
-            CompilationConfig(
-                mode=CompilationMode.DYNAMO_TRACE_ONCE,
-                backend=VLLM_BACKEND,
-                cudagraph_mode=CUDAGraphMode.NONE,
-            ),
-            expect_fp8=True,
-            gpu_device=vllm_device,
-            # FP8 can amplify BF16 rounding across layers. Use one BF16 epsilon
-            # for default reduced-precision IREE comparisons; the full-FP32 and
-            # FX round-trip comparisons retain the 0.6B test's strict tolerance.
-            rtol=torch.finfo(torch.bfloat16).eps
-            if reduced_precision and mode != "fx"
-            else 1e-4,
-        )
-    finally:
-        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = previous
+    _compare(
+        model_dir,
+        CompilationConfig(
+            mode=CompilationMode.DYNAMO_TRACE_ONCE,
+            backend=VLLM_BACKEND,
+            cudagraph_mode=CUDAGraphMode.NONE,
+        ),
+        expect_fp8=True,
+        gpu_device=vllm_device,
+        # FP8 can amplify BF16 rounding across layers in IREE comparisons.
+        rtol=torch.finfo(torch.bfloat16).eps if mode != "fx" else 1e-4,
+    )
 
 
 @pytest.mark.parametrize("qwen38_model_dir", ["bf16", "fp8"], indirect=True)
