@@ -140,7 +140,7 @@ jobs:
           dpkg -i "$keyring"
           apt-get update
           apt-get install -y --no-install-recommends \
-            cuda-nvcc-13-0 libcublas-dev-13-0 libcurand-dev-13-0
+            cuda-nvcc-13-0 cuda-nvrtc-dev-13-0 libcublas-dev-13-0 libcurand-dev-13-0
           apt-get clean
       - uses: actions/checkout@v6
         with:
@@ -159,6 +159,8 @@ jobs:
           # Keep the simulator wrapper first so JIT builds use shared cudart.
           export PATH="/opt/pantheonsim/bin:$PATH:/usr/local/cuda-13.0/bin"
           pixi run --locked --no-install /opt/pantheonsim/bin/nvcc --version
+          # FlashInfer infers its toolkit root from the simulator's nvcc wrapper.
+          export CPATH="/usr/local/cuda-13.0/include${CPATH:+:$CPATH}"
           # FlashInfer links with the host C++ driver, which needs the shim's link names.
           export LIBRARY_PATH="$VGPU_SHIM_DIR${LIBRARY_PATH:+:$LIBRARY_PATH}"
           export VGPU_MEMORY_DIR
