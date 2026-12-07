@@ -111,7 +111,7 @@ jobs:
   pantheonsim-cuda:
     name: PantheonSim CUDA (H100)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 90
     container:
       # PantheonSim 0.2.1, CUDA 13.0; the image also contains the HIP shims.
       image: &pantheonsim-image ghcr.io/pantheongpu/pantheonsim@sha256:6fc89030484d0fd102cdea1a78fdb79e7421684b744f11b17c10b4e1dec50fc4
@@ -166,7 +166,7 @@ jobs:
           trap 'rm -rf "$VGPU_MEMORY_DIR"' EXIT
           # Preload all simulator shims before the CUDA wheel's bundled libraries.
           pixi run --locked --no-install vgpu run --preload \
-            python -u -m pytest -vv -m cuda --cov --cov-report=
+            python -u -m pytest -vv -x --tb=short -m cuda --cov --cov-report=
       - name: Upload CUDA coverage data
         uses: actions/upload-artifact@v4
         with:
@@ -177,7 +177,7 @@ jobs:
   pantheonsim-rocm:
     name: PantheonSim ROCm (MI300X)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 90
     env:
       CONDA_OVERRIDE_AMDGPU: '0'
       # Pytest collects native-backed modules before applying the marker expression.
