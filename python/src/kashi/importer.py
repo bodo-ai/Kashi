@@ -450,49 +450,22 @@ def _rewrite(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
             _replace(graph, node, torch.ops.aten.empty_like.default, node.args, kwargs)
             return
         if target in (torch.empty, torch.zeros):
-            kwargs = dict(node.kwargs)
-            if "out" in kwargs:
-                # The functional ATen allocation cannot represent an out= write.
-                raise NotImplementedError(
-                    f"Unsupported allocation out=: {node.format_node()}"
-                )
-            # ATen's functional factory has no requires_grad argument. Silently
-            # dropping True would return a tensor that cannot participate in backward.
-            requires_grad = kwargs.pop("requires_grad", None)
-            if requires_grad is not None and requires_grad is not False:
-                raise NotImplementedError(
-                    f"Unsupported allocation requires_grad: {node.format_node()}"
-                )
-            if "size" in kwargs:
-                if node.args:
-                    raise NotImplementedError(
-                        f"Duplicate allocation size: {node.format_node()}"
-                    )
-                size = kwargs.pop("size")
-            elif node.args:
-                size = node.args[0] if len(node.args) == 1 else node.args
-            else:
-                raise NotImplementedError(
-                    f"Missing allocation size: {node.format_node()}"
-                )
-            # A size() result is already a runtime list; an individual
-            # symbolic dimension instead needs to be wrapped as a list.
-            if not _is_shape_list_node(size):
-                size = list(size) if isinstance(size, (list, tuple)) else [size]
-            _replace(
-                graph,
-                node,
+            op = (
                 torch.ops.aten.empty.memory_format
                 if target is torch.empty
-                else torch.ops.aten.zeros.default,
-                (size,),
-                kwargs,
+                else torch.ops.aten.zeros.default
             )
+            _rewrite_factory(graph, node, op, ())
             return
         if target is torch.Size:
             _fold_size(node)
             return
     elif node.op == "call_method":
+        if target == "new_empty":
+            _rewrite_factory(
+                graph, node, torch.ops.aten.new_empty.default, node.args[:1]
+            )
+            return
         if target == "to":
             dtype = node.args[1] if len(node.args) > 1 else node.kwargs.get("dtype")
             # Tensor.to has device and tensor overloads too; only a dtype
@@ -600,6 +573,34 @@ def _rewrite(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
     raise NotImplementedError(
         f"Unsupported FX node {node.format_node()} ({node.op} {target!r})"
     )
+
+
+def _rewrite_factory(graph, node, op, receiver):
+    kwargs = dict(node.kwargs)
+    if "out" in kwargs:
+        # The functional ATen allocation cannot represent an out= write.
+        raise NotImplementedError(f"Unsupported allocation out=: {node.format_node()}")
+    # ATen's functional factory has no requires_grad argument.
+    requires_grad = kwargs.pop("requires_grad", None)
+    if requires_grad is not None and requires_grad is not False:
+        raise NotImplementedError(
+            f"Unsupported allocation requires_grad: {node.format_node()}"
+        )
+    args = node.args[len(receiver) :]
+    if "size" in kwargs:
+        if args:
+            raise NotImplementedError(
+                f"Duplicate allocation size: {node.format_node()}"
+            )
+        size = kwargs.pop("size")
+    elif args:
+        size = args[0] if len(args) == 1 else args
+    else:
+        raise NotImplementedError(f"Missing allocation size: {node.format_node()}")
+    # A size() result is already a runtime list; a single dimension is not.
+    if not _is_shape_list_node(size):
+        size = list(size) if isinstance(size, (list, tuple)) else [size]
+    _replace(graph, node, op, (*receiver, size), kwargs)
 
 
 def _rewrite_tensor_binary(graph: torch.fx.Graph, node: torch.fx.Node) -> None:

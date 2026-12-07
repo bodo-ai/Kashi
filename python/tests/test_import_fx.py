@@ -166,6 +166,31 @@ def test_import_fx_preserves_aten_empty(empty):
     assert "f16" in module
 
 
+@pytest.mark.parametrize(
+    "args, kwargs, shape, dtype",
+    [
+        ((1,), {}, (1,), torch.float32),
+        ((2, 3), {}, (2, 3), torch.float32),
+        (((3, 2),), {}, (3, 2), torch.float32),
+        ((), {"size": (4,), "dtype": torch.float16}, (4,), torch.float16),
+    ],
+)
+def test_import_fx_roundtrips_tensor_new_empty(args, kwargs, shape, dtype):
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    out = graph.call_method("new_empty", (x, *args), kwargs)
+    graph.output(out)
+    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+    with FakeTensorMode():
+        x.meta["val"] = torch.zeros(2)
+        out.meta["val"] = x.meta["val"].new_empty(*args, **kwargs)
+
+    result = import_fx(gm)
+    rebuilt = rebuild_fx(result.module, result.out_spec)
+    value = rebuilt(torch.zeros(2))
+    assert (value.shape, value.dtype, value.device.type) == (shape, dtype, "cpu")
+
+
 def test_import_fx_preserves_torch_size_feeding_empty():
     graph = torch.fx.Graph()
     size = graph.call_function(torch.Size, ([2, 3],))
