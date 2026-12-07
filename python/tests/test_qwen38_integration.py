@@ -278,21 +278,29 @@ def test_qwen38_fp8_gpu_matches_uncompiled(
 
         monkeypatch.setattr(backend_spy, "compile_fx", compile_iree)
 
-    monkeypatch.setattr(
-        torch.backends.cuda.matmul, "allow_bf16_reduced_precision_reduction", True
+    # cuBLAS settings are proxied by PyTorch, not stored as attributes that
+    # pytest can delete on teardown. A bool assignment also enables split-K.
+    matmul = torch.backends.cuda.matmul
+    previous = (
+        matmul.allow_bf16_reduced_precision_reduction,
+        matmul.allow_bf16_reduced_precision_reduction_split_k,
     )
-    _compare(
-        model_dir,
-        CompilationConfig(
-            mode=CompilationMode.DYNAMO_TRACE_ONCE,
-            backend=VLLM_BACKEND,
-            cudagraph_mode=CUDAGraphMode.NONE,
-        ),
-        expect_fp8=True,
-        gpu_device=vllm_device,
-        # FP8 can amplify BF16 rounding across layers in IREE comparisons.
-        rtol=torch.finfo(torch.bfloat16).eps if mode != "fx" else 1e-4,
-    )
+    matmul.allow_bf16_reduced_precision_reduction = True
+    try:
+        _compare(
+            model_dir,
+            CompilationConfig(
+                mode=CompilationMode.DYNAMO_TRACE_ONCE,
+                backend=VLLM_BACKEND,
+                cudagraph_mode=CUDAGraphMode.NONE,
+            ),
+            expect_fp8=True,
+            gpu_device=vllm_device,
+            # FP8 can amplify BF16 rounding across layers in IREE comparisons.
+            rtol=torch.finfo(torch.bfloat16).eps if mode != "fx" else 1e-4,
+        )
+    finally:
+        matmul.allow_bf16_reduced_precision_reduction = previous
 
 
 @pytest.mark.parametrize("qwen38_model_dir", ["bf16", "fp8"], indirect=True)
