@@ -6,13 +6,12 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from gpu_test_utils import cuda_gpu_required
+from gpu_test_utils import cuda_gpu_required, probe_cuda_target
 
 compiler = pytest.importorskip("iree.compiler")
 pytest.importorskip("iree.runtime")
 
 from kashi import iree_runtime
-from kashi.iree_backend import _cuda_target
 from kashi.iree_runtime import runtime_segment_handlers
 
 MODULE = r"""
@@ -53,7 +52,8 @@ def compiled_module(tmp_path_factory):
         arch = arch.split(":", 1)[0]
         backend, flags = "rocm", [f"--iree-rocm-target={arch}"]
     else:
-        backend, flags = "cuda", [f"--iree-cuda-target={_cuda_target(None)}"]
+        target = probe_cuda_target(torch.cuda.get_device_capability())
+        backend, flags = "cuda", [f"--iree-cuda-target={target}"]
     blob = compiler.compile_str(
         MODULE, input_type="none", target_backends=[backend], extra_args=flags
     )

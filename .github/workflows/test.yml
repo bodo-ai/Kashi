@@ -143,9 +143,8 @@ jobs:
         env:
           COVERAGE_FILE: build/coverage/python.cuda
         run: |
-          # The CUDA wheel otherwise loads its bundled cudart before the shim.
-          pixi run --locked --no-install vgpu run env \
-            LD_PRELOAD="$VGPU_SHIM_DIR/libcudart.so.13" \
+          # Preload all simulator shims before the CUDA wheel's bundled libraries.
+          pixi run --locked --no-install vgpu run --preload \
             python -m pytest -q -m cuda --cov --cov-report=
       - name: Upload CUDA coverage data
         uses: actions/upload-artifact@v4

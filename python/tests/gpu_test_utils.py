@@ -2,6 +2,7 @@
 
 import math
 import sys
+from functools import cache
 
 import pytest
 import torch
@@ -24,6 +25,39 @@ def cuda_codegen_only(test):
     """Select CUDA compilation without a GPU, skipping on macOS."""
     test = skip_iree_gpu_on_macos(test)
     return pytest.mark.cuda(pytest.mark.cuda_codegen_only(test))
+
+
+@cache
+def probe_cuda_target(capability):
+    """Find the highest PTX target IREE can compile for this capability."""
+    from iree.compiler import compile_str
+    from iree.compiler.tools.binaries import CompilerToolError
+
+    major, minor = capability
+    for sm in range(major * 10 + minor, 59, -1):
+        target = f"sm_{sm}"
+        try:
+            compile_str(
+                "func.func @add(%x: tensor<32xf32>) -> tensor<32xf32> {"
+                " %y = arith.addf %x, %x : tensor<32xf32>"
+                " return %y : tensor<32xf32> }",
+                input_type="none",
+                extra_args=[
+                    "--iree-hal-target-device=cuda",
+                    f"--iree-cuda-target={target}",
+                    "--iree-cuda-use-ptxas=false",
+                ],
+            )
+        except CompilerToolError as error:
+            diagnostic = str(error)
+            if (
+                "missing GPU target" not in diagnostic
+                and "Unknown CUDA target" not in diagnostic
+            ):
+                raise
+        else:
+            return target
+    raise RuntimeError(f"IREE has no PTX target for CUDA capability {capability}")
 
 
 # vLLM validates this fraction of total memory at startup even when the KV

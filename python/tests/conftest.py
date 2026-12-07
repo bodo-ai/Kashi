@@ -2,7 +2,6 @@
 
 import json
 import sys
-from functools import cache
 from pathlib import Path
 
 import gpu_test_utils
@@ -14,38 +13,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 TEST_MODELS_DIR = Path(__file__).resolve().parent / "models"
 
 
-@cache
-def _probe_cuda_target(capability):
-    from iree.compiler import compile_str
-    from iree.compiler.tools.binaries import CompilerToolError
-
-    major, minor = capability
-    for sm in range(major * 10 + minor, 59, -1):
-        target = f"sm_{sm}"
-        try:
-            compile_str(
-                "func.func @add(%x: tensor<32xf32>) -> tensor<32xf32> {"
-                " %y = arith.addf %x, %x : tensor<32xf32>"
-                " return %y : tensor<32xf32> }",
-                input_type="none",
-                extra_args=[
-                    "--iree-hal-target-device=cuda",
-                    f"--iree-cuda-target={target}",
-                    "--iree-cuda-use-ptxas=false",
-                ],
-            )
-        except CompilerToolError as error:
-            diagnostic = str(error)
-            if (
-                "missing GPU target" not in diagnostic
-                and "Unknown CUDA target" not in diagnostic
-            ):
-                raise
-        else:
-            return target
-    raise RuntimeError(f"IREE has no PTX target for CUDA capability {capability}")
-
-
 @pytest.fixture(autouse=True)
 def _cuda_compile_target(request, monkeypatch):
     if (
@@ -54,7 +21,8 @@ def _cuda_compile_target(request, monkeypatch):
         and torch.cuda.is_available()
     ):
         monkeypatch.setenv(
-            "IREE_CUDA_TARGET", _probe_cuda_target(torch.cuda.get_device_capability())
+            "IREE_CUDA_TARGET",
+            gpu_test_utils.probe_cuda_target(torch.cuda.get_device_capability()),
         )
 
 
