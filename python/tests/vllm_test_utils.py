@@ -2,6 +2,7 @@
 
 import gc
 import math
+import os
 from contextlib import contextmanager
 from functools import partial
 from unittest.mock import patch
@@ -155,6 +156,11 @@ def generate(
     if gpu_device is not None:
         # vLLM integer IDs use CUDA_VISIBLE_DEVICES-relative ordinals, like torch.
         engine_options = {**engine_options, "device_ids": [gpu_device]}
+    # The startup warmup compiles a random sampler that can abort in Triton
+    # on Linux CPU. These tests exercise greedy decoding, not sampler warmup.
+    kernel_config = {"enable_jit_warmup": False}
+    kernel_config.update(engine_options.get("kernel_config", {}))
+    engine_options = {**engine_options, "kernel_config": kernel_config}
     llm = None
     try:
         llm = LLM(
@@ -164,9 +170,6 @@ def generate(
             dtype=dtype,
             kv_cache_memory_bytes=64 * 1024 * 1024,
             compilation_config=compilation_config,
-            # The startup warmup compiles a random sampler that can abort in Triton
-            # on Linux CPU. These tests exercise greedy decoding, not sampler warmup.
-            kernel_config={"enable_jit_warmup": False},
             **engine_options,
         )
         if not weights_preinitialized:
@@ -320,6 +323,14 @@ def generate_qwen38(
     Returns:
         The first completion for each fixed prompt, including log probabilities.
     """
+    kernel_options = (
+        {
+            "kernel_config": {"linear_backend_per_quant": {"fp8_block_w8a8": "triton"}},
+            "additional_config": {"gdn_prefill_backend": "triton"},
+        }
+        if os.environ.get("KASHI_TEST_QWEN38_TRITON") == "1"
+        else {}
+    )
     with _qwen38_dummy_loader(), _qwen38_cpu_attention_profile():
         return generate(
             model_dir,
@@ -339,6 +350,7 @@ def generate_qwen38(
                 "enable_prefix_caching": False,
                 "async_scheduling": False,
                 "seed": 42,
+                **kernel_options,
             },
             sampling_options={
                 "max_tokens": QWEN_MAX_TOKENS,

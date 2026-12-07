@@ -155,6 +155,8 @@ jobs:
         env:
           COVERAGE_FILE: build/coverage/python.cuda
           VGPU_MEMORY_RAM_MB: '4096'
+          # PantheonSim cannot execute FlashInfer's Hopper FP8 and GDN kernels.
+          KASHI_TEST_QWEN38_TRITON: '1'
         run: |
           # Keep the simulator wrapper first so JIT builds use shared cudart.
           export PATH="/opt/pantheonsim/bin:$PATH:/usr/local/cuda-13.0/bin"
