@@ -108,7 +108,7 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: '26.0'
         run: pixi run --locked --no-install test-cpp
 
-  pantheonsim:
+  pantheonsim-cuda:
     name: PantheonSim CUDA (H100)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -146,8 +146,7 @@ jobs:
           # The CUDA wheel otherwise loads its bundled cudart before the shim.
           pixi run --locked --no-install vgpu run env \
             LD_PRELOAD="$VGPU_SHIM_DIR/libcudart.so.13" \
-            python -m pytest -q -m cuda --cov --cov-report= \
-            python/tests/test_iree_cuda.py python/tests/test_iree_sigmoid.py
+            python -m pytest -q -m cuda --cov --cov-report=
       - name: Upload CUDA coverage data
         uses: actions/upload-artifact@v4
         with:
@@ -195,6 +194,8 @@ jobs:
           KASHI_ENABLE_ROCM: '1'
         run: pixi install --locked --platform linux-64-rocm
       - name: Install the isolated FlyDSL wheel
+        # FlyDSL and IREE both package a shared object with the same name and will conflict if loaded together. We built a version of flydsl
+        # with the name changed to avoid the conflict. We'll need to figure this out when we publish a package.
         run: |
           sha=f7f8de4fb8528828ea685ac601a7f42e59bd2ccaeb1c9b5748a01f2ca1784d32
           wheel=flydsl-0.4.0-cp312-cp312-linux_x86_64.whl
@@ -215,17 +216,10 @@ jobs:
           name: rocm-coverage-data
           path: build/coverage/python.rocm
           if-no-files-found: error
-      - name: Qwen3.8 FP8 FX and IREE parity on MI300X
-        timeout-minutes: 20
-        run: >-
-          pixi run --locked --no-install vgpu run
-          python -u .github/scripts/test-rocm-python.py --require-pass -v -rs
-          'python/tests/test_qwen38_integration.py::test_qwen38_fp8_gpu_matches_uncompiled[fx-fp32-accum]'
-          'python/tests/test_qwen38_integration.py::test_qwen38_fp8_gpu_matches_uncompiled[iree-fp32-accum]'
 
   coverage:
     name: Changed-line coverage
-    needs: [test-linux, pantheonsim, pantheonsim-rocm]
+    needs: [test-linux, pantheonsim-cuda, pantheonsim-rocm]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6

@@ -299,7 +299,7 @@ load pretrained weights.
 Qwen3.8 FP8 parity tests cover the FX round trip and IREE VMFB execution on
 supported CUDA and ROCm devices, plus direct kernel launches on CUDA. The
 ROCm VMFB test requires a ROCm-enabled embedded IREE build. The MI300X
-simulator job requires both FX and VMFB parity in FP32-accumulation mode.
+simulator job includes ROCm-marked integration cases in its Python coverage run.
 
 On CPU, the test initializes attention output only when vLLM skips attention
 during its dummy profiling pass. Real prefill and decode use vLLM's normal

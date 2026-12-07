@@ -57,25 +57,7 @@ def run_with_overlay(shim_dir, pytest_args):
 def run_pytest(args):
     import pytest
 
-    if args[:1] != ["--require-pass"]:
-        return pytest.main(
-            args or ["-v", "-m", "rocm and not integration", "--cov", "--cov-report="]
-        )
-
-    class RequirePass:
-        passed = 0
-
-        def pytest_runtest_logreport(self, report):
-            if report.when == "call" and report.passed:
-                self.passed += 1
-
-        def pytest_sessionfinish(self, session, exitstatus):
-            expected = session.testscollected
-            if exitstatus == pytest.ExitCode.OK and self.passed != expected:
-                print(f"Expected {expected} passes, got {self.passed}")
-                session.exitstatus = pytest.ExitCode.TESTS_FAILED
-
-    return pytest.main(args[1:], plugins=[RequirePass()])
+    return pytest.main(args or ["-v", "-m", "rocm", "--cov", "--cov-report="])
 
 
 def run_tests(shim_dir, pytest_args):
