@@ -130,6 +130,18 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates curl git
+      - name: Install CUDA 13.0 build dependencies
+        run: |
+          keyring=$(mktemp --suffix=.deb)
+          trap 'rm -f "$keyring"' EXIT
+          curl --fail --silent --show-error --location --retry 3 \
+            https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb \
+            --output "$keyring"
+          dpkg -i "$keyring"
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            cuda-nvcc-13-0 libcublas-dev-13-0 libcurand-dev-13-0
+          apt-get clean
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
@@ -142,7 +154,14 @@ jobs:
       - name: Python CUDA tests with coverage
         env:
           COVERAGE_FILE: build/coverage/python.cuda
+          VGPU_MEMORY_RAM_MB: '4096'
         run: |
+          # Keep the simulator wrapper first so JIT builds use shared cudart.
+          export PATH="/opt/pantheonsim/bin:$PATH:/usr/local/cuda-13.0/bin"
+          pixi run --locked --no-install /opt/pantheonsim/bin/nvcc --version
+          export VGPU_MEMORY_DIR
+          VGPU_MEMORY_DIR=$(mktemp -d "$RUNNER_TEMP/pantheonsim-memory.XXXXXX")
+          trap 'rm -rf "$VGPU_MEMORY_DIR"' EXIT
           # Preload all simulator shims before the CUDA wheel's bundled libraries.
           pixi run --locked --no-install vgpu run --preload \
             python -m pytest -q -m cuda --cov --cov-report=
