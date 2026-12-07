@@ -12,6 +12,7 @@ compiler = pytest.importorskip("iree.compiler")
 pytest.importorskip("iree.runtime")
 
 from kashi import iree_runtime
+from kashi.iree_backend import _cuda_target
 from kashi.iree_runtime import runtime_segment_handlers
 
 MODULE = r"""
@@ -52,8 +53,7 @@ def compiled_module(tmp_path_factory):
         arch = arch.split(":", 1)[0]
         backend, flags = "rocm", [f"--iree-rocm-target={arch}"]
     else:
-        major, minor = torch.cuda.get_device_capability()
-        backend, flags = "cuda", [f"--iree-cuda-target=sm_{major}{minor}"]
+        backend, flags = "cuda", [f"--iree-cuda-target={_cuda_target(None)}"]
     blob = compiler.compile_str(
         MODULE, input_type="none", target_backends=[backend], extra_args=flags
     )
