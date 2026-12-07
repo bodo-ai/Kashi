@@ -168,7 +168,7 @@ jobs:
           trap 'rm -rf "$VGPU_MEMORY_DIR"' EXIT
           # Preload all simulator shims before the CUDA wheel's bundled libraries.
           pixi run --locked --no-install vgpu run --preload \
-            python -u -m pytest -vv --tb=short -m cuda --cov --cov-report=
+            python -u -X faulthandler -m pytest -vv -s --tb=short -m cuda --cov --cov-report=
       - name: Upload CUDA coverage data
         uses: actions/upload-artifact@v4
         with:
