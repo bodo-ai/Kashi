@@ -169,7 +169,9 @@ jobs:
           VGPU_MEMORY_DIR=$(mktemp -d "$RUNNER_TEMP/pantheonsim-memory.XXXXXX")
           trap 'rm -rf "$VGPU_MEMORY_DIR"' EXIT
           # Preload all simulator shims before the CUDA wheel's bundled libraries.
+          # Use Triton's bundled ptxas: the simulator's PTX loader rejects GDN's mad.wide.u16.
           pixi run --locked --no-install vgpu run --preload \
+            env -u TRITON_PTXAS_PATH \
             python -u -X faulthandler -m pytest -vv -s --tb=short -m cuda --cov --cov-report=
       - name: Upload CUDA coverage data
         uses: actions/upload-artifact@v4
