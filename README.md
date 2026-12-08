@@ -260,6 +260,20 @@ Run hardware tests with a matching PyTorch build and `pytest -m cuda` or
 `pytest -m rocm`. The vLLM GPU fixtures select a visible device for either
 backend; individual tests may require a specific backend.
 
+To run CUDA tests on a simulated H100 without a GPU, start Docker with Buildx
+and run from the repository root:
+
+```sh
+pixi run --locked --no-install test-pantheonsim -k 'sigmoid and not parity'
+```
+
+The task selects `cuda` tests by default and accepts pytest options and node
+IDs. It uses a Linux x86-64 container, which requires x86-64 emulation on
+Apple silicon. The first run downloads the locked CUDA dependencies;
+Docker's BuildKit cache can reuse them on later runs. The runner removes its
+container and temporary image tag when it exits. Local ROCm simulation is
+unavailable until PantheonSim releases HIPK support.
+
 ## Tests
 
 The Pixi environment supplies PyTorch, IREE, vLLM, pytest, Catch2 v3, CMake, Ninja, nanobind, Python, and a C++ compiler. A GPU is not required on CPU platforms.
