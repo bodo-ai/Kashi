@@ -13,6 +13,19 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 TEST_MODELS_DIR = Path(__file__).resolve().parent / "models"
 
 
+@pytest.fixture(autouse=True)
+def _cuda_compile_target(request, monkeypatch):
+    if (
+        request.node.get_closest_marker("cuda")
+        and torch.version.cuda
+        and torch.cuda.is_available()
+    ):
+        monkeypatch.setenv(
+            "IREE_CUDA_TARGET",
+            gpu_test_utils.probe_cuda_target(torch.cuda.get_device_capability()),
+        )
+
+
 @pytest.fixture
 def repo_root():
     """Root of the repository checkout."""
@@ -22,7 +35,7 @@ def repo_root():
 @pytest.fixture(scope="session")
 def vllm_gpu_device():
     """Select one visible GPU because vLLM retains its mapping process-wide."""
-    if not torch.version.cuda or not torch.cuda.is_available():
+    if not (torch.version.cuda or torch.version.hip) or not torch.cuda.is_available():
         return None
     # Prefer a device that can run the large FP8 test, but permit the smaller
     # SimpleVllm test (which budgets 50%) when no GPU can run Qwen3.8.
@@ -30,7 +43,7 @@ def vllm_gpu_device():
         min_free_bytes=0,
         min_gpu_memory_utilization=0.5,
         preferred_free_bytes=7 * 1024**3,
-        preferred_cuda_major=8,
+        preferred_cuda_major=8 if torch.version.cuda else 0,
     )
 
 

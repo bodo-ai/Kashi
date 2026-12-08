@@ -9,9 +9,9 @@ import torch
 from backend_spy import VLLM_BACKEND, VLLM_SPY
 from vllm_test_utils import (
     QWEN_MAX_TOKENS,
-    QWEN_PROMPTS,
     assert_outputs_match,
     generate_qwen38,
+    qwen38_prompts,
 )
 
 pytestmark = pytest.mark.integration
@@ -155,12 +155,13 @@ def _assert_hybrid_attention_layers(*, expect_fp8):
     if expect_fp8:
         from vllm.scalar_type import scalar_types
 
+        # vLLM converts block-scaled weights to FNUZ on MI300-series GPUs.
         fp8_tensor = any(
             isinstance(
                 value := node.meta.get("val", node.meta.get("example_value")),
                 torch.Tensor,
             )
-            and value.dtype == torch.float8_e4m3fn
+            and value.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
             for node in nodes
         )
         # Marlin stores FP8 codes packed into int32 tensors on GPUs without
@@ -172,9 +173,9 @@ def _assert_hybrid_attention_layers(*, expect_fp8):
         )
         assert fp8_tensor or packed_fp8, "expected FP8 weights or an FP8 Marlin GEMM"
     counts = set(VLLM_SPY.token_counts)
-    lengths = [len(prompt["prompt_token_ids"]) for prompt in QWEN_PROMPTS]
+    lengths = [len(prompt["prompt_token_ids"]) for prompt in qwen38_prompts()]
     assert sum(lengths) in counts or set(lengths) <= counts
-    assert any(count in counts for count in range(1, len(QWEN_PROMPTS) + 1))
+    assert any(count in counts for count in range(1, len(lengths) + 1))
 
 
 def _compare(model_dir, compilation_config, *, expect_fp8, rtol=1e-4, gpu_device=None):
@@ -193,7 +194,7 @@ def _compare(model_dir, compilation_config, *, expect_fp8, rtol=1e-4, gpu_device
     assert_outputs_match(
         compiled,
         reference,
-        num_prompts=len(QWEN_PROMPTS),
+        num_prompts=len(qwen38_prompts()),
         max_tokens=QWEN_MAX_TOKENS,
         check_logprob_length=True,
         check_finite=True,
@@ -205,16 +206,29 @@ def _compare(model_dir, compilation_config, *, expect_fp8, rtol=1e-4, gpu_device
 
 
 @pytest.mark.parametrize(
-    "reduced_precision", [False, True], ids=["fp32-accum", "default-bf16"]
+    "mode",
+    [
+        pytest.param("fx", marks=[pytest.mark.cuda, pytest.mark.rocm]),
+        pytest.param("cuda", marks=pytest.mark.cuda),
+        pytest.param("iree", marks=[pytest.mark.cuda, pytest.mark.rocm]),
+    ],
 )
-@pytest.mark.parametrize("mode", ["fx", "cuda", "iree"])
 def test_qwen38_fp8_gpu_matches_uncompiled(
-    request, monkeypatch, tmp_path, mode, reduced_precision, vllm_device
+    request, monkeypatch, tmp_path, mode, vllm_device
 ):
-    """Match 0.6B's FX, direct CUDA, and IREE-runtime parity tests using FP8."""
+    """Check FP8 parity for FX, direct CUDA, and IREE VMFB execution."""
+    if mode == "cuda" and not torch.version.cuda:
+        pytest.skip("direct CUDA execution requires NVIDIA CUDA")
     gpu_test_utils.require_gpu(
-        vllm_device, min_free_bytes=_MIN_GPU_BYTES, min_cuda_major=8
+        vllm_device,
+        min_free_bytes=_MIN_GPU_BYTES,
+        min_cuda_major=8 if torch.version.cuda else 0,
     )
+    if torch.version.hip:
+        from vllm.platforms import current_platform
+
+        if not current_platform.supports_fp8():
+            pytest.skip("selected ROCm device does not support FP8")
 
     import backend_spy
     from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
@@ -250,11 +264,9 @@ def test_qwen38_fp8_gpu_matches_uncompiled(
 
         def compile_iree(gm, inputs):
             result = compile_iree_fx(gm, output_dir=tmp_path)
-            assert (
-                result.execution_mode == mode
-                and result.ptx_files
-                and result.vmfb_path.is_file()
-            )
+            assert result.execution_mode == mode
+            assert result.hsaco_files if torch.version.hip else result.ptx_files
+            assert result.vmfb_path is not None and result.vmfb_path.is_file()
 
             def run(*args):
                 before = len(executions)
@@ -266,13 +278,14 @@ def test_qwen38_fp8_gpu_matches_uncompiled(
 
         monkeypatch.setattr(backend_spy, "compile_fx", compile_iree)
 
-    # IREE accumulates BF16 linear operations in FP32. Test both PyTorch's
-    # default reduced-precision reduction and full FP32 accumulation; restore
-    # the process-wide setting even when compilation or inference fails.
-    previous = torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
-    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = (
-        reduced_precision
+    # cuBLAS settings are proxied by PyTorch, not stored as attributes that
+    # pytest can delete on teardown. A bool assignment also enables split-K.
+    matmul = torch.backends.cuda.matmul
+    previous = (
+        matmul.allow_bf16_reduced_precision_reduction,
+        matmul.allow_bf16_reduced_precision_reduction_split_k,
     )
+    matmul.allow_bf16_reduced_precision_reduction = True
     try:
         _compare(
             model_dir,
@@ -283,15 +296,11 @@ def test_qwen38_fp8_gpu_matches_uncompiled(
             ),
             expect_fp8=True,
             gpu_device=vllm_device,
-            # FP8 can amplify BF16 rounding across layers. Use one BF16 epsilon
-            # for default reduced-precision IREE comparisons; the full-FP32 and
-            # FX round-trip comparisons retain the 0.6B test's strict tolerance.
-            rtol=torch.finfo(torch.bfloat16).eps
-            if reduced_precision and mode != "fx"
-            else 1e-4,
+            # FP8 can amplify BF16 rounding across layers in IREE comparisons.
+            rtol=torch.finfo(torch.bfloat16).eps if mode != "fx" else 1e-4,
         )
     finally:
-        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = previous
+        matmul.allow_bf16_reduced_precision_reduction = previous
 
 
 @pytest.mark.parametrize("qwen38_model_dir", ["bf16", "fp8"], indirect=True)

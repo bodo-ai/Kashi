@@ -21,9 +21,8 @@ elseif(APPLE AND CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64" AND
   # Darwin 25 is macOS 26, the minimum deployment target of the published SDK.
   set(_published_sdk_default ON)
 endif()
-# Published SDKs currently contain CPU/CUDA only. An AMD build needs IREE's
-# ROCm target and bundled device bitcode, so build it from source by default.
-if(KASHI_ENABLE_ROCM)
+# Published SDKs contain at most one GPU backend.
+if(KASHI_ENABLE_ROCM AND KASHI_ENABLE_CUDA)
   set(_published_sdk_default OFF)
 endif()
 option(KASHI_USE_PUBLISHED_IREE_SDK "Download the pinned IREE SDK instead of building from source" ${_published_sdk_default})
