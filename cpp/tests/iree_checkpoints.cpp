@@ -262,8 +262,7 @@ TEST_CASE(
         kashi::compileIree(fixture,
                            {dir, kashi::parseIreeBackend("unknown"), {}}),
         Catch::Matchers::ContainsSubstring("configuration failed"));
-    REQUIRE(artifacts.read("iree-compile.log")
-                .find("expected target cuda, rocm or vmvx") !=
+    REQUIRE(artifacts.read("iree-compile.log").find("llvm-cpu") !=
             std::string::npos);
   }
 }
