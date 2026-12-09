@@ -273,22 +273,22 @@ def compile_iree_fx(
     except (ValueError, NotImplementedError) as error:
         # A driver-only graph need not have a unique device.
         target_error = error
-    # Compile for the host CPU when the graph's tensors live there, or, with no
-    # device information (a driver-only graph), on PyTorch builds that have no
-    # CUDA/ROCm. An explicit GPU target always selects that GPU backend, which
-    # supports cross-compiling CPU-backed examples.
-    cpu = (
-        cuda_target is None
-        and rocm_target is None
-        and (
-            (device_hint is not None and torch.device(device_hint).type == "cpu")
-            or (device_hint is None and not (torch.version.cuda or torch.version.hip))
-        )
-    )
-    rocm = not cpu and (
-        rocm_target is not None or (cuda_target is None and bool(torch.version.hip))
-    )
-    native_mode = "native" if cpu else "hip" if rocm else "cuda"
+    # Explicit targets take precedence so CPU-backed graphs can cross-compile.
+    if cuda_target is not None:
+        native_mode = "cuda"
+    elif rocm_target is not None:
+        native_mode = "hip"
+    elif device_hint is not None and torch.device(device_hint).type == "cpu":
+        native_mode = "native"
+    elif torch.version.hip:
+        # PyTorch calls ROCm devices "cuda" too. Without a hint, use the build.
+        native_mode = "hip"
+    elif device_hint is not None or torch.version.cuda:
+        native_mode = "cuda"
+    else:
+        native_mode = "native"
+    cpu = native_mode == "native"
+    rocm = native_mode == "hip"
     # Only the spelling was validated earlier: which modes are valid depends on
     # the backend chosen above.
     mode = mode or native_mode
