@@ -255,7 +255,10 @@ def compile_iree_fx(
     if mode is not None and mode not in ("native", "cuda", "hip", "iree"):
         raise ValueError(f"Invalid KASHI_IREE_EXECUTION: {mode!r}")
     imported = _import_fx(
-        gm, decompose_custom_ops=decompose_custom_ops, promote_iree_sigmoid=True
+        gm,
+        decompose_custom_ops=decompose_custom_ops,
+        promote_iree_sigmoid=True,
+        bind_reshape_shapes=True,
     )
     if not imported.module.operation.verify():
         raise RuntimeError(
