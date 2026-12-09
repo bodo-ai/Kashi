@@ -18,6 +18,7 @@ using namespace mlir;
 using namespace mlir::torch::Torch;
 namespace TorchTraits = mlir::torch::Torch::OpTrait;
 
+/// Read a constant Torch integer without evaluating arbitrary IR.
 std::optional<int64_t> constantInt(Value value) {
   if (auto constant = value.getDefiningOp<ConstantIntOp>()) {
     return constant.getValueAttr().getInt();
@@ -25,6 +26,7 @@ std::optional<int64_t> constantInt(Value value) {
   return std::nullopt;
 }
 
+/// Normalize a constant axis and reject indices outside the rank.
 std::optional<int64_t> axis(Value value, int64_t rank) {
   auto dim = constantInt(value);
   if (!dim || *dim < -rank || *dim >= rank) {
@@ -33,14 +35,17 @@ std::optional<int64_t> axis(Value value, int64_t rank) {
   return *dim < 0 ? *dim + rank : *dim;
 }
 
+/// Check whether the size query names the same tensor and axis.
 bool isSizeOf(AtenSizeIntOp size, Value input, int64_t dim, int64_t rank) {
   return size && size.getSelf() == input && axis(size.getDim(), rank) == dim;
 }
 
+/// Recognize reshape and view operations eligible for analysis.
 bool isResize(Operation *op) {
   return op && isa<AtenReshapeOp, AtenViewOp>(op);
 }
 
+/// Recognize tensor producers that guarantee canonical strides.
 bool hasCanonicalLayout(Value input) {
   if (input.getDefiningOp<ValueTensorLiteralOp>()) {
     return true;
@@ -53,6 +58,7 @@ bool hasCanonicalLayout(Value input) {
          constantInt(clone.getMemoryFormat()) == contiguousFormat;
 }
 
+/// Prove that each requested extent matches the corresponding input extent.
 bool matchesInputShape(ValueRange dims, Value input, ArrayRef<int64_t> sizes) {
   return dims.size() == sizes.size() &&
          llvm::all_of(llvm::enumerate(dims), [&](auto indexed) {
@@ -64,6 +70,7 @@ bool matchesInputShape(ValueRange dims, Value input, ArrayRef<int64_t> sizes) {
          });
 }
 
+/// Compute a static element count without overflowing.
 std::optional<int64_t> staticElementCount(ArrayRef<int64_t> sizes) {
   int64_t count = 1;
   for (int64_t size : sizes) {
@@ -74,6 +81,7 @@ std::optional<int64_t> staticElementCount(ArrayRef<int64_t> sizes) {
   return count;
 }
 
+/// Prove an explicit, nonempty reshape preserves the element count.
 bool isStaticResize(ValueRange dims, ValueTensorType source,
                     ValueTensorType target) {
   const auto sizes = target.getSizes();
@@ -92,6 +100,7 @@ bool isStaticResize(ValueRange dims, ValueTensorType source,
   return count && *count != 0 && count == staticElementCount(source.getSizes());
 }
 
+/// Prove that slicing neither offsets nor truncates the input.
 bool isFullSlice(AtenSliceTensorOp slice, ValueTensorType type) {
   const auto sizes = type.getSizes();
   const auto rank = static_cast<int64_t>(sizes.size());
@@ -110,16 +119,19 @@ bool isFullSlice(AtenSliceTensorOp slice, ValueTensorType type) {
                   rank);
 }
 
+/// Replace a proven identity operation with its first operand.
 void forwardInput(Operation *op) {
   op->getResult(0).replaceAllUsesWith(op->getOperand(0));
   op->erase();
 }
 
+/// Identify tensors and containers that can carry aliases.
 bool mayCarryAlias(Type type) {
   return isa<BaseTensorType, AnyType, DictType, ListType, OptionalType,
              mlir::torch::Torch::TupleType, UnionType>(type);
 }
 
+/// Find values whose aliases can reach a mutation or identity observer.
 llvm::DenseSet<Value> findObservedAliases(Block &body) {
   llvm::DenseSet<Value> observed;
   llvm::DenseSet<Operation *> visited;
@@ -193,13 +205,16 @@ struct EliminateRedundantResize final
     : PassWrapper<EliminateRedundantResize, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(EliminateRedundantResize)
 
+  /// Return the registered pass pipeline name.
   StringRef getArgument() const override {
     return "kashi-eliminate-redundant-resize";
   }
+  /// Describe the supported identity and chain rewrites.
   StringRef getDescription() const override {
     return "Eliminate proven redundant Torch reshape, view and slice ops";
   }
 
+  /// Analyze straight-line functions without nested regions.
   void runOnOperation() override {
     for (auto function : getOperation().getOps<func::FuncOp>()) {
       if (!function.getBody().hasOneBlock()) {
@@ -214,6 +229,7 @@ struct EliminateRedundantResize final
     }
   }
 
+  /// Find values that can expose tensor metadata to callers.
   static llvm::DenseSet<Value> findEscapes(Block &body) {
     // Python can observe separate metadata on returned views, even when
     // the view and its input have identical strides and share storage.
@@ -231,6 +247,7 @@ struct EliminateRedundantResize final
     return escaped;
   }
 
+  /// Apply proven rewrites while retaining live intermediates.
   static void rewriteResizes(Block &body) {
     const auto observed = findObservedAliases(body);
     const auto escaped = findEscapes(body);
