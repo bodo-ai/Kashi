@@ -26,11 +26,16 @@ Build a wheel with `pixi run python -m build --wheel`. Standard Python build too
 
 ### IREE compiler SDK
 
-CMake builds the pinned IREE compiler from source by default. CI opts into
-the published SDKs, which also include LLVM CPU codegen. To use one locally,
-set `KASHI_USE_PUBLISHED_IREE_SDK=ON` in the environment or pass
-`-DKASHI_USE_PUBLISHED_IREE_SDK=ON` to CMake. To use a locally extracted SDK
-instead, pass `-DKASHI_IREE_SDK_DIR=/path/to/iree-sdk`.
+CMake uses the published IREE SDKs, including LLVM CPU codegen, by default on
+Linux x86-64 and on arm64-only macOS 26 or newer builds that do not target an
+older macOS. Other configurations, including builds that request both CUDA
+and ROCm, default to building IREE from source. CI explicitly selects the
+published SDKs.
+
+Set `KASHI_USE_PUBLISHED_IREE_SDK` to `ON` or `OFF` in the environment to
+override the default for a fresh build, or pass the option with `-D` to change
+an existing CMake build. To use a locally extracted SDK instead, pass
+`-DKASHI_IREE_SDK_DIR=/path/to/iree-sdk`.
 Published downloads are SHA-256 verified and cached in `~/.cache/kashi/iree-sdk`
 (or `$XDG_CACHE_HOME/kashi/iree-sdk`).
 For an editable reinstall, pass these CMake options through `CMAKE_ARGS`.

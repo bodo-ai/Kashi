@@ -11,9 +11,24 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT "$ENV{KASHI_DISABLE_CUDA}" STREQUA
   set(KASHI_ENABLE_CUDA ON)
 endif()
 set(KASHI_IREE_SDK_DIR "$ENV{KASHI_IREE_SDK_DIR}" CACHE PATH "Extracted IREE SDK directory")
-# CI opts in for all CMake entry points; developers can still build from source.
-option(KASHI_USE_PUBLISHED_IREE_SDK "Download the pinned IREE SDK instead of building from source"
-  "$ENV{KASHI_USE_PUBLISHED_IREE_SDK}")
+set(_published_sdk_default OFF)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
+  set(_published_sdk_default ON)
+elseif(APPLE AND CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64" AND
+       CMAKE_SYSTEM_VERSION VERSION_GREATER_EQUAL 25 AND
+       (NOT CMAKE_OSX_ARCHITECTURES OR CMAKE_OSX_ARCHITECTURES STREQUAL "arm64") AND
+       (NOT CMAKE_OSX_DEPLOYMENT_TARGET OR CMAKE_OSX_DEPLOYMENT_TARGET VERSION_GREATER_EQUAL 26))
+  # Darwin 25 is macOS 26, the minimum deployment target of the published SDK.
+  set(_published_sdk_default ON)
+endif()
+if(DEFINED ENV{KASHI_USE_PUBLISHED_IREE_SDK})
+  # Preserve explicit environment overrides, including CI's opt-in.
+  set(_published_sdk_default "$ENV{KASHI_USE_PUBLISHED_IREE_SDK}")
+elseif(KASHI_ENABLE_ROCM AND KASHI_ENABLE_CUDA)
+  # Published SDKs contain at most one GPU backend.
+  set(_published_sdk_default OFF)
+endif()
+option(KASHI_USE_PUBLISHED_IREE_SDK "Download the pinned IREE SDK instead of building from source" ${_published_sdk_default})
 if(KASHI_USE_PUBLISHED_IREE_SDK AND NOT KASHI_IREE_SDK_DIR)
   include("${CMAKE_CURRENT_LIST_DIR}/KashiIreeSdk.cmake")
   kashi_fetch_iree_sdk(KASHI_IREE_SDK_DIR)
