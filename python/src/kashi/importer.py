@@ -6,7 +6,12 @@ from dataclasses import dataclass
 
 import torch
 from iree.compiler import ir
-from iree.compiler.extras.fx_importer import ContextCache, FxImporter, IrType
+from iree.compiler.extras.fx_importer import (
+    ContextCache,
+    FxImporter,
+    GraphNodeImporter,
+    IrType,
+)
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import get_opaque_type_name, register_opaque_type
 from torch._opaque_base import OpaqueBase
@@ -113,6 +118,7 @@ def _import_fx(
     *,
     decompose_custom_ops: bool = False,
     promote_iree_sigmoid: bool = False,
+    bind_reshape_shapes: bool = False,
 ) -> ImportedModule:
     """Import a graph, optionally correcting IREE's low-precision sigmoid lowering."""
     normalized = _normalize(
@@ -129,10 +135,102 @@ def _import_fx(
     # IREE's graph importer flattens only the outermost container. Flatten all
     # output pytrees here so reconstruction can restore nested structures.
     output.args = (tuple(leaves),)
-    importer = FxImporter()
+    importer = FxImporter(
+        graph_node_importer_cls=_ResizeShapeNodeImporter
+        if bind_reshape_shapes
+        else None
+    )
     _use_opaque_types(importer)
     importer.import_graph_module(normalized)
     return ImportedModule(importer.module, out_spec)
+
+
+class _ResizeShapeNodeImporter(GraphNodeImporter):
+    """Import shape equalities established by contiguous clones in read-only FX."""
+
+    def import_nodes(self, nodes, **kwargs):
+        super().import_nodes(nodes, **kwargs)
+        if kwargs.get("skip_placeholders_outputs"):
+            return
+        clones = []
+        for node in nodes:
+            if node.op in {"placeholder", "get_attr", "output"}:
+                continue
+            if (
+                node.op != "call_function"
+                or not isinstance(node.target, torch._ops.OpOverload)
+                or not node.target._schema.name.startswith("aten::")
+                or node.target._schema.is_mutable
+            ):
+                # A size query and clone must observe the same source shape.
+                return
+            if (
+                node.target is torch.ops.aten.clone.default
+                and node.kwargs.get("memory_format") is torch.contiguous_format
+            ):
+                clones.append(node)
+        if not clones:
+            return
+
+        symbols = {}
+        with (
+            self._c,
+            ir.Location.unknown(),
+            ir.InsertionPoint(self._b.operations[len(self._b.operations) - 1]),
+        ):
+            for clone in clones:
+                source = clone.args[0] if clone.args else clone.kwargs["self"]
+                if source not in symbols:
+                    tail = self._static_tail(source)
+                    if tail is None:
+                        continue
+                    # The annotation ties identities, not example extents.
+                    int64 = ir.IntegerType.get_signless(64)
+                    symbol = ir.Operation.create(
+                        "torch.symbolic_int",
+                        results=[self._cc.torch_int_type],
+                        attributes={
+                            "symbol_name": ir.StringAttr.get(source.name),
+                            "min_val": ir.IntegerAttr.get(int64, 0),
+                            "max_val": ir.IntegerAttr.get(int64, (1 << 63) - 1),
+                        },
+                    ).result
+                    exprs = [ir.AffineSymbolExpr.get(0)]
+                    exprs.extend(ir.AffineConstantExpr.get(size) for size in tail)
+                    shape = ir.AffineMapAttr.get(ir.AffineMap.get(0, 1, exprs))
+                    symbols[source] = symbol, shape
+                    self._bind_resize_shape(source, symbol, shape)
+                symbol, shape = symbols[source]
+                self._bind_resize_shape(clone, symbol, shape)
+                symbols[clone] = symbol, shape
+
+    @staticmethod
+    def _static_tail(node):
+        if node.op != "call_function":
+            return None
+        if node.target in (torch.ops.aten.view.default, torch.ops.aten.reshape.default):
+            index = 1
+        elif node.target in _FACTORIES:
+            index = _FACTORIES[node.target][0]
+        else:
+            return None
+        size = node.args[index] if index < len(node.args) else node.kwargs.get("size")
+        if not isinstance(size, (tuple, list)) or not size:
+            return None
+        val = node.meta.get("val")
+        if not isinstance(val, torch.Tensor) or not val.ndim:
+            return None
+        if not isinstance(val.shape[0], torch.SymInt):
+            return None
+        tail = size[1:]
+        return tail if all(type(dim) is int and dim > 0 for dim in tail) else None
+
+    def _bind_resize_shape(self, node, symbol, shape):
+        ir.Operation.create(
+            "torch.bind_symbolic_shape",
+            operands=[self.resolve_node_value(node), symbol],
+            attributes={"shape_expressions": shape},
+        )
 
 
 class _OpaqueContextCache(ContextCache):
