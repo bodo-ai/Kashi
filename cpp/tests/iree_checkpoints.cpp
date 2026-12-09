@@ -480,6 +480,25 @@ TEST_CASE("LLVM CPU checkpoints materialize a linked manifest") {
   REQUIRE(manifest);
   CHECK_FALSE(manifest->empty());
 }
+
+TEST_CASE("LLVM CPU compiles a graph with runtime tensor concatenation") {
+  // Tensor lists are built in the driver. The activation must compile without
+  // passing the list itself to torch-mlir's cat lowering.
+  constexpr auto source = R"mlir(
+module {
+  func.func @main(%x: !torch.vtensor<[4],f32>, %y: !torch.vtensor<[4],f32>) -> !torch.vtensor<[8],f32> {
+    %dim = torch.constant.int 0
+    %items = torch.prim.ListConstruct %x, %y : (!torch.vtensor<[4],f32>, !torch.vtensor<[4],f32>) -> !torch.list<vtensor>
+    %combined = torch.aten.cat %items, %dim : !torch.list<vtensor>, !torch.int -> !torch.vtensor<[8],f32>
+    %result = torch.aten.relu %combined : !torch.vtensor<[8],f32> -> !torch.vtensor<[8],f32>
+    return %result : !torch.vtensor<[8],f32>
+  }
+}
+)mlir";
+  Artifacts artifacts;
+  kashi::compileIree(source, {artifacts.directory, IreeBackend::LLVMCPU, {}});
+  CHECK_FALSE(artifacts.read("module.vmfb").empty());
+}
 #endif
 
 TEST_CASE("CUDA manifest resolves entries in the selected serialized image") {
