@@ -12,7 +12,6 @@
 #include <string_view>
 
 #ifdef __linux__
-#include <dlfcn.h>
 #include <signal.h>
 #endif
 
@@ -454,19 +453,14 @@ TEST_CASE("CPU manifest reports shared library and output failures") {
   }
 }
 
-#ifdef __linux__
 TEST_CASE("CPU manifest rejects a library without an IREE query") {
-  // Find the host math library without assuming its installation path or name.
-  Dl_info info{};
-  REQUIRE(dladdr(dlsym(RTLD_DEFAULT, "cos"), &info) != 0);
-  const auto bytes = readBinaryFile(info.dli_fname);
+  const auto bytes = readBinaryFile(KASHI_CPU_MANIFEST_NO_QUERY_FIXTURE);
   Artifacts artifacts;
   mlir::MLIRContext context;
   auto module = makeCpuExecutable(context, bytes);
   CHECK(cpuManifestFailure(*module, artifacts) ==
         "CPU executable is missing its library query");
 }
-#endif
 
 #ifdef KASHI_TEST_LLVMCPU_CODEGEN
 TEST_CASE("LLVM CPU checkpoints materialize a linked manifest") {

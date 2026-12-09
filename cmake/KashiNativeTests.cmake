@@ -17,11 +17,15 @@ if(KASHI_TEST_SOURCES)
     target_include_directories(kashi_cpu_manifest_fixture SYSTEM PRIVATE
       "${KASHI_IREE_SOURCE_DIR}/runtime/src")
   endif()
+  add_library(kashi_cpu_manifest_no_query_fixture MODULE
+    cpp/tests/cpu_manifest_no_query_fixture.c)
 
   add_executable(kashi_native_tests ${KASHI_TEST_SOURCES})
-  add_dependencies(kashi_native_tests kashi_cpu_manifest_fixture)
+  add_dependencies(kashi_native_tests
+    kashi_cpu_manifest_fixture kashi_cpu_manifest_no_query_fixture)
   target_compile_definitions(kashi_native_tests PRIVATE
-    KASHI_CPU_MANIFEST_FIXTURE="$<TARGET_FILE:kashi_cpu_manifest_fixture>")
+    KASHI_CPU_MANIFEST_FIXTURE="$<TARGET_FILE:kashi_cpu_manifest_fixture>"
+    KASHI_CPU_MANIFEST_NO_QUERY_FIXTURE="$<TARGET_FILE:kashi_cpu_manifest_no_query_fixture>")
   if(KASHI_IREE_SDK_DIR)
     target_link_libraries(kashi_native_tests PRIVATE
       kashi_core Catch2::Catch2WithMain kashi_iree_plugin
