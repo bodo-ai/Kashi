@@ -15,9 +15,9 @@ struct Partition {
   std::optional<std::string> sourceDevice;
 };
 
-// The optional schema query returns whether an ATen operation aliases or
-// writes an argument; nullopt means the operation has no known schema.
-// Without it, registered Torch traits are used conservatively.
+/// Split Torch IR into a driver and compiled segments.
+/// The optional schema query reports ATen aliases or writes; nullopt means
+/// no known schema. Without the query, use registered Torch traits.
 mlir::FailureOr<Partition> partitionTorchModule(
     mlir::ModuleOp source,
     const std::function<std::optional<bool>(std::string_view)> &schema = {});

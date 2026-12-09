@@ -50,6 +50,7 @@ LogicalResult writeFile(OpState op, const std::filesystem::path &path,
   return success();
 }
 
+/// Recognize characters that can appear in a PTX token.
 bool isPtxWordChar(char c) {
   return llvm::isAlnum(c) || c == '_' || c == '$' || c == '%' || c == '.';
 }
@@ -118,6 +119,7 @@ llvm::DenseSet<StringRef> readPtxEntries(StringRef image) {
   return entries;
 }
 
+/// Extract serialized PTX images and index exported kernels.
 LogicalResult extractCudaBinary(IREE::HAL::ExecutableBinaryOp binary,
                                 const std::filesystem::path &directory,
                                 size_t &nextImage,
@@ -384,12 +386,14 @@ LogicalResult writeManifest(ModuleOp module,
 }
 } // namespace
 
+/// Write CUDA kernel metadata and PTX artifacts.
 LogicalResult writeCudaManifest(ModuleOp module,
                                 const std::filesystem::path &directory,
                                 const std::vector<KernelIdentity> &identities) {
   return writeManifest(module, directory, identities, false);
 }
 
+/// Write HIP kernel metadata and HSACO artifacts.
 LogicalResult writeHipManifest(ModuleOp module,
                                const std::filesystem::path &directory,
                                const std::vector<KernelIdentity> &identities) {
