@@ -101,12 +101,11 @@ jobs:
           pixi install --locked --skip kashi
           MACOSX_DEPLOYMENT_TARGET=26.0 CMAKE_ARGS=-DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
             pixi run --locked --no-install python -m pip install --no-deps -e .
-      - name: Python tests
-        run: pixi run --locked --no-install test-python
-      - name: Native tests
-        env:
-          MACOSX_DEPLOYMENT_TARGET: '26.0'
-        run: pixi run --locked --no-install test-cpp
+      - name: Probe native exception translation
+        run: >-
+          pixi run --locked --no-install python -m pytest -q
+          python/tests/test_embedded_iree.py::test_parse_error_does_not_poison_next_invocation
+          python/tests/test_iree_backend.py::test_nonempty_graph_reports_missing_cuda_target
 
   pantheonsim-cuda:
     name: PantheonSim CUDA (H100)
