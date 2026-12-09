@@ -26,11 +26,11 @@ Build a wheel with `pixi run python -m build --wheel`. Standard Python build too
 
 ### IREE compiler SDK
 
-CMake builds the pinned IREE compiler from source by default, including LLVM
-CPU codegen. The currently published CPU (VMVX), CUDA, and ROCm SDKs do not
-include LLVM CPU codegen; set `-DKASHI_USE_PUBLISHED_IREE_SDK=ON` to use one
-without LLVM CPU support, or pass `-DKASHI_IREE_SDK_DIR=/path/to/iree-sdk` for
-an SDK built with LLVM CPU codegen.
+CMake builds the pinned IREE compiler from source by default. CI opts into
+the published SDKs, which also include LLVM CPU codegen. To use one locally,
+set `KASHI_USE_PUBLISHED_IREE_SDK=ON` in the environment or pass
+`-DKASHI_USE_PUBLISHED_IREE_SDK=ON` to CMake. To use a locally extracted SDK
+instead, pass `-DKASHI_IREE_SDK_DIR=/path/to/iree-sdk`.
 Published downloads are SHA-256 verified and cached in `~/.cache/kashi/iree-sdk`
 (or `$XDG_CACHE_HOME/kashi/iree-sdk`).
 For an editable reinstall, pass these CMake options through `CMAKE_ARGS`.
@@ -79,7 +79,8 @@ IREE's plugin manager. Rebuild the SDK when the IREE pin, toolchain, build flags
 or builtin registration contract changes, not for ordinary Kashi pass edits.
 
 The manual **IREE SDK archives** GitHub Actions workflow builds and verifies
-both Linux variants and uploads the archives and SHA-256 files as run artifacts.
+Linux x86-64 CPU, CUDA, and ROCm SDKs and the macOS arm64 CPU SDK. It uploads
+the archives and SHA-256 files as run artifacts.
 To publish, upload verified archives to the SDK bucket at
 `<IREE revision>/<SHA-256>/kashi-iree-sdk-<system>-<arch>-<backend>.tar.zst`,
 then update `cmake/iree-sdk.json`. When changing the IREE revision, also grant

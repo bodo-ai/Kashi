@@ -13,6 +13,7 @@ permissions:
 env:
   CMAKE_BUILD_PARALLEL_LEVEL: 4
   SCCACHE_GHA_ENABLED: "true"
+  KASHI_USE_PUBLISHED_IREE_SDK: "ON"
   KASHI_CI_BUILD_DIR: build/ci-editable
 
 jobs:
@@ -178,9 +179,6 @@ jobs:
           pixi-version: v0.84.2
           run-install: false
       - name: Install locked CUDA environment
-        env:
-          # This job exercises CUDA only; the pinned SDK has no LLVM CPU backend.
-          CMAKE_ARGS: -DKASHI_USE_PUBLISHED_IREE_SDK=ON
         run: pixi install --locked --platform linux-64-cuda
       - name: Python CUDA tests with coverage
         env:
@@ -249,7 +247,6 @@ jobs:
       - name: Install locked ROCm environment with the published IREE ROCm SDK
         env:
           KASHI_ENABLE_ROCM: '1'
-          CMAKE_ARGS: -DKASHI_USE_PUBLISHED_IREE_SDK=ON
         run: pixi install --locked --platform linux-64-rocm
       - name: Install the isolated FlyDSL wheel
         # FlyDSL and IREE both package a shared object with the same name and will conflict if loaded together. We built a version of flydsl

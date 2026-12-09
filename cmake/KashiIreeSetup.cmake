@@ -11,9 +11,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT "$ENV{KASHI_DISABLE_CUDA}" STREQUA
   set(KASHI_ENABLE_CUDA ON)
 endif()
 set(KASHI_IREE_SDK_DIR "$ENV{KASHI_IREE_SDK_DIR}" CACHE PATH "Extracted IREE SDK directory")
-# The pinned archives lack LLVM CPU, so the default must build from source
-# until the published SDKs can compile CPU graphs as well as their GPU target.
-option(KASHI_USE_PUBLISHED_IREE_SDK "Download the pinned IREE SDK instead of building from source" OFF)
+# CI opts in for all CMake entry points; developers can still build from source.
+option(KASHI_USE_PUBLISHED_IREE_SDK "Download the pinned IREE SDK instead of building from source"
+  "$ENV{KASHI_USE_PUBLISHED_IREE_SDK}")
 if(KASHI_USE_PUBLISHED_IREE_SDK AND NOT KASHI_IREE_SDK_DIR)
   include("${CMAKE_CURRENT_LIST_DIR}/KashiIreeSdk.cmake")
   kashi_fetch_iree_sdk(KASHI_IREE_SDK_DIR)
