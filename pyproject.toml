@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Python and MLIR compiler development skeleton"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["iree-base-compiler==3.14.0", "pyelftools>=0.33"]
+dependencies = ["iree-base-compiler>=3.14.0", "pyelftools>=0.33"]
 
 [tool.scikit-build]
 wheel.packages = ["python/src/kashi"]
@@ -65,8 +65,8 @@ mold = "*"
 
 [tool.pixi.pypi-dependencies]
 kashi = { path = ".", editable = true }
-iree-base-compiler = "==3.14.0"
-iree-base-runtime = "==3.14.0"
+iree-base-compiler = ">=3.14.0"
+iree-base-runtime = ">=3.14.0"
 tabulate = "*"
 
 [tool.pixi.tasks]
