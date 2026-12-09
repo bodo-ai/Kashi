@@ -260,8 +260,9 @@ Run hardware tests with a matching PyTorch build and `pytest -m cuda` or
 `pytest -m rocm`. The vLLM GPU fixtures select a visible device for either
 backend; individual tests may require a specific backend.
 
-To run CUDA tests on a simulated H100 without a GPU, start Docker with Buildx
-and run from the repository root:
+To run CUDA tests on a simulated H100 without a GPU, make sure Docker is running
+and the Buildx plugin is installed (`docker buildx version` to check), then run
+the following from the repository root:
 
 ```sh
 pixi run --locked --no-install test-pantheonsim -k 'sigmoid and not parity'
