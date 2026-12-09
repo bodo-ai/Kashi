@@ -2,6 +2,7 @@
 #include "kashi/iree_compiler.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -11,6 +12,7 @@
 #include <string_view>
 
 #ifdef __linux__
+#include <dlfcn.h>
 #include <signal.h>
 #endif
 
@@ -29,6 +31,13 @@ namespace {
 namespace fs = std::filesystem;
 using kashi::IreeBackend;
 
+std::string readBinaryFile(const fs::path &path) {
+  std::ifstream input(path, std::ios::binary);
+  REQUIRE(input.good());
+  return {std::istreambuf_iterator<char>(input),
+          std::istreambuf_iterator<char>()};
+}
+
 struct Artifacts {
   fs::path directory =
       fs::temp_directory_path() /
@@ -42,10 +51,7 @@ struct Artifacts {
   }
   /// Read an entire artifact, including binary VM bytecode.
   std::string read(const char *file) const {
-    std::ifstream input(directory / file, std::ios::binary);
-    REQUIRE(input.good());
-    return {std::istreambuf_iterator<char>(input),
-            std::istreambuf_iterator<char>()};
+    return readBinaryFile(directory / file);
   }
 };
 
@@ -119,6 +125,78 @@ makeCudaExecutable(mlir::MLIRContext &context,
       fb.getHeaderPrefixedBufferAttr(
           &context, iree_hal_cuda_ExecutableDef_file_identifier, 0));
   return module;
+}
+
+#ifdef __APPLE__
+constexpr auto cpuFormat = "system-dylib-fixture";
+constexpr auto cpuImageName = "kernel_0.dylib";
+#else
+constexpr auto cpuFormat = "system-elf-fixture";
+constexpr auto cpuImageName = "kernel_0.so";
+#endif
+
+struct CpuFixtureMode {
+  explicit CpuFixtureMode(const char *mode) {
+    if (const char *oldMode = std::getenv(variable)) {
+      previous = oldMode;
+    }
+    REQUIRE(setenv(variable, mode, 1) == 0);
+  }
+  CpuFixtureMode(const CpuFixtureMode &) = delete;
+  CpuFixtureMode &operator=(const CpuFixtureMode &) = delete;
+  ~CpuFixtureMode() {
+    if (previous) {
+      setenv(variable, previous->c_str(), 1);
+    } else {
+      unsetenv(variable);
+    }
+  }
+
+private:
+  static constexpr auto variable = "KASHI_TEST_CPU_MANIFEST_FIXTURE_MODE";
+  std::optional<std::string> previous;
+};
+
+mlir::DenseIntElementsAttr makeCpuByteArray(mlir::Builder &builder,
+                                            std::string_view bytes) {
+  auto type = mlir::RankedTensorType::get({static_cast<int64_t>(bytes.size())},
+                                          builder.getI8Type());
+  return mlir::cast<mlir::DenseIntElementsAttr>(
+      mlir::DenseElementsAttr::getFromRawBuffer(type,
+                                                {bytes.data(), bytes.size()}));
+}
+
+mlir::OwningOpRef<mlir::ModuleOp> makeCpuExecutable(mlir::MLIRContext &context,
+                                                    std::string_view bytes,
+                                                    bool duplicate = false) {
+  namespace HAL = mlir::iree_compiler::IREE::HAL;
+  context.loadDialect<HAL::HALDialect>();
+  mlir::OpBuilder builder(&context);
+  auto loc = builder.getUnknownLoc();
+  mlir::OwningOpRef<mlir::ModuleOp> module(mlir::ModuleOp::create(loc));
+  builder.setInsertionPointToStart(module->getBody());
+  auto executable = HAL::ExecutableOp::create(builder, loc, "linked");
+  builder.setInsertionPointToStart(&executable.getBlock());
+  auto data = makeCpuByteArray(builder, bytes);
+  auto format = builder.getStringAttr(cpuFormat);
+  HAL::ExecutableBinaryOp::create(builder, loc, "cpu", format, data);
+  if (duplicate) {
+    HAL::ExecutableBinaryOp::create(builder, loc, "cpu_duplicate", format,
+                                    data);
+  }
+  return module;
+}
+
+std::string cpuManifestFailure(mlir::ModuleOp module,
+                               const Artifacts &artifacts) {
+  std::string diagnostic;
+  mlir::ScopedDiagnosticHandler handler(
+      module.getContext(), [&](mlir::Diagnostic &d) { diagnostic = d.str(); });
+  REQUIRE(mlir::failed(kashi::writeCpuManifest(
+      module, artifacts.directory,
+      {{"original", "first", "fixture_dispatch_first"}})));
+  CHECK_FALSE(fs::exists(artifacts.directory / "kernel_manifest.json"));
+  return diagnostic;
 }
 
 } // namespace
@@ -268,36 +346,13 @@ TEST_CASE(
 }
 
 TEST_CASE("CPU manifest resolves both exports from a shared library") {
-  namespace HAL = mlir::iree_compiler::IREE::HAL;
-#ifdef __APPLE__
-  constexpr auto format = "system-dylib-fixture";
-  constexpr auto imageName = "kernel_0.dylib";
-#else
-  constexpr auto format = "system-elf-fixture";
-  constexpr auto imageName = "kernel_0.so";
-#endif
+  CpuFixtureMode mode("");
   Artifacts artifacts;
-  std::ifstream input(KASHI_CPU_MANIFEST_FIXTURE, std::ios::binary);
-  REQUIRE(input.good());
-  const std::string bytes{std::istreambuf_iterator<char>(input),
-                          std::istreambuf_iterator<char>()};
+  const auto bytes = readBinaryFile(KASHI_CPU_MANIFEST_FIXTURE);
   REQUIRE_FALSE(bytes.empty());
 
   mlir::MLIRContext context;
-  context.loadDialect<HAL::HALDialect>();
-  mlir::OpBuilder builder(&context);
-  auto loc = builder.getUnknownLoc();
-  mlir::OwningOpRef<mlir::ModuleOp> module(mlir::ModuleOp::create(loc));
-  builder.setInsertionPointToStart(module->getBody());
-  auto executable = HAL::ExecutableOp::create(builder, loc, "linked");
-  builder.setInsertionPointToStart(&executable.getBlock());
-  auto type = mlir::RankedTensorType::get({static_cast<int64_t>(bytes.size())},
-                                          builder.getI8Type());
-  auto data = mlir::DenseElementsAttr::getFromRawBuffer(
-      type, {bytes.data(), bytes.size()});
-  HAL::ExecutableBinaryOp::create(builder, loc, "cpu",
-                                  builder.getStringAttr(format),
-                                  mlir::cast<mlir::DenseIntElementsAttr>(data));
+  auto module = makeCpuExecutable(context, bytes);
 
   REQUIRE(mlir::succeeded(kashi::writeCpuManifest(
       *module, artifacts.directory,
@@ -317,10 +372,101 @@ TEST_CASE("CPU manifest resolves both exports from a shared library") {
   CHECK(second->getString("entry") == "fixture_dispatch_second");
   CHECK(first->getString("stable") == "fixture_dispatch_first");
   CHECK(second->getString("stable") == "fixture_dispatch_second");
-  CHECK(first->getString("file") == imageName);
-  CHECK(second->getString("file") == imageName);
-  CHECK(artifacts.read(imageName) == bytes);
+  CHECK(first->getString("file") == cpuImageName);
+  CHECK(second->getString("file") == cpuImageName);
+  CHECK(artifacts.read(cpuImageName) == bytes);
 }
+
+TEST_CASE("CPU manifest rejects malformed executable binaries") {
+  namespace HAL = mlir::iree_compiler::IREE::HAL;
+  Artifacts artifacts;
+  mlir::MLIRContext context;
+  auto module =
+      makeCpuExecutable(context, readBinaryFile(KASHI_CPU_MANIFEST_FIXTURE));
+  auto executable = *module->getOps<HAL::ExecutableOp>().begin();
+  auto binary = *executable.getOps<HAL::ExecutableBinaryOp>().begin();
+  mlir::Builder builder(&context);
+  auto expected = "expected a byte array for the CPU executable";
+
+  SECTION("unexpected executable format") {
+    binary.setFormatAttr(builder.getStringAttr("vmvx-bytecode-fb"));
+    expected = "expected a system LLVM CPU shared library";
+  }
+  SECTION("data is not dense integer elements") {
+    binary.setDataAttr(builder.getStringAttr("not an integer array"));
+  }
+  SECTION("data uses elements wider than a byte") {
+    binary.setDataAttr(builder.getI32TensorAttr({0, 1}));
+  }
+  SECTION("data is a splat instead of a byte array") {
+    auto type = mlir::RankedTensorType::get({4}, builder.getI8Type());
+    binary.setDataAttr(mlir::DenseElementsAttr::get(type, int8_t{7}));
+  }
+
+  CHECK(cpuManifestFailure(*module, artifacts) == expected);
+  CHECK_FALSE(fs::exists(artifacts.directory / cpuImageName));
+}
+
+TEST_CASE("CPU manifest reports shared library and output failures") {
+  Artifacts artifacts;
+  auto bytes = readBinaryFile(KASHI_CPU_MANIFEST_FIXTURE);
+  auto image = artifacts.directory / cpuImageName;
+  const char *mode = "";
+  std::string expected;
+  bool duplicate = false;
+  bool hasDetail = false;
+
+  SECTION("bytes are not a loadable shared library") {
+    bytes = "not a shared library";
+    expected = "cannot load CPU executable:";
+    hasDetail = true;
+  }
+  SECTION("the image destination cannot be opened") {
+    REQUIRE(fs::create_directory(image));
+    expected = "cannot open " + image.string() + ":";
+    hasDetail = true;
+  }
+  SECTION("the query advertises an unsupported ABI") {
+    mode = "unsupported-abi";
+    expected = "unsupported CPU executable library ABI";
+  }
+  SECTION("the export table lacks dispatch attributes") {
+    mode = "missing-attributes";
+    expected = "CPU executable has an invalid export table";
+  }
+  SECTION("a named export has no dispatch function") {
+    mode = "missing-dispatch";
+    expected = "CPU executable has an invalid export";
+  }
+  SECTION("two images serialize the same export") {
+    duplicate = true;
+    expected = "ambiguous serialized CPU export: fixture_dispatch_first";
+  }
+
+  CpuFixtureMode fixtureMode(mode);
+  mlir::MLIRContext context;
+  auto module = makeCpuExecutable(context, bytes, duplicate);
+  auto diagnostic = cpuManifestFailure(*module, artifacts);
+  if (hasDetail) {
+    CHECK_THAT(diagnostic, Catch::Matchers::StartsWith(expected));
+  } else {
+    CHECK(diagnostic == expected);
+  }
+}
+
+#ifdef __linux__
+TEST_CASE("CPU manifest rejects a library without an IREE query") {
+  // Find the host math library without assuming its installation path or name.
+  Dl_info info{};
+  REQUIRE(dladdr(dlsym(RTLD_DEFAULT, "cos"), &info) != 0);
+  const auto bytes = readBinaryFile(info.dli_fname);
+  Artifacts artifacts;
+  mlir::MLIRContext context;
+  auto module = makeCpuExecutable(context, bytes);
+  CHECK(cpuManifestFailure(*module, artifacts) ==
+        "CPU executable is missing its library query");
+}
+#endif
 
 #ifdef KASHI_TEST_LLVMCPU_CODEGEN
 TEST_CASE("LLVM CPU checkpoints materialize a linked manifest") {
