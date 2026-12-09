@@ -90,3 +90,30 @@ module {
         assert module.operation.verify()
         assert 'loc("fixture.py":7:3)' in text
         assert "0x040000000000803f000080bf00000040000000c0" in text.lower()
+
+
+def test_native_compiler_eliminates_identity_resize_on_cpu(tmp_path):
+    import iree.runtime as rt
+
+    assembly = """module {
+      func.func @main() -> !torch.vtensor<[4],f32> {
+        %x = torch.vtensor.literal(dense<[1.0, -2.0, 3.0, -4.0]> : tensor<4xf32>) : !torch.vtensor<[4],f32>
+        %four = torch.constant.int 4
+        %shape = torch.prim.ListConstruct %four : (!torch.int) -> !torch.list<int>
+        %view = torch.aten.view %x, %shape : !torch.vtensor<[4],f32>, !torch.list<int> -> !torch.vtensor<[4],f32>
+        %out = torch.aten.neg %view : !torch.vtensor<[4],f32> -> !torch.vtensor<[4],f32>
+        return %out : !torch.vtensor<[4],f32>
+      }
+    }"""
+    _native.compile_iree(assembly, str(tmp_path), target="vmvx")
+    for artifact in ("partitioned.mlir", "driver.mlir"):
+        assert "torch.aten.view" not in (tmp_path / artifact).read_text()
+
+    config = rt.Config("local-task")
+    module = rt.VmModule.copy_buffer(
+        config.vm_instance, (tmp_path / "module.vmfb").read_bytes()
+    )
+    actual = rt.load_vm_module(module, config=config)["segment_0"]()
+    torch.testing.assert_close(
+        torch.from_numpy(actual.to_host()), torch.tensor([-1.0, 2.0, -3.0, 4.0])
+    )

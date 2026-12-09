@@ -22,6 +22,7 @@ if(KASHI_TEST_SOURCES)
       iree::compiler::plugins::input::Torch::torch-mlir::TorchDialectIR
       MLIRFuncDialect
       MLIRParser
+      MLIRSparseTensorDialect
       iree::schemas::cuda_executable_def_c_fbs
       iree::schemas::executable_debug_info_c_fbs)
   endif()
