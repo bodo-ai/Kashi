@@ -3,12 +3,17 @@ name: Tests
 on:
   pull_request:
 
+concurrency:
+  group: tests-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 env:
   CMAKE_BUILD_PARALLEL_LEVEL: 4
   SCCACHE_GHA_ENABLED: "true"
+  KASHI_CI_BUILD_DIR: build/ci-editable
 
 jobs:
   lint:
@@ -34,10 +39,14 @@ jobs:
       - uses: prefix-dev/setup-pixi@v0.11.3
         with:
           pixi-version: v0.84.2
-          locked: true
-          cache-key: pixi-lint-${{ hashFiles('cmake/iree-sdk.json') }}-
+          run-install: false
+      - name: Install lint and build tools
+        run: >-
+          pixi install --locked --only ruff --only clang-tools --only clangxx
+          --only python --only cmake --only ninja --only catch2 --only nanobind
+          --only cxx-compiler --only mold --only sccache
       - name: Check Python and C++
-        run: pixi run --locked lint
+        run: pixi run --locked --no-install lint
 
   test-linux:
     name: Linux x86-64
@@ -53,22 +62,34 @@ jobs:
       - uses: prefix-dev/setup-pixi@v0.11.3
         with:
           pixi-version: v0.84.2
-          locked: true
-          environments: default cpp-coverage
-          cache-key: pixi-test-${{ hashFiles('cmake/iree-sdk.json') }}-
+          run-install: false
+      - name: Install Linux dependencies
+        run: pixi install --locked -e cpp-coverage --skip kashi
+      - name: Build and install instrumented editable package and native tests
+        env:
+          CMAKE_GENERATOR: Ninja
+          # Catch2 invokes the binary at build time to discover tests.
+          LLVM_PROFILE_FILE: ${{ runner.temp }}/kashi-discovery.profraw
+        run: |
+          pixi run --locked --no-install -e cpp-coverage bash -eu <<'SH'
+          python -m pip install -v --no-deps -e . \
+            -Cbuild-dir="$KASHI_CI_BUILD_DIR" -Ccmake.build-type=Release \
+            -Ccmake.define.KASHI_BUILD_TESTS=ON -Ccmake.define.KASHI_COVERAGE=ON \
+            -Ccmake.define.CMAKE_C_COMPILER=clang -Ccmake.define.CMAKE_CXX_COMPILER=clang++ \
+            -Ccmake.define.Catch2_DIR="$CONDA_PREFIX/lib/cmake/Catch2"
+          SH
       - name: Python tests with coverage
         env:
           # vLLM's Triton CPU sampler can SIGILL on Zen2 GitHub runners.
           # Interpret Triton while retaining the real vLLM parity tests.
           TRITON_INTERPRET: "1"
           COVERAGE_FILE: build/coverage/python.cpu
+          # The editable extension is instrumented, but native coverage is from CTest only.
+          LLVM_PROFILE_FILE: ${{ runner.temp }}/kashi-python-%m-%p.profraw
         # Show where an unusually slow test is blocked without aborting it.
-        run: pixi run --locked test-python --cov --cov-report= -vv -o faulthandler_timeout=1000
-      - name: Reclaim editable build space before native coverage
-        # Python coverage is complete; native coverage builds its own test binary.
-        run: rm -rf build/scikit
+        run: pixi run --locked --no-install -e cpp-coverage test-python --cov --cov-report= -vv -o faulthandler_timeout=1000
       - name: Native tests with coverage
-        run: pixi run --locked --no-install -e cpp-coverage coverage-cpp
+        run: pixi run --locked --no-install -e cpp-coverage coverage-cpp --reuse-build "$KASHI_CI_BUILD_DIR"
       - name: Upload Linux coverage data
         uses: actions/upload-artifact@v4
         with:
@@ -94,19 +115,26 @@ jobs:
         with:
           pixi-version: v0.84.2
           run-install: false
-      - name: Install macOS dependencies and editable package
+      - name: Install macOS dependencies
+        run: pixi install --locked --skip kashi
+      - name: Build and install editable package and native tests
         # Pixi resolves against the locked macOS 14 target. Pip uses the
         # runner's actual platform when installing our macOS 26 editable wheel.
+        env:
+          CMAKE_GENERATOR: Ninja
+          MACOSX_DEPLOYMENT_TARGET: '26.0'
         run: |
-          pixi install --locked --skip kashi
-          MACOSX_DEPLOYMENT_TARGET=26.0 CMAKE_ARGS=-DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
-            pixi run --locked --no-install python -m pip install --no-deps -e .
+          pixi run --locked --no-install bash -eu <<'SH'
+          python -m pip install -v --no-deps -e . \
+            -Cbuild-dir="$KASHI_CI_BUILD_DIR" -Ccmake.build-type=Release \
+            -Ccmake.define.KASHI_BUILD_TESTS=ON \
+            -Ccmake.define.CMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
+            -Ccmake.define.Catch2_DIR="$CONDA_PREFIX/lib/cmake/Catch2"
+          SH
       - name: Python tests
         run: pixi run --locked --no-install test-python
       - name: Native tests
-        env:
-          MACOSX_DEPLOYMENT_TARGET: '26.0'
-        run: pixi run --locked --no-install test-cpp
+        run: pixi run --locked --no-install test-cpp --reuse-build "$KASHI_CI_BUILD_DIR"
 
   pantheonsim-cuda:
     name: PantheonSim CUDA (H100)

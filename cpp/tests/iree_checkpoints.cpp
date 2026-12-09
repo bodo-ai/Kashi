@@ -267,6 +267,75 @@ TEST_CASE(
   }
 }
 
+TEST_CASE("CPU manifest resolves both exports from a shared library") {
+  namespace HAL = mlir::iree_compiler::IREE::HAL;
+#ifdef __APPLE__
+  constexpr auto format = "system-dylib-fixture";
+  constexpr auto imageName = "kernel_0.dylib";
+#else
+  constexpr auto format = "system-elf-fixture";
+  constexpr auto imageName = "kernel_0.so";
+#endif
+  Artifacts artifacts;
+  std::ifstream input(KASHI_CPU_MANIFEST_FIXTURE, std::ios::binary);
+  REQUIRE(input.good());
+  const std::string bytes{std::istreambuf_iterator<char>(input),
+                          std::istreambuf_iterator<char>()};
+  REQUIRE_FALSE(bytes.empty());
+
+  mlir::MLIRContext context;
+  context.loadDialect<HAL::HALDialect>();
+  mlir::OpBuilder builder(&context);
+  auto loc = builder.getUnknownLoc();
+  mlir::OwningOpRef<mlir::ModuleOp> module(mlir::ModuleOp::create(loc));
+  builder.setInsertionPointToStart(module->getBody());
+  auto executable = HAL::ExecutableOp::create(builder, loc, "linked");
+  builder.setInsertionPointToStart(&executable.getBlock());
+  auto type = mlir::RankedTensorType::get({static_cast<int64_t>(bytes.size())},
+                                          builder.getI8Type());
+  auto data = mlir::DenseElementsAttr::getFromRawBuffer(
+      type, {bytes.data(), bytes.size()});
+  HAL::ExecutableBinaryOp::create(builder, loc, "cpu",
+                                  builder.getStringAttr(format),
+                                  mlir::cast<mlir::DenseIntElementsAttr>(data));
+
+  REQUIRE(mlir::succeeded(kashi::writeCpuManifest(
+      *module, artifacts.directory,
+      {{"original", "second", "fixture_dispatch_second"},
+       {"original", "first", "fixture_dispatch_first"}})));
+  auto json = llvm::json::parse(artifacts.read("kernel_manifest.json"));
+  REQUIRE(static_cast<bool>(json));
+  const auto *root = json->getAsObject();
+  REQUIRE(root);
+  const auto *exports = root->getObject("original");
+  REQUIRE(exports);
+  const auto *first = exports->getObject("first");
+  const auto *second = exports->getObject("second");
+  REQUIRE(first);
+  REQUIRE(second);
+  CHECK(first->getString("entry") == "fixture_dispatch_first");
+  CHECK(second->getString("entry") == "fixture_dispatch_second");
+  CHECK(first->getString("stable") == "fixture_dispatch_first");
+  CHECK(second->getString("stable") == "fixture_dispatch_second");
+  CHECK(first->getString("file") == imageName);
+  CHECK(second->getString("file") == imageName);
+  CHECK(artifacts.read(imageName) == bytes);
+}
+
+#ifdef KASHI_TEST_LLVMCPU_CODEGEN
+TEST_CASE("LLVM CPU checkpoints materialize a linked manifest") {
+  Artifacts artifacts;
+  kashi::compileIree(fixture, {artifacts.directory, IreeBackend::LLVMCPU, {}});
+  CHECK(artifacts.read("flow.mlir").find("flow.dispatch") != std::string::npos);
+  CHECK_FALSE(artifacts.read("module.vmfb").empty());
+  auto json = llvm::json::parse(artifacts.read("kernel_manifest.json"));
+  REQUIRE(static_cast<bool>(json));
+  const auto *manifest = json->getAsObject();
+  REQUIRE(manifest);
+  CHECK_FALSE(manifest->empty());
+}
+#endif
+
 TEST_CASE("CUDA manifest resolves entries in the selected serialized image") {
   constexpr auto entry = ".visible .entry/* split */\n kernel() { ret; }\n";
   struct Scenario {
