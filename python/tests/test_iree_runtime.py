@@ -528,6 +528,34 @@ def test_cpu_runtime_rejects_unsupported_arguments(cpu_device):
         iree_runtime._import_argument({"scale": 0.5}, cpu_device, [])
 
 
+@pytest.mark.parametrize(
+    ("offset", "aligned"),
+    [(0, True), (16, True), (1, False), (4, False), (15, False)],
+    ids=["base", "64-bytes-in", "4-bytes-in", "16-bytes-in", "60-bytes-in"],
+)
+def test_cpu_runtime_import_requires_aligned_storage(cpu_device, offset, aligned):
+    """A misaligned view must raise: IREE's CPU kernels would crash on it.
+
+    Generated kernels assume 64-byte aligned bindings and use aligned vector
+    loads, so importing a view that starts mid-allocation at a smaller
+    alignment faults (SIGSEGV) inside the kernel instead of reporting an error.
+    """
+    base = torch.arange(128, dtype=torch.float32)
+    # Slicing is a contiguous view: data_ptr moves by offset * 4 bytes, no copy.
+    source = base[offset : offset + 32]
+    assert (source.data_ptr() % 64 == 0) == aligned
+
+    imports = []
+    if not aligned:
+        with pytest.raises(NotImplementedError, match="64-byte aligned"):
+            iree_runtime._import_argument(source, cpu_device, imports)
+        return
+    view = iree_runtime._import_argument(source, cpu_device, imports)
+    np.testing.assert_array_equal(
+        view.map().asarray(view.shape, np.dtype(np.float32)), source.numpy()
+    )
+
+
 def _export_cpu_result(value, device, type_text):
     (result,) = iree_runtime._export_results(
         (value,), device, "cpu", None, (type_text,), (None,), ()

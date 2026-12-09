@@ -76,6 +76,10 @@ _HAL_RESULT_DTYPES.update(
     }
 )
 
+# Alignment that generated CPU dispatches declare for their bindings
+# (stream.alignment = 64); host memory imported into IREE must satisfy it.
+_HOST_IMPORT_ALIGNMENT = 64
+
 
 def _result_dtype(type_text: str):
     """Extract a Torch tensor dtype; refuse incomplete or unsupported metadata."""
@@ -364,6 +368,18 @@ def _import_argument(value, device, imports):
                 raise NotImplementedError(
                     f"Unsupported IREE input dtype: {value.dtype}"
                 ) from error
+            # Generated CPU kernels assume aligned bindings and use aligned
+            # vector loads, so a misaligned pointer faults (SIGSEGV) inside the
+            # kernel instead of raising. `.contiguous()` returns a sliced view
+            # unchanged, so check the pointer that is actually imported.
+            misalignment = packed.data_ptr() % _HOST_IMPORT_ALIGNMENT
+            if misalignment:
+                raise NotImplementedError(
+                    f"IREE CPU execution requires {_HOST_IMPORT_ALIGNMENT}-byte "
+                    f"aligned tensor storage, but this tensor starts "
+                    f"{misalignment} bytes past an aligned address; "
+                    "pass a .clone() of it instead"
+                )
             # Keep the Python buffer and HAL wrapper alive: the local allocator
             # borrows the PyTorch allocation and does not own it.
             data = packed.reshape(-1).view(torch.uint8).numpy()

@@ -113,6 +113,26 @@ def test_cpu_runtime_accepts_noncontiguous_input(tmp_path, monkeypatch):
     torch.testing.assert_close(actual, model(x))
 
 
+def test_cpu_runtime_runs_aligned_slice(tmp_path, monkeypatch):
+    """A view that starts mid-allocation still runs when its address is aligned."""
+    from kashi.iree_backend import compile_iree_fx
+
+    monkeypatch.setenv("KASHI_IREE_EXECUTION", "iree")
+    torch._dynamo.reset()
+
+    def backend(gm, example_inputs):
+        return compile_iree_fx(gm, output_dir=tmp_path).graph.forward
+
+    def model(x):
+        return torch.ops.aten.relu.default(x)
+
+    # Skipping 16 floats (64 bytes) keeps the view's address 64-byte aligned.
+    x = torch.linspace(-2, 2, 4096 + 16)[16:]
+    assert x.data_ptr() % 64 == 0
+    actual = torch.compile(model, backend=backend, fullgraph=True)(x)
+    torch.testing.assert_close(actual, model(x))
+
+
 def test_cpu_runtime_output_survives_compilation_teardown(tmp_path, monkeypatch):
     """Copied results remain usable after the VM and its device are released."""
     from kashi.iree_backend import compile_iree_fx
