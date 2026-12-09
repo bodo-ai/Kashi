@@ -36,10 +36,10 @@ extend-select = ["I"]
 channels = ["conda-forge"]
 requires-pixi = ">=0.84.2"
 platforms = [
-  { name = "linux-64-cuda", platform = "linux-64", cuda = { driver = "13.0", arch = "7.5" }, glibc = "2.39" },
-  { name = "linux-64-rocm", platform = "linux-64", amdgpu = true, glibc = "2.39" },
-  { name = "linux-64-cpu", platform = "linux-64", glibc = "2.39" },
-  { name = "osx-arm64-cpu", platform = "osx-arm64", macos = "14.0" },
+  { name = "linux-64-cuda", subdir = "linux-64", cuda = { driver = "13.0", arch = "7.5" }, glibc = "2.39" },
+  { name = "linux-64-rocm", subdir = "linux-64", amdgpu = true, glibc = "2.39" },
+  { name = "linux-64-cpu", subdir = "linux-64", glibc = "2.39" },
+  { name = "osx-arm64-cpu", subdir = "osx-arm64", macos = "14.0" },
 ]
 
 [tool.pixi.dependencies]
