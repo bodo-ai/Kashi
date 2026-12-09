@@ -1,5 +1,3 @@
-#include "redundant_resize.h"
-
 #include "iree/compiler/Dialect/Flow/IR/FlowOps.h"
 #include "iree/compiler/Dialect/HAL/IR/HALOps.h"
 #include "iree/compiler/Dialect/VM/IR/VMOps.h"
@@ -194,7 +192,6 @@ struct KashiSession : PluginSession<KashiSession> {
   /// Register the production passes and the implementation-owned test passes.
   static void registerPasses() {
     PassRegistration<VerifySegments>();
-    registerPass(kashi::createRedundantResizePass);
     PassRegistration<ProbeTorch>();
     PassRegistration<ProbeFlow>();
     PassRegistration<CollideFlowFunctions>();

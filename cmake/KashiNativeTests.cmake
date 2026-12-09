@@ -7,6 +7,8 @@ file(GLOB_RECURSE KASHI_TEST_SOURCES CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/*.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/*.cc"
   "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/*.cxx")
+# The diagnostic build deliberately does not link the resize pass factory.
+list(FILTER KASHI_TEST_SOURCES EXCLUDE REGEX "/redundant_resize[.]cpp$")
 if(KASHI_TEST_SOURCES)
   add_executable(kashi_native_tests ${KASHI_TEST_SOURCES})
   if(KASHI_IREE_SDK_DIR)
