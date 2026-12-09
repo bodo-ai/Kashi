@@ -8,7 +8,7 @@ class Pass;
 }
 
 namespace kashi {
-/// Create the native pass that eliminates proven redundant Torch resizes.
+/// Create the native pass that eliminates redundant Torch resizes.
 std::unique_ptr<mlir::Pass> createRedundantResizePass();
 } // namespace kashi
 

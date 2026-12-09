@@ -45,7 +45,9 @@ bool isResize(Operation *op) {
   return op && isa<AtenReshapeOp, AtenViewOp>(op);
 }
 
-/// Recognize tensor producers that guarantee canonical strides.
+/// Recognize producers of standard row-major strides: the last axis has
+/// stride 1, and each preceding stride multiplies the next stride by the
+/// next axis's size (using 1 for a zero size).
 bool hasCanonicalLayout(Value input) {
   if (input.getDefiningOp<ValueTensorLiteralOp>()) {
     return true;
@@ -58,7 +60,10 @@ bool hasCanonicalLayout(Value input) {
          constantInt(clone.getMemoryFormat()) == contiguousFormat;
 }
 
-/// Prove that each requested extent matches the corresponding input extent.
+/// Require one shape operand per input axis. Each must be a constant equal
+/// to the input type's known size or an aten.size.int query of that same
+/// input and axis (including its equivalent negative axis). An unknown
+/// size in the type alone is not evidence of equality.
 bool matchesInputShape(ValueRange dims, Value input, ArrayRef<int64_t> sizes) {
   return dims.size() == sizes.size() &&
          llvm::all_of(llvm::enumerate(dims), [&](auto indexed) {
@@ -119,7 +124,7 @@ bool isFullSlice(AtenSliceTensorOp slice, ValueTensorType type) {
                   rank);
 }
 
-/// Replace a proven identity operation with its first operand.
+/// Replace an identity operation with its first operand.
 void forwardInput(Operation *op) {
   op->getResult(0).replaceAllUsesWith(op->getOperand(0));
   op->erase();
@@ -247,7 +252,7 @@ struct EliminateRedundantResize final
     return escaped;
   }
 
-  /// Apply proven rewrites while retaining live intermediates.
+  /// Fold identities and collapse chains while keeping live intermediates.
   static void rewriteResizes(Block &body) {
     const auto observed = findObservedAliases(body);
     const auto escaped = findEscapes(body);
