@@ -120,6 +120,9 @@ def _cpu_image(
             _alignment(attrs.group(1) if attrs else "", r"stream\.alignment", export)
         )
 
+    # Dispatch pointers and export attributes below point into the loaded
+    # image, so the CDLL is returned with them. ctypes never dlcloses, so the
+    # code stays mapped even after the artifact directory is deleted.
     try:
         library = ctypes.CDLL(str(path.resolve()))
         query = library.iree_hal_executable_library_query
@@ -127,6 +130,11 @@ def _cpu_image(
         raise RuntimeError(f"Cannot load IREE CPU library {path}: {error}") from error
     query.argtypes = [ctypes.c_uint32, ctypes.POINTER(_Environment)]
     query.restype = ctypes.POINTER(ctypes.POINTER(_Header))
+    # Pass an all-zero environment: no imports, specialization constants, or
+    # CPU-feature data. The header documents zeroed processor data as the
+    # "unavailable" value, and imports/constants are rejected below. 6 is
+    # IREE_HAL_EXECUTABLE_LIBRARY_VERSION_0_6; the query returns NULL for a
+    # library that needs a newer ABI.
     environment = _Environment()
     result = query(6, ctypes.byref(environment))
     if not result or not result[0]:
@@ -137,6 +145,9 @@ def _cpu_image(
             export,
             f"CPU library version/features/sanitizer {header.version}/{header.features}/{header.sanitizer}",
         )
+    # The query returns the address of the `header` member, which is the first
+    # member of iree_hal_executable_library_v0_t, so the same pointer also
+    # addresses the imports and exports tables that follow it.
     table = ctypes.cast(result, ctypes.POINTER(_Library)).contents
     if table.imports.count or table.constant_count:
         _unsupported(export, "CPU library imports or specialization constants")
@@ -154,6 +165,10 @@ def _cpu_image(
         raise RuntimeError(f"IREE CPU export {symbol} has a null function pointer")
     if attrs.constant_count != constant_count or attrs.binding_count != binding_count:
         _unsupported(export, "CPU library binding or constant count mismatch")
+    # IREE_HAL_EXECUTABLE_MAX_{BINDING,CONSTANT}_COUNT are both 64. Flag bits
+    # 0 (SEQUENTIAL) and 1 (WORKGROUP_SIZE_DYNAMIC) are scheduling hints that
+    # this serial launcher satisfies by always running the declared static
+    # workgroup size; any other flag or a nonzero reserved word is unknown.
     if (
         binding_count > 64
         or constant_count > 64
@@ -169,6 +184,8 @@ def _cpu_image(
 def _launch_cpu(image, symbol, shared, grid, block, bindings, constants, export):
     """Invoke every workgroup inline; arrays and scratch remain live until return."""
     _library, environment, dispatch, attrs = image
+    # The dispatch state stores workgroup counts and sizes as u32 for x/y but
+    # only u16 for z; reject launches that would silently truncate.
     if (
         grid[2] > 0xFFFF
         or block[0] > 0xFFFFFFFF
@@ -177,6 +194,8 @@ def _launch_cpu(image, symbol, shared, grid, block, bindings, constants, export)
         or any(x <= 0 for x in block)
     ):
         _unsupported(export, f"CPU workgroup dimensions {grid}, {block}")
+    # A zero attribute means the compiler left that dimension unspecified, so
+    # the launcher's size is used; a nonzero one must match exactly.
     declared = (attrs.workgroup_size_x, attrs.workgroup_size_y, attrs.workgroup_size_z)
     if any(size and size != actual for size, actual in zip(declared, block)):
         _unsupported(export, f"CPU library workgroup size {declared} != {block}")
@@ -192,6 +211,10 @@ def _launch_cpu(image, symbol, shared, grid, block, bindings, constants, export)
     lengths = (ctypes.c_size_t * len(bindings))(
         *(tensor.numel() * tensor.element_size() for tensor in bindings)
     )
+    # Positional order follows _DispatchState._fields_: workgroup size (x, y,
+    # z), constant count, workgroup count (x, y, z), max_concurrency (1:
+    # workgroups run serially), binding count, then the constant, pointer, and
+    # length arrays.
     state = _DispatchState(
         *block,
         len(constants),
@@ -209,6 +232,8 @@ def _launch_cpu(image, symbol, shared, grid, block, bindings, constants, export)
         (ctypes.addressof(scratch) + 4095) & ~4095 if scratch is not None else None
     )
     workgroup = _WorkgroupState(local_memory=scratch_ptr, local_memory_size=local_size)
+    # Run every workgroup serially on the calling thread, reusing one
+    # workgroup-state struct and updating only its ids.
     for z in range(grid[2]):
         workgroup.workgroup_id_z = z
         for y in range(grid[1]):

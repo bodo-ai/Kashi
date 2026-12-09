@@ -273,7 +273,10 @@ def compile_iree_fx(
     except (ValueError, NotImplementedError) as error:
         # A driver-only graph need not have a unique device.
         target_error = error
-    # Explicit GPU targets support cross-compilation of CPU-backed examples.
+    # Compile for the host CPU when the graph's tensors live there, or, with no
+    # device information (a driver-only graph), on PyTorch builds that have no
+    # CUDA/ROCm. An explicit GPU target always selects that GPU backend, which
+    # supports cross-compiling CPU-backed examples.
     cpu = (
         cuda_target is None
         and rocm_target is None
@@ -286,6 +289,8 @@ def compile_iree_fx(
         rocm_target is not None or (cuda_target is None and bool(torch.version.hip))
     )
     native_mode = "native" if cpu else "hip" if rocm else "cuda"
+    # Only the spelling was validated earlier: which modes are valid depends on
+    # the backend chosen above.
     mode = mode or native_mode
     if mode not in (native_mode, "iree"):
         raise ValueError(
@@ -333,6 +338,8 @@ def compile_iree_fx(
         graph = rebuild_fx(driver, imported.out_spec, segment_handlers={})
         return IreeCompilation(graph, artifact_dir, None, (), None, None, mode, None)
 
+    # Scalar-only segments have no tensor to reveal their device, so CPU graphs
+    # need an explicit "cpu" hint.
     device = _source_device(gm, partition_device) or ("cpu" if cpu else None)
     flow_ir = artifact_dir / "flow.mlir"
     vmfb_path = artifact_dir / "module.vmfb"

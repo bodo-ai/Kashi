@@ -44,6 +44,8 @@ _TENSOR_DTYPES = {
     "f64": torch.float64,
 }
 
+# Torch to HAL element types for importing host tensors; the inverse decodes
+# results whose Torch type text names no dtype (for example list elements).
 _HAL_DTYPES = {
     torch.bool: rt.HalElementType.BOOL_8,
     torch.int8: rt.HalElementType.SINT_8,
@@ -62,6 +64,9 @@ _HAL_DTYPES = {
 _HAL_RESULT_DTYPES = {
     element_type: dtype for dtype, element_type in _HAL_DTYPES.items()
 }
+# IREE reports signless integer results as INT_*, which decode as signed Torch
+# types. Unsigned dtypes are restored only from an explicit Torch result type
+# (see _result_dtype), never from a bare HAL view.
 _HAL_RESULT_DTYPES.update(
     {
         rt.HalElementType.INT_8: torch.int8,
@@ -157,6 +162,7 @@ class _RuntimeModule:
         with self._lock:
             if index in self._instances:
                 return self._instances[index]
+            # The local-task driver has one host device, so no UUID matching.
             if index == "cpu":
                 device = rt.get_driver("local-task").create_default_device()
                 config = rt.Config(device=device)
@@ -234,6 +240,8 @@ class _RuntimeModule:
             raise RuntimeError(
                 f"IREE segment received tensors on multiple devices: {devices}"
             )
+        # Tensor devices decide; a hint may only confirm them, and covers
+        # segments whose arguments are all scalars.
         if devices:
             index = next(iter(devices))
             if self.device is not None and (index == "cpu") != (
@@ -416,6 +424,7 @@ def _pool_result(value, dtype, boolean, pooled):
     if isinstance(value, (tuple, list)):
         return type(value)(_pool_result(item, dtype, boolean, pooled) for item in value)
     if isinstance(value, (int, float, bool)) or value is None:
+        # VM integer results arrive as Python ints; restore bools for Torch bool types.
         return bool(value) if boolean and value is not None else value
     raise TypeError(f"Unsupported IREE result: {type(value).__name__}")
 
@@ -487,6 +496,8 @@ def _export_results(
             return type(value)(replace(item) for item in value)
         return value
 
+    # Resolve aliases only after pooled tensors exist, so an aliased output
+    # returns the very same tensor object as the output it refers to.
     resolved = []
     for value, alias in zip(converted, output_aliases, strict=True):
         if alias is not None and alias[0] == "input":

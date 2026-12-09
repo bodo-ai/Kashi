@@ -405,6 +405,8 @@ def _grid(count_args, body, maps, workload, export):
         if match:
             dest, op, lhs, rhs = match.groups()
             a, b = values[lhs], values[rhs]
+            # Unsigned division rejects non-positive divisors; signed division
+            # is only undefined at zero, so negative divisors are legal.
             if op in ("divui", "ceildivui") and b <= 0 or op == "divsi" and b == 0:
                 _unsupported(export, f"workgroup divisor {b}")
             # Evaluate only the selected operation: unrelated division may have
@@ -427,6 +429,9 @@ def _grid(count_args, body, maps, workload, export):
             else:
                 values[dest] = max(a, b)
             continue
+        # `index` is pointer-width in IREE: unsigned predicates compare the
+        # two's-complement bit patterns of the Python ints, signed ones compare
+        # them as-is. The resulting bool feeds `arith.select` below.
         match = re.fullmatch(
             rf"({_SSA})\s*=\s*arith\.cmpi\s+(eq|ne|slt|sle|sgt|sge|ult|ule|ugt|uge),\s*({_SSA})\s*,\s*({_SSA})\s*:\s*index",
             line,
@@ -536,6 +541,7 @@ def _metadata(directory, executable, export, *, image_loader=None, backend=None)
     count_args, end = _balanced(target, match.end() - 1, "(", ")")
     start = target.find("{", end)
     count_body, end = _balanced(target, start, "{", "}")
+    # GPU exports always carry launch attributes; CPU exports may omit them.
     attr_match = re.match(r"\s*<([^>]+)>", target[end:])
     if not attr_match and backend != "CPU":
         _unsupported(export, "missing workgroup launch attributes")
@@ -782,6 +788,8 @@ def _create_kernel(executable, export, metadata, launch, backend, module):
         if len(flow_args) < len(args):
             _unsupported(export, "flow argument count")
         tensors = [arg for arg in args if isinstance(arg, torch.Tensor)]
+        # A CPU export with only scalar arguments has no tensor to infer its
+        # device from; a GPU export needs a tensor to pick the CUDA device.
         if not tensors and backend == "cpu":
             device = torch.device("cpu")
         elif not tensors or tensors[0].device.type != (
