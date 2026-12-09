@@ -2,8 +2,10 @@ if(TARGET KashiIree::plugin)
   # The packaged IREE plugin manager calls Kashi's builtin registration symbol.
   # Link the consumer's object directly to resolve it regardless of archive order.
   add_library(kashi_iree_plugin OBJECT "${CMAKE_CURRENT_LIST_DIR}/registration.cpp")
-  if(NOT KASHI_DIAG_OMIT_RESIZE)
-    target_sources(kashi_iree_plugin PRIVATE "${CMAKE_CURRENT_LIST_DIR}/redundant_resize.cpp")
+  target_sources(kashi_iree_plugin PRIVATE "${CMAKE_CURRENT_LIST_DIR}/redundant_resize.cpp")
+  if(APPLE AND KASHI_DIAG_RESIZE_RTTI)
+    set_property(SOURCE "${CMAKE_CURRENT_LIST_DIR}/redundant_resize.cpp"
+      APPEND PROPERTY COMPILE_OPTIONS -frtti)
   endif()
   set_target_properties(kashi_iree_plugin PROPERTIES POSITION_INDEPENDENT_CODE ON)
   target_compile_features(kashi_iree_plugin PRIVATE cxx_std_17)

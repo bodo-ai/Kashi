@@ -86,7 +86,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        omit-resize: ['OFF', 'ON']
+        resize-rtti: ['OFF', 'ON']
     steps:
       - uses: actions/checkout@v6
         with:
@@ -105,7 +105,7 @@ jobs:
           pixi install --locked --skip kashi
           mkdir -p "$RUNNER_TEMP/link-diagnostics"
           MACOSX_DEPLOYMENT_TARGET=26.0 \
-            CMAKE_ARGS="-DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 -DKASHI_DIAG_OMIT_RESIZE=${{ matrix.omit-resize }} -DKASHI_DIAG_LINK_MAP=$RUNNER_TEMP/link-diagnostics/native.map" \
+            CMAKE_ARGS="-DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 -DKASHI_DIAG_RESIZE_RTTI=${{ matrix.resize-rtti }} -DKASHI_DIAG_LINK_MAP=$RUNNER_TEMP/link-diagnostics/native.map -DCMAKE_EXPORT_COMPILE_COMMANDS=ON" \
             pixi run --locked --no-install python -m pip install --no-deps -e .
       - name: Record native exception symbols
         run: |
@@ -114,6 +114,8 @@ jobs:
           nm -m "$native" > "$RUNNER_TEMP/link-diagnostics/symbols.txt"
           xcodebuild -version > "$RUNNER_TEMP/link-diagnostics/toolchain.txt"
           clang++ --version >> "$RUNNER_TEMP/link-diagnostics/toolchain.txt"
+          find build -name compile_commands.json -exec grep '"command".*redundant_resize.cpp' {} + > "$RUNNER_TEMP/link-diagnostics/resize-compile.txt"
+          test -s "$RUNNER_TEMP/link-diagnostics/resize-compile.txt"
       - name: Probe native exception translation
         run: >-
           pixi run --locked --no-install python -m pytest -q
@@ -123,7 +125,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: macos-link-map-omit-${{ matrix.omit-resize }}
+          name: macos-link-map-rtti-${{ matrix.resize-rtti }}
           path: ${{ runner.temp }}/link-diagnostics
           if-no-files-found: error
 
