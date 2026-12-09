@@ -83,6 +83,10 @@ jobs:
   test-macos:
     name: macOS Apple silicon
     runs-on: macos-26
+    strategy:
+      fail-fast: false
+      matrix:
+        omit-resize: ['OFF', 'ON']
     steps:
       - uses: actions/checkout@v6
         with:
@@ -99,13 +103,29 @@ jobs:
         # runner's actual platform when installing our macOS 26 editable wheel.
         run: |
           pixi install --locked --skip kashi
-          MACOSX_DEPLOYMENT_TARGET=26.0 CMAKE_ARGS=-DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
+          mkdir -p "$RUNNER_TEMP/link-diagnostics"
+          MACOSX_DEPLOYMENT_TARGET=26.0 \
+            CMAKE_ARGS="-DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 -DKASHI_DIAG_OMIT_RESIZE=${{ matrix.omit-resize }} -DKASHI_DIAG_LINK_MAP=$RUNNER_TEMP/link-diagnostics/native.map" \
             pixi run --locked --no-install python -m pip install --no-deps -e .
+      - name: Record native exception symbols
+        run: |
+          native=$(pixi run --locked --no-install python -c 'from kashi import _native; print(_native.__file__)')
+          otool -L "$native" > "$RUNNER_TEMP/link-diagnostics/dependencies.txt"
+          nm -m "$native" > "$RUNNER_TEMP/link-diagnostics/symbols.txt"
+          xcodebuild -version > "$RUNNER_TEMP/link-diagnostics/toolchain.txt"
+          clang++ --version >> "$RUNNER_TEMP/link-diagnostics/toolchain.txt"
       - name: Probe native exception translation
         run: >-
           pixi run --locked --no-install python -m pytest -q
           python/tests/test_embedded_iree.py::test_parse_error_does_not_poison_next_invocation
           python/tests/test_iree_backend.py::test_nonempty_graph_reports_missing_cuda_target
+      - name: Upload linker diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-link-map-omit-${{ matrix.omit-resize }}
+          path: ${{ runner.temp }}/link-diagnostics
+          if-no-files-found: error
 
   pantheonsim-cuda:
     name: PantheonSim CUDA (H100)
