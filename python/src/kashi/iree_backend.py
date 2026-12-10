@@ -220,6 +220,36 @@ def _preserve_segment_results(handlers, functions):
     }
 
 
+@torch.fx.node.has_side_effect
+def _check_input_shapes(inputs, groups):
+    for group in groups:
+        reference = group[0][0]
+        leading = None
+        for index, tail in group:
+            shape = inputs[index].shape
+            if len(shape) != len(tail) + 1 or tuple(shape[1:]) != tail:
+                raise ValueError(
+                    f"Input {index} must have shape (*, {tail}); got {tuple(shape)}"
+                )
+            if leading is None:
+                leading = shape[0]
+            elif shape[0] != leading:
+                raise ValueError(
+                    f"Input {index} axis 0 is {shape[0]}; "
+                    f"input {reference} axis 0 is {leading}"
+                )
+
+
+def _guard_shape_contract(graph, groups):
+    """Check imported shape assumptions before executing any compiled work."""
+    if not groups:
+        return
+    inputs = tuple(graph.graph.find_nodes(op="placeholder"))
+    with graph.graph.inserting_after(inputs[-1]):
+        graph.graph.call_function(_check_input_shapes, (inputs, groups))
+    graph.recompile()
+
+
 def compile_iree_fx(
     gm: torch.fx.GraphModule,
     *,
@@ -229,6 +259,9 @@ def compile_iree_fx(
     decompose_custom_ops: bool = False,
 ) -> IreeCompilation:
     """Compile an FX graph to GPU kernels and reconstruct an executable FX graph.
+
+    The executable checks the traced input shape relationships supplied to
+    symbolic resize analysis and raises ``ValueError`` on a mismatch.
 
     Args:
         gm: Graph with Dynamo/FakeTensor metadata suitable for ``import_fx``.
@@ -259,7 +292,10 @@ def compile_iree_fx(
             f"KASHI_IREE_EXECUTION must be {native_mode!r} or 'iree', got {mode!r}"
         )
     imported = _import_fx(
-        gm, decompose_custom_ops=decompose_custom_ops, promote_iree_sigmoid=True
+        gm,
+        decompose_custom_ops=decompose_custom_ops,
+        promote_iree_sigmoid=True,
+        bind_reshape_shapes=True,
     )
     if not imported.module.operation.verify():
         raise RuntimeError(
@@ -310,6 +346,7 @@ def compile_iree_fx(
     functions = _segment_functions(partitioned)
     if not functions:
         graph = rebuild_fx(driver, imported.out_spec, segment_handlers={})
+        _guard_shape_contract(graph, imported.shape_guards)
         return IreeCompilation(graph, artifact_dir, None, (), None, None, mode, None)
 
     device = _source_device(gm, partition_device)
@@ -345,6 +382,7 @@ def compile_iree_fx(
 
         handlers = runtime_segment_handlers(vmfb_path, partitioned, device=device)
     graph = rebuild_fx(driver, imported.out_spec, segment_handlers=handlers)
+    _guard_shape_contract(graph, imported.shape_guards)
     if mode == native_mode:
         _annotate_kernel_metadata(
             graph, artifact_dir, manifest, kind="hsaco" if rocm else "ptx"

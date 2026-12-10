@@ -235,6 +235,38 @@ def test_import_fx_records_out_spec(output):
 # --- Symbolic sizes, custom operators and opaque inputs. --------------------
 
 
+@pytest.mark.parametrize("dynamic", [True, False], ids=["symbolic", "static"])
+def test_import_fx_binds_dynamic_allocation_and_clone(dynamic):
+    from kashi.importer import _import_fx
+
+    class Model(torch.nn.Module):
+        def forward(self, x):
+            source = torch.zeros((x.size(0), 8))
+            return source, source.clone(memory_format=torch.contiguous_format)
+
+    graph = torch.export.export(
+        Model(),
+        (torch.zeros(3),),
+        dynamic_shapes=({0: torch.export.Dim("n")},) if dynamic else None,
+    ).graph_module
+    module = _import_fx(graph, bind_reshape_shapes=True).module
+    assert module.operation.verify()
+    (function,) = module.body.operations
+    operations = list(function.regions[0].blocks[0].operations)
+    bindings = [
+        op for op in operations if op.operation.name == "torch.bind_symbolic_shape"
+    ]
+    if dynamic:
+        source, clone = bindings
+        assert [source.operands[0], clone.operands[0]] == list(operations[-1].operands)
+        assert source.operands[1] == clone.operands[1]
+        shape = source.attributes["shape_expressions"]
+        assert str(shape) == "affine_map<()[s0] -> (s0, 8)>"
+        assert clone.attributes["shape_expressions"] == shape
+    else:
+        assert not bindings
+
+
 def _captured_ops_model():
     import kashi_test_ops
 

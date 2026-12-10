@@ -1,6 +1,8 @@
 #include "../plugin/redundant_resize.h"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+#include <string>
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SparseTensor/IR/SparseTensor.h"
@@ -230,5 +232,75 @@ TEST_CASE("Redundant Torch resizes preserve shape, layout and live users",
 
   CHECK(
       negInput(returns("sparse_slice")[0]).getDefiningOp<AtenSliceTensorOp>());
+}
+
+TEST_CASE("Symbolic chain bypass requires a bound input extent",
+          "[redundant-resize]") {
+  MLIRContext context;
+  context.loadDialect<func::FuncDialect, TorchDialect>();
+  const bool bound = GENERATE(false, true);
+  const int width = GENERATE(4096, 768, 0);
+  const bool valid = width == 4096;
+  std::string assembly = R"mlir(
+    func.func @main(%x: !torch.vtensor<[?,4096],f32>) -> (!torch.vtensor<[?,4096],f32>LIVE_TYPE) {
+      %zero = torch.constant.int 0
+      %base = torch.aten.clone %x, %zero : !torch.vtensor<[?,4096],f32>, !torch.int -> !torch.vtensor<[?,4096],f32>
+      BINDING
+      %n = torch.aten.size.int %x, %zero : !torch.vtensor<[?,4096],f32>, !torch.int -> !torch.int
+      %heads = torch.constant.int 128
+      %width = torch.constant.int 32
+      %hidden = torch.constant.int 4096
+      %bad_width = torch.constant.int BAD_WIDTH
+      %infer = torch.constant.int -1
+      SPLIT
+      %a = torch.aten.view %base, %split : !torch.vtensor<[?,4096],f32>, !torch.list<int> -> !torch.vtensor<[?,INNER],f32>
+      %merge = torch.prim.ListConstruct %infer, %hidden : (!torch.int, !torch.int) -> !torch.list<int>
+      %b = torch.aten.view %a, %merge : !torch.vtensor<[?,INNER],f32>, !torch.list<int> -> !torch.vtensor<[?,4096],f32>
+      return %bLIVE_VALUE : !torch.vtensor<[?,4096],f32>LIVE_TYPE
+    }
+  )mlir";
+  assembly.replace(assembly.find("BINDING"), 7,
+                   bound ? R"mlir(
+                     %symbol = torch.symbolic_int "n" {min_val = 0, max_val = 9223372036854775807} : !torch.int
+                     torch.bind_symbolic_shape %x, [%symbol], affine_map<()[s0] -> (s0, 4096)> : !torch.vtensor<[?,4096],f32>
+                     torch.bind_symbolic_shape %base, [%symbol], affine_map<()[s0] -> (s0, 4096)> : !torch.vtensor<[?,4096],f32>
+                   )mlir"
+                         : "");
+  auto replace = [&](const std::string &token, const std::string &replacement) {
+    for (auto offset = assembly.find(token); offset != std::string::npos;
+         offset = assembly.find(token, offset + replacement.size())) {
+      assembly.replace(offset, token.size(), replacement);
+    }
+  };
+  const auto badWidth = std::to_string(width);
+  replace("BAD_WIDTH", badWidth);
+  replace("INNER", valid ? "128,32" : badWidth);
+  replace("LIVE_TYPE", valid ? ", !torch.vtensor<[?,128,32],f32>" : "");
+  replace("LIVE_VALUE", valid ? ", %a" : "");
+  replace("SPLIT",
+          valid ? "%split = torch.prim.ListConstruct %n, %heads, %width "
+                  ": (!torch.int, !torch.int, !torch.int) -> !torch.list<int>"
+                : "%split = torch.prim.ListConstruct %infer, %bad_width "
+                  ": (!torch.int, !torch.int) -> !torch.list<int>");
+  auto module = parseSourceString<ModuleOp>(assembly, &context);
+  REQUIRE(module);
+  PassManager manager(&context);
+  manager.addPass(kashi::createRedundantResizePass());
+  REQUIRE(succeeded(manager.run(*module)));
+  auto function = module->lookupSymbol<func::FuncOp>("main");
+  auto *ret = function.front().getTerminator();
+  auto view = ret->getOperand(0).getDefiningOp<AtenViewOp>();
+  REQUIRE(view);
+  CHECK(function.front().getOps<BindSymbolicShapeOp>().empty());
+  if (valid) {
+    auto live = ret->getOperand(1).getDefiningOp<AtenViewOp>();
+    REQUIRE(live);
+    CHECK(live->getOperand(0).getDefiningOp<AtenCloneOp>());
+  }
+  if (bound && valid) {
+    CHECK(view->getOperand(0).getDefiningOp<AtenCloneOp>());
+  } else {
+    CHECK(view->getOperand(0).getDefiningOp<AtenViewOp>());
+  }
 }
 } // namespace
