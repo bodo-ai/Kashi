@@ -113,8 +113,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     container:
-      # The CUDA 13.0 image also contains the HIP shims.
-      image: &pantheonsim-image ghcr.io/pantheongpu/pantheonsim:0.2.2-cuda13.0
+      # Keep 0.2.1 on CUDA 13.0: 0.2.2 was killed during the Qwen3.5 FP8 tests.
+      image: ghcr.io/pantheongpu/pantheonsim@sha256:6fc89030484d0fd102cdea1a78fdb79e7421684b744f11b17c10b4e1dec50fc4
     defaults:
       run:
         shell: bash
@@ -185,7 +185,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     container:
-      image: *pantheonsim-image
+      # PantheonSim 0.2.2 includes HIPK support in the CUDA 13.0 image's HIP shims.
+      image: ghcr.io/pantheongpu/pantheonsim@sha256:7e18765c3717163f0cf1ff12b0e68485ca27ad87532e0b6fe79ea365db7c86c3
     defaults:
       run:
         shell: bash

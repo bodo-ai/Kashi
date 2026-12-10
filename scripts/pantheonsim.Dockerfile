@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM ghcr.io/pantheongpu/pantheonsim:0.2.2-cuda13.0
+FROM ghcr.io/pantheongpu/pantheonsim@sha256:6fc89030484d0fd102cdea1a78fdb79e7421684b744f11b17c10b4e1dec50fc4
 ENV PATH="/root/.pixi/bin:${PATH}" \
     CONDA_OVERRIDE_CUDA=13.0 CONDA_OVERRIDE_CUDA_ARCH=9.0 \
     PIXI_NO_TELEMETRY=1
