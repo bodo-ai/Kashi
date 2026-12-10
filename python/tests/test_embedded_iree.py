@@ -119,14 +119,18 @@ def test_native_compiler_eliminates_identity_resize_on_cpu(tmp_path):
     )
 
 
-@pytest.mark.parametrize("case", ["bound", "independent", "untrusted"])
+@pytest.mark.parametrize("case", ["bound", "independent", "untrusted", "guarded"])
 def test_native_compiler_collapses_symbolic_view_chain_on_cpu(tmp_path, case):
     import iree.runtime as rt
     from kashi.importer import _import_fx
+    from kashi.iree_backend import _guard_shape_contract
     from kashi.mlir_to_fx import rebuild_fx
 
     class Model(torch.nn.Module):
-        def forward(self, x):
+        def forward(self, x, y=None):
+            if case == "guarded":
+                base = x.clone(memory_format=torch.contiguous_format)
+                return (-base.view(y.shape[0], 128, 32).view(-1, 4096),)
             source = x if case == "untrusted" else x.view(-1, 4096)
             if case == "bound":
                 source = source.clone(memory_format=torch.contiguous_format)
@@ -135,8 +139,11 @@ def test_native_compiler_collapses_symbolic_view_chain_on_cpu(tmp_path, case):
             return (-base.view(n, 128, 32).view(-1, 4096),)
 
     model = Model()
+    n = torch.export.Dim("n")
+    example = torch.zeros(2, 4096)
+    args = (example, example.clone()) if case == "guarded" else (example,)
     graph = torch.export.export(
-        model, (torch.zeros(2, 4096),), dynamic_shapes=({0: torch.export.Dim("n")},)
+        model, args, dynamic_shapes=({0: n},) * len(args)
     ).graph_module
     size = next(
         node for node in graph.graph.nodes if node.target is torch.ops.aten.sym_size.int
@@ -169,7 +176,7 @@ def test_native_compiler_collapses_symbolic_view_chain_on_cpu(tmp_path, case):
     assert "torch.bind_symbolic_shape" not in driver + partitioned
     assert "torch.symbolic_int" not in driver + partitioned
     assert ("!torch.vtensor<[?,128,32],f32>" not in driver + partitioned) == (
-        case == "bound"
+        case in {"bound", "guarded"}
     )
 
     config = rt.Config("local-task")
@@ -194,13 +201,25 @@ def test_native_compiler_collapses_symbolic_view_chain_on_cpu(tmp_path, case):
         imported.out_spec,
         segment_handlers={segment: bind_segment},
     )
+    _guard_shape_contract(run, imported.shape_guards)
     for n in (0, 1, 3):
         x = torch.arange(n * 4096, dtype=torch.float32).reshape(n, 4096)
         args = (x, n) if case == "independent" else (x,)
-        torch.testing.assert_close(run(*args), model(x))
+        if case == "guarded":
+            args = (x, x.clone())
+        expected = model(*args) if case == "guarded" else model(x)
+        torch.testing.assert_close(run(*args), expected)
     if case == "independent":
         with pytest.raises(RuntimeError, match="invalid for input of size"):
             run(x, n + 1)
     if case == "untrusted":
         with pytest.raises(RuntimeError, match="invalid for input of size"):
             run(torch.zeros(3, 8192))
+    if case == "guarded":
+        for execute_graph in (run, run.forward):
+            with pytest.raises(ValueError, match="axis 0"):
+                execute_graph(x, torch.zeros(1, 4096))
+            with pytest.raises(ValueError, match="must have shape"):
+                execute_graph(x, torch.zeros(n, 8192))
+            with pytest.raises(ValueError, match="must have shape"):
+                execute_graph(x, torch.zeros(n))

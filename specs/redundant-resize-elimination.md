@@ -25,9 +25,9 @@ Register the C++ pass with Kashi’s native IREE integration and run it on impor
 
 ### Symbolic reshape/view chains
 
-Bind a tensor axis to a symbolic SSA value or shape expression only when the relationship follows from the graph or from an entry-point guard that is enforced. Raw FX and guard-dropping entry points cannot use guard-derived facts. Never infer equality from matching `?` extents, matching example sizes, or the mere presence of symbolic FX metadata.
+Bind a tensor axis to a symbolic SSA value or shape expression only when the relationship follows from the graph or from an enforced entry-point check. Never infer equality from matching `?` extents, matching example sizes, or the mere presence of symbolic FX metadata.
 
-The importer binds a dynamic leading axis shared by a tensor and its contiguous clone in a graph with only read-only ATen calls. The remaining axes must be positive constants in the source tensor’s executable allocation or reshape operand; static sizes seen only in FX metadata do not qualify. It does not treat independently supplied symbolic integers as tensor sizes, even if their FX metadata uses the same symbol.
+In a graph with only read-only ATen calls, the importer propagates shape facts from a tensor to its contiguous clones. For an internal allocation or reshape source, the trailing extents must be positive constants in the executable shape operands. For eligible input tensors sharing a symbolic leading extent, the compiled FX entry point checks their ranks, trailing extents, and leading-axis equality before dispatch. A mismatch raises `ValueError`; there is no fallback graph. Independently supplied symbolic integers are not treated as tensor sizes.
 
 Use the bindings to establish element-count equality and exact inference for a single `-1`. Preserve error behavior: if an intermediate can fail for an admitted input, do not bypass it. Do not assume that dynamic dimensions are nonzero or relax the layout and aliasing checks. Preserve the final shape operand and intermediates with other users. Remove the shape bindings before partitioning; they are not runtime operations or guards.
 
