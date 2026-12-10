@@ -10,6 +10,7 @@ namespace {
 namespace nb = nanobind;
 
 // Query only schema alias/write metadata; segmentation itself remains native.
+/// Query PyTorch schemas for argument writes or aliases.
 std::optional<bool> schemaBoundary(std::string_view name) {
   nb::gil_scoped_acquire acquire;
   constexpr std::string_view prefix = "torch.aten.";

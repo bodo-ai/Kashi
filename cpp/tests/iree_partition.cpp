@@ -21,16 +21,19 @@ using Catch::Matchers::ContainsSubstring;
 struct PartitionFixture {
   MLIRContext context;
 
+  /// Load the dialects needed by the partition fixtures.
   PartitionFixture() {
     context.loadDialect<func::FuncDialect, torch::Torch::TorchDialect>();
   }
 
+  /// Parse a Torch module for partition tests.
   OwningOpRef<ModuleOp> parse(llvm::StringRef text) {
     auto module = parseSourceString<ModuleOp>(text, &context);
     REQUIRE(static_cast<bool>(module));
     return module;
   }
 
+  /// Partition a fixture and verify both resulting modules.
   kashi::Partition partition(ModuleOp module) {
     auto result = kashi::partitionTorchModule(module);
     REQUIRE(succeeded(result));
@@ -39,6 +42,7 @@ struct PartitionFixture {
     return std::move(*result);
   }
 
+  /// Check that invalid input emits the expected diagnostic.
   void reject(llvm::StringRef text, const char *expected) {
     auto module = parse(text);
     std::string diagnostics;
@@ -53,6 +57,7 @@ struct PartitionFixture {
   }
 };
 
+/// Print a module for textual IR assertions.
 std::string print(ModuleOp module) {
   std::string text;
   llvm::raw_string_ostream stream(text);

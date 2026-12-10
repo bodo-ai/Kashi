@@ -68,6 +68,7 @@ template <typename Derived, typename OpType>
 struct Probe : PassWrapper<Derived, OperationPass<ModuleOp>> {
 private:
   friend Derived;
+  /// Restrict construction to the concrete checkpoint probe.
   Probe() = default;
 
 public:

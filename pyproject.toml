@@ -83,6 +83,7 @@ format-cpp = '''bash -c 'find cpp -type f \( -name "*.cpp" -o -name "*.cc" -o -n
 check-format-cpp = '''bash -c 'find cpp -type f \( -name "*.cpp" -o -name "*.cc" -o -name "*.cxx" -o -name "*.h" -o -name "*.hh" -o -name "*.hpp" -o -name "*.hxx" \) -exec clang-format --dry-run --Werror {} +' '''
 lint-cpp = '''
 bash -c 'set -e
+pixi exec --spec doxygen=1.18.0 -- python scripts/lint_cpp_docs.py
 nanobind_dir=$(python -m nanobind --cmake_dir)
 build_dir=${KASHI_LINT_BUILD_DIR:-build/lint-cpp}
 cmake -S . -B "$build_dir" -G Ninja \
