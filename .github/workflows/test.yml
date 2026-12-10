@@ -198,10 +198,10 @@ jobs:
       SCCACHE_GHA_ENABLED: 'false'
       COVERAGE_FILE: build/coverage/python.rocm
     steps:
-      - name: Install checkout and download tools
+      - name: Install checkout and build tools
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl git
+          apt-get install -y --no-install-recommends ca-certificates curl g++ git
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
@@ -226,6 +226,19 @@ jobs:
             --output "$dir/$wheel"
           echo "$sha  $dir/$wheel" | sha256sum --check
           pixi run --locked --no-install python -m pip install --no-deps --force-reinstall "$dir/$wheel"
+      - name: Build the standalone PantheonSim rocminfo tool
+        # The release image omits this tool. AITER needs it to discover the simulated GPU.
+        run: |
+          src=https://raw.githubusercontent.com/pantheongpu/pantheonsim/efbcca2590ed62c4b4741ff1395ab673102265bd # v0.2.2
+          dir=$(mktemp -d)
+          trap 'rm -rf "$dir"' EXIT
+          mkdir "$dir/vgpu"
+          curl --fail --silent --show-error --location --retry 3 \
+            "$src/amd/include/vgpu/hsa_abi.h" --output "$dir/vgpu/hsa_abi.h"
+          curl --fail --silent --show-error --location --retry 3 \
+            "$src/amd/src/rocminfo.cpp" --output "$dir/rocminfo.cpp"
+          g++ -std=c++17 -I"$dir" "$dir/rocminfo.cpp" -L"$VGPU_SHIM_DIR" -lhsa-runtime64 \
+            -o "${VGPU_SHIM_DIR%/*}/vgpu-rocminfo"
       - name: Python ROCm tests with coverage
         run: >-
           pixi run --locked --no-install vgpu run
