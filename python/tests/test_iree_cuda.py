@@ -8,23 +8,11 @@ from gpu_test_utils import cuda_gpu_required
 from kashi.iree_cuda import _ptx_image, create_cuda_kernel
 from kashi.iree_dispatch import _metadata
 
+_VALID_LAUNCH_ATTRS = "workgroup_size = [16 : index, 1 : index, 1 : index], "
 
-@pytest.mark.parametrize(
-    ("launch_attrs", "error"),
-    [
-        ("workgroup_size = [16 : index, 1 : index, 1 : index], ", None),
-        ("", "missing workgroup_size"),
-        (
-            "workgroup_size = [16 : index, 1 : index], ",
-            "workgroup_size 16 : index, 1 : index",
-        ),
-    ],
-    ids=["valid", "missing-block", "malformed-block"],
-)
-def test_linked_manifest_joins_original_flow_and_stable_phase_exports(
-    tmp_path, launch_attrs, error
-):
-    """Resolve the linked PTX entry only with a valid block shape."""
+
+def _write_ptx_artifacts(tmp_path, launch_attrs=_VALID_LAUNCH_ATTRS):
+    """Write a linked PTX entry and matching Flow, Stream, and HAL metadata."""
     phases = tmp_path / "phases"
     phases.mkdir()
     (tmp_path / "flow.mlir").write_text("""
@@ -62,6 +50,25 @@ hal.executable private @example {{
             }
         )
     )
+
+
+@pytest.mark.parametrize(
+    ("launch_attrs", "error"),
+    [
+        (_VALID_LAUNCH_ATTRS, None),
+        ("", "missing workgroup_size"),
+        (
+            "workgroup_size = [16 : index, 1 : index], ",
+            "workgroup_size 16 : index, 1 : index",
+        ),
+    ],
+    ids=["valid", "missing-block", "malformed-block"],
+)
+def test_linked_manifest_joins_original_flow_and_stable_phase_exports(
+    tmp_path, launch_attrs, error
+):
+    """Resolve the linked PTX entry only with a valid block shape."""
+    _write_ptx_artifacts(tmp_path, launch_attrs)
     if error is not None:
         with pytest.raises(NotImplementedError, match=error):
             _metadata(
@@ -73,6 +80,82 @@ hal.executable private @example {{
     )
     assert metadata[7] == (16, 1, 1)
     assert metadata[10] == "linked_entry"
+
+
+@pytest.mark.parametrize(
+    ("artifact", "original", "replacement", "error", "message"),
+    [
+        (
+            "kernel_manifest.json",
+            '"example"',
+            '"other"',
+            RuntimeError,
+            "Missing linked CUDA kernel",
+        ),
+        (
+            "flow.mlir",
+            "private @example",
+            "private @other",
+            RuntimeError,
+            "Missing flow.executable",
+        ),
+        (
+            "flow.mlir",
+            'as("entry")',
+            'as("other")',
+            RuntimeError,
+            "Missing Flow export",
+        ),
+        (
+            "flow.mlir",
+            "func.func @flow_fn",
+            "func.func @other",
+            RuntimeError,
+            "Missing function",
+        ),
+        ("flow.mlir", "{ return } }", "", ValueError, "Unterminated"),
+        (
+            "phases/module.stream.mlir",
+            "@kashi_kernel_0()",
+            "@kashi_kernel_0(%arg0: i64)",
+            NotImplementedError,
+            "parameter order or constant type",
+        ),
+        (
+            "phases/module.executable-targets.mlir",
+            "public @kashi_kernel_0",
+            "public @other",
+            RuntimeError,
+            "Missing HAL export/count",
+        ),
+        (
+            "phases/module.executable-targets.mlir",
+            f"<{_VALID_LAUNCH_ATTRS}subgroup_size = 32>",
+            "",
+            NotImplementedError,
+            "missing workgroup launch attributes",
+        ),
+    ],
+    ids=[
+        "missing-manifest-entry",
+        "missing-executable",
+        "missing-flow-export",
+        "missing-function",
+        "truncated-ir",
+        "invalid-stream-constant",
+        "missing-hal-export",
+        "missing-launch-attributes",
+    ],
+)
+def test_cuda_kernel_rejects_malformed_compilation_artifacts(
+    tmp_path, artifact, original, replacement, error, message
+):
+    """Reject mismatched phase artifacts before an entry can be launched."""
+    _write_ptx_artifacts(tmp_path)
+    path = tmp_path / artifact
+    path.write_text(path.read_text().replace(original, replacement))
+    with pytest.raises(error, match=message):
+        create_cuda_kernel("example", "entry", artifact_dir=tmp_path)
 
 
 @cuda_gpu_required

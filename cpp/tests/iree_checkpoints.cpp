@@ -736,6 +736,32 @@ TEST_CASE("CUDA compilation reports manifest output failures") {
 #endif
 
 #ifdef KASHI_TEST_ROCM_CODEGEN
+TEST_CASE("ROCm manifest rejects malformed binaries") {
+  namespace HAL = mlir::iree_compiler::IREE::HAL;
+  Artifacts artifacts;
+  mlir::MLIRContext context;
+  auto module = makeCudaExecutable(context, ".entry kernel() {}", 0);
+  auto executable = *module->getOps<HAL::ExecutableOp>().begin();
+  auto binary = *executable.getOps<HAL::ExecutableBinaryOp>().begin();
+  mlir::Builder builder(&context);
+  binary.setFormatAttr(builder.getStringAttr("rocm-hsaco-fb"));
+
+  auto expected = "invalid serialized HIP executable header";
+  SECTION("binary format disagrees with the serialized header") {}
+  SECTION("payload is not a byte array") {
+    binary.setDataAttr(builder.getI32TensorAttr({0, 1}));
+    expected = "expected a byte array for the HIP executable";
+  }
+
+  std::string diagnostic;
+  mlir::ScopedDiagnosticHandler handler(
+      &context, [&](mlir::Diagnostic &d) { diagnostic = d.str(); });
+  CHECK(
+      mlir::failed(kashi::writeHipManifest(*module, artifacts.directory, {})));
+  CHECK_THAT(diagnostic, Catch::Matchers::ContainsSubstring(expected));
+  CHECK_FALSE(fs::exists(artifacts.directory / "kernel_manifest.json"));
+}
+
 TEST_CASE("ROCm manifest maps Flow exports to linked kernels") {
   Artifacts artifacts;
   kashi::IreeCompileOptions options{artifacts.directory, IreeBackend::ROCM, {}};

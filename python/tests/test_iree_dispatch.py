@@ -74,7 +74,9 @@ def test_workgroup_grid_affine_expressions(op, expressions, expected):
     assert _grid(args, body, maps, [7, 3], "test") == (expected, 1, 1)
 
 
-@pytest.mark.parametrize("expression", ["d0 floordiv 0", "d1 + 1", "d0 / 2"])
+@pytest.mark.parametrize(
+    "expression", ["d0 floordiv 0", "d1 + 1", "d0 / 2", "d0 +", "(d0 + 1", "d0 1"]
+)
 def test_workgroup_grid_rejects_invalid_affine_expressions(expression):
     """Bad affine metadata cannot silently launch an incorrect grid."""
     body = "%result = affine.apply #grid(%lhs)"
@@ -82,3 +84,37 @@ def test_workgroup_grid_rejects_invalid_affine_expressions(expression):
     maps = {"#grid": (["d0"], [], [expression])}
     with pytest.raises(NotImplementedError, match="affine"):
         _grid(args, body, maps, [7], "test")
+
+
+@pytest.mark.parametrize("count", [-1, 1 << 32])
+def test_workgroup_grid_rejects_counts_outside_driver_range(count):
+    """Reject counts that would wrap or truncate in a native launch."""
+    args = ["%device: !hal.device", "%size: index"]
+    body = "hal.return %size, %size, %size : index, index, index"
+    with pytest.raises(NotImplementedError, match="workgroup grid"):
+        _grid(args, body, {}, [count], "test")
+
+
+@pytest.mark.parametrize(
+    ("body", "maps", "error"),
+    [
+        (
+            "hal.return %size, %size, %unknown : index, index, index",
+            {},
+            "workgroup value",
+        ),
+        ("%result = affine.apply #map(%size)", {}, "affine map #map"),
+        (
+            "%result = affine.apply #map(%size)",
+            {"#map": (["d0", "d1"], [], ["d0 + d1"])},
+            "affine map operands",
+        ),
+        ("%result = arith.constant 1 : index", {}, "without hal.return"),
+    ],
+    ids=["undefined-result", "undefined-map", "missing-map-operand", "missing-return"],
+)
+def test_workgroup_grid_rejects_incomplete_count_region(body, maps, error):
+    """Malformed compiler metadata must not yield a plausible but incorrect grid."""
+    args = ["%device: !hal.device", "%size: index"]
+    with pytest.raises(NotImplementedError, match=error):
+        _grid(args, body, maps, [1], "test")
