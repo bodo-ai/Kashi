@@ -15,6 +15,10 @@ if(KASHI_LINT)
 endif()
 # The bundled IREE compiler and MLIR are built without C++ RTTI.
 target_compile_options(kashi_iree_plugin PRIVATE -fno-rtti)
+# The resize pass reports failures through MLIR, not C++ exceptions. Avoid
+# emitting local exception typeinfo that can shadow libc++abi in _native.
+set_property(SOURCE "${CMAKE_CURRENT_LIST_DIR}/redundant_resize.cpp"
+  APPEND PROPERTY COMPILE_OPTIONS -fno-exceptions)
 if(TARGET KashiIree::plugin)
   target_link_libraries(kashi_iree_plugin PRIVATE KashiIree::plugin)
   return()
