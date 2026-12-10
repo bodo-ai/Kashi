@@ -33,7 +33,7 @@ jobs:
         run: echo 'CMAKE_LINKER_TYPE=MOLD' >> "$GITHUB_ENV"
       - uses: prefix-dev/setup-pixi@v0.11.3
         with:
-          pixi-version: v0.84.2
+          pixi-version: v0.86.0
           locked: true
           cache-key: pixi-lint-${{ hashFiles('cmake/iree-sdk.json') }}-
       - name: Check Python and C++
@@ -52,7 +52,7 @@ jobs:
       - *mold
       - uses: prefix-dev/setup-pixi@v0.11.3
         with:
-          pixi-version: v0.84.2
+          pixi-version: v0.86.0
           locked: true
           environments: default cpp-coverage
           cache-key: pixi-test-${{ hashFiles('cmake/iree-sdk.json') }}-
@@ -92,7 +92,7 @@ jobs:
       - *sccache
       - uses: prefix-dev/setup-pixi@v0.11.3
         with:
-          pixi-version: v0.84.2
+          pixi-version: v0.86.0
           run-install: false
       - name: Install macOS dependencies and editable package
         # Pixi resolves against the locked macOS 14 target. Pip uses the
@@ -147,7 +147,7 @@ jobs:
           persist-credentials: false
       - uses: prefix-dev/setup-pixi@v0.11.3
         with:
-          pixi-version: v0.84.2
+          pixi-version: v0.86.0
           run-install: false
       - name: Install locked CUDA environment
         run: pixi install --locked --platform linux-64-cuda
@@ -213,7 +213,7 @@ jobs:
           huge-pages: 'false'
       - uses: prefix-dev/setup-pixi@v0.11.3
         with:
-          pixi-version: v0.84.2
+          pixi-version: v0.86.0
           run-install: false
       - name: Install locked ROCm environment with the published IREE ROCm SDK
         env:
@@ -241,7 +241,7 @@ jobs:
           persist-credentials: false
       - uses: prefix-dev/setup-pixi@v0.11.3
         with:
-          pixi-version: v0.84.2
+          pixi-version: v0.86.0
           run-install: false
       - name: Install coverage tool
         run: pixi install --locked --platform linux-64-cpu --only coverage
