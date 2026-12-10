@@ -87,23 +87,24 @@ std::optional<int64_t> staticElementCount(ArrayRef<int64_t> sizes) {
   return count;
 }
 
+/// Multiply matching positive literal extents (rank zero has one element).
+std::optional<int64_t> checkedExplicitExtentProduct(ValueRange dims,
+                                                    ArrayRef<int64_t> sizes) {
+  int64_t count = 1;
+  for (auto [extent, size] : llvm::zip_equal(dims, sizes)) {
+    if (size <= 0 || constantInt(extent) != size ||
+        llvm::MulOverflow(count, size, count)) {
+      return std::nullopt;
+    }
+  }
+  return count;
+}
+
 /// Prove an explicit, nonempty reshape preserves the element count.
 bool isStaticResize(ValueRange dims, ValueTensorType source,
                     ValueTensorType target) {
-  const auto sizes = target.getSizes();
-  if (source.getOptionalDtype() != target.getOptionalDtype() ||
-      dims.size() != sizes.size()) {
-    return false;
-  }
-  // Do not bypass inferred dimensions, empty layouts, or a resize whose
-  // requested dimensions disagree with its result type.
-  for (auto [extent, size] : llvm::zip_equal(dims, sizes)) {
-    if (constantInt(extent) != size) {
-      return false;
-    }
-  }
-  const auto count = staticElementCount(sizes);
-  return count && *count != 0 && count == staticElementCount(source.getSizes());
+  const auto count = checkedExplicitExtentProduct(dims, target.getSizes());
+  return count && count == staticElementCount(source.getSizes());
 }
 
 struct SymbolicShape {
@@ -155,27 +156,26 @@ SymbolicShapes takeBoundShapes(Block &body) {
 
 /// Check exact element counts for a dynamic leading axis and static tail.
 std::optional<SymbolicShape>
-symbolicResize(ValueRange dims, Value input, ValueTensorType source,
-               ValueTensorType target, const SymbolicShapes &shapes,
+symbolicResize(ValueRange dims, Value input, ValueTensorType target,
+               const SymbolicShapes &shapes,
                const llvm::DenseSet<Value> &observed) {
   auto fact = shapes.find(input);
   auto sizes = target.getSizes();
-  if (fact == shapes.end() || sizes.empty() || sizes[0] >= 0 ||
-      dims.size() != sizes.size() ||
-      source.getOptionalDtype() != target.getOptionalDtype()) {
+  if (fact == shapes.end() || sizes.empty() || sizes.front() >= 0) {
     return std::nullopt;
   }
-  for (auto [dim, size] :
-       llvm::zip_equal(dims.drop_front(), sizes.drop_front())) {
-    if (size <= 0 || constantInt(dim) != size) {
-      return std::nullopt;
-    }
-  }
-  const auto tail = staticElementCount(sizes.drop_front());
+  // Only the leading axis can be dynamic. The tail must match the
+  // executable shape list, not just the result type.
+  const auto tail =
+      checkedExplicitExtentProduct(dims.drop_front(), sizes.drop_front());
+  // The source has elementScale * symbol elements. Dividing the
+  // coefficient by the target tail must be exact for every symbol value.
   if (!tail || fact->second.elementScale % *tail != 0) {
     return std::nullopt;
   }
   const int64_t scale = fact->second.elementScale / *tail;
+  // A leading -1 infers scale * symbol. An explicit size query instead
+  // needs to prove that same extent, and cannot read an observed alias.
   if (constantInt(dims.front()) != -1) {
     auto query = dims.front().getDefiningOp<AtenSizeIntOp>();
     if (!query || observed.contains(query.getSelf())) {
@@ -336,6 +336,7 @@ struct EliminateRedundantResize final
       }
       rewriteResizes(body);
     }
+    // Remove any remaining symbolic shape bindings and unused symbols.
     getOperation().walk([](BindSymbolicShapeOp binding) { binding.erase(); });
     getOperation().walk([](SymbolicIntOp symbol) {
       if (symbol->use_empty()) {
@@ -411,9 +412,12 @@ struct EliminateRedundantResize final
         forwardInput(op);
         continue;
       }
+      if (source.getOptionalDtype() != target.getOptionalDtype() ||
+          dims.size() != target.getSizes().size()) {
+        continue;
+      }
       if (!isStaticResize(dims, source, target)) {
-        auto fact =
-            symbolicResize(dims, input, source, target, shapes, observed);
+        auto fact = symbolicResize(dims, input, target, shapes, observed);
         if (!fact) {
           continue;
         }
