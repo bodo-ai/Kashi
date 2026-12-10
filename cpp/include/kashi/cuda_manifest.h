@@ -28,13 +28,12 @@ struct KernelIdentity {
 mlir::FailureOr<std::vector<KernelIdentity>>
 identifyCudaKernels(mlir::ModuleOp module);
 
-// Resolve the Flow keys using serialized CUDA export metadata, then write the
-// manifest and its PTX images.
+/// Resolve Flow keys against CUDA exports and write the manifest and PTX.
 mlir::LogicalResult
 writeCudaManifest(mlir::ModuleOp module, const std::filesystem::path &directory,
                   const std::vector<KernelIdentity> &identities);
 
-// Resolve the same Flow identities against HIP exports and write HSACO images.
+/// Resolve Flow keys against HIP exports and write the manifest and HSACO.
 mlir::LogicalResult
 writeHipManifest(mlir::ModuleOp module, const std::filesystem::path &directory,
                  const std::vector<KernelIdentity> &identities);

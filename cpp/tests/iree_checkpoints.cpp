@@ -77,6 +77,7 @@ module {
 )mlir";
 #endif
 
+/// Build a serialized CUDA executable fixture with a configurable export.
 mlir::OwningOpRef<mlir::ModuleOp>
 makeCudaExecutable(mlir::MLIRContext &context,
                    std::optional<std::string_view> ptx, uint32_t ordinal,

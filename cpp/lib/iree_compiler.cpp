@@ -53,6 +53,7 @@ using llvm::StringLiteral;
 namespace fs = std::filesystem;
 
 template <auto Destroy> struct Deleter {
+  /// Destroy a non-null embedding handle.
   template <typename T> void operator()(T *handle) const { Destroy(handle); }
 };
 
@@ -65,7 +66,9 @@ using InvocationHandle =
 using CompilerError = Handle<iree_compiler_error_t, ireeCompilerErrorDestroy>;
 
 struct CompilerRuntime {
+  /// Initialize the embedding runtime before creating sessions.
   CompilerRuntime() { ireeCompilerGlobalInitialize(); }
+  /// Shut down the embedding runtime after its sessions are gone.
   ~CompilerRuntime() { ireeCompilerGlobalShutdown(); }
 };
 
@@ -84,6 +87,7 @@ struct Diagnostics {
   // IREE may deliver diagnostics from worker threads. Keep each record intact
   // and prevent concurrent writes to this invocation's stream, including
   // writes from fail(). This does not lock or serialize compilation.
+  /// Write an embedding diagnostic without interleaving concurrent records.
   static void receive(iree_compiler_diagnostic_severity_t severity,
                       const char *text, size_t size, void *data) {
     auto &self = *static_cast<Diagnostics *>(data);
@@ -118,6 +122,7 @@ struct Diagnostics {
     }
   }
 
+  /// Unwrap a successful MLIR result or report the failing stage.
   template <typename Error = std::runtime_error, typename T>
   T require(FailureOr<T> result, const llvm::Twine &stage) {
     if (failed(result)) {
@@ -160,11 +165,13 @@ constexpr BackendConfig backendConfigs[] = {
 
 // Used only with StringLiteral flags and IREE's literal phase names. The
 // embedding API accepts nul-terminated strings, not pointer/length pairs.
+/// Expose the backing data of a null-terminated flag or phase name.
 const char *terminatedData(llvm::StringRef literal) {
   assert(literal.data()[literal.size()] == '\0');
   return literal.data();
 }
 
+/// Resolve the requested backend or report a configuration error.
 const BackendConfig &getBackendConfig(const IreeCompileOptions &options,
                                       Diagnostics &diagnostics) {
   for (const auto &config : backendConfigs) {
@@ -176,6 +183,7 @@ const BackendConfig &getBackendConfig(const IreeCompileOptions &options,
                    "expected target cuda, rocm, vmvx or llvm-cpu");
 }
 
+/// Create a private compiler session with Torch input enabled.
 Session createSession(Diagnostics &diagnostics) {
   // Keep the embedded pipeline from running IREE's JIT of constant
   // initializers on the host. This disables runtime-backed evaluation via
@@ -220,6 +228,7 @@ void configureBackend(const Session &session, const BackendConfig &backend,
       "configuration");
 }
 
+/// Wrap assembly without copying it into another buffer.
 Source wrapSource(const Session &session, const std::string &assembly,
                   Diagnostics &diagnostics) {
   iree_compiler_source_t *wrapped = nullptr;
@@ -233,6 +242,7 @@ Source wrapSource(const Session &session, const std::string &assembly,
 
 class Invocation {
 public:
+  /// Create an invocation that logs diagnostics to the artifact directory.
   Invocation(const Session &session, Diagnostics &diagnostics)
       : diagnostics(diagnostics),
         handle(ireeCompilerInvocationCreate(session.get())) {
@@ -240,17 +250,20 @@ public:
         handle.get(), 0, Diagnostics::receive, &diagnostics);
   }
 
+  /// Parse the imported Torch module into the invocation.
   void parse(const Source &source) {
     if (!ireeCompilerInvocationParseSource(handle.get(), source.get())) {
       diagnostics.fail("parse");
     }
   }
 
+  /// Transfer ownership of the current module out of the invocation.
   OwningOpRef<ModuleOp> takeModule() {
     return OwningOpRef<ModuleOp>(cast<ModuleOp>(
         unwrap(ireeCompilerInvocationExportStealModule(handle.get()))));
   }
 
+  /// Return ownership of a verified module to the invocation.
   void putModule(OwningOpRef<ModuleOp> module, llvm::StringRef stage) {
     if (!ireeCompilerInvocationImportStealModule(
             handle.get(), wrap(module.release().getOperation()))) {
@@ -259,6 +272,7 @@ public:
   }
 
   // Phase names are null-terminated literals from IREE's phase enumeration.
+  /// Resume IREE lowering through the requested phase.
   void lowerTo(llvm::StringRef to) {
     ireeCompilerInvocationSetCompileFromPhase(handle.get(),
                                               terminatedData(nextPhase));
@@ -270,6 +284,7 @@ public:
     nextPhase = to;
   }
 
+  /// Run a named pass pipeline against the current module.
   void runPasses(llvm::StringRef checkpoint, llvm::StringLiteral pipeline) {
     if (!ireeCompilerInvocationRunPassPipeline(handle.get(),
                                                terminatedData(pipeline))) {
@@ -324,6 +339,7 @@ struct PartitionResult {
   bool empty;
 };
 
+/// Outline and write driver and segment artifacts before lowering.
 PartitionResult partitionInput(Invocation &invocation, const fs::path &dir,
                                const IreeCompileOptions &options,
                                Diagnostics &diagnostics) {
@@ -343,6 +359,7 @@ PartitionResult partitionInput(Invocation &invocation, const fs::path &dir,
 
 using Phase = mlir::iree_compiler::IREEVMPipelinePhase;
 
+/// Select the production or test passes for a checkpoint.
 std::optional<StringLiteral>
 checkpointPasses(Phase phase, IreeBackend backend,
                  std::optional<IreeTestPipeline> testPipeline) {
@@ -390,6 +407,7 @@ checkpointPasses(Phase phase, IreeBackend backend,
   return std::nullopt;
 }
 
+/// Save Flow before renaming exports for GPU manifest lookup.
 std::vector<KernelIdentity> captureFlow(Invocation &invocation,
                                         const fs::path &dir, bool native,
                                         Diagnostics &diagnostics) {
@@ -411,6 +429,7 @@ std::vector<KernelIdentity> captureFlow(Invocation &invocation,
   return identities;
 }
 
+/// Resolve linked exports and resume lowering.
 void emitNativeManifest(Invocation &invocation, const fs::path &dir,
                         IreeBackend backend,
                         const std::vector<KernelIdentity> &identities,
@@ -428,6 +447,7 @@ void emitNativeManifest(Invocation &invocation, const fs::path &dir,
   invocation.putModule(std::move(hal), "verify linked HAL module");
 }
 
+/// Save a textual checkpoint without changing the current module.
 void capturePhase(Invocation &invocation, const fs::path &path,
                   Diagnostics &diagnostics) {
   auto module = invocation.takeModule();
@@ -442,6 +462,7 @@ void capturePhase(Invocation &invocation, const fs::path &path,
   invocation.putModule(std::move(module), "verify phase checkpoint");
 }
 
+/// Serialize the lowered VM module to the bytecode artifact.
 void emitVmBytecode(Invocation &invocation, const fs::path &dir,
                     Diagnostics &diagnostics) {
   auto module = invocation.takeModule();
@@ -454,6 +475,7 @@ void emitVmBytecode(Invocation &invocation, const fs::path &dir,
                 });
 }
 
+/// Run IREE lowering and capture artifacts at the selected checkpoints.
 void lowerWithCheckpoints(Invocation &invocation, const fs::path &dir,
                           IreeBackend backend,
                           std::optional<IreeTestPipeline> testPipeline,
@@ -539,6 +561,7 @@ compile(const std::string &assembly, const IreeCompileOptions &options,
 }
 } // namespace
 
+/// Map a target name to an embedded compiler backend.
 std::optional<IreeBackend> parseIreeBackend(std::string_view target) {
   for (const auto &config : backendConfigs) {
     if (config.name == target) {

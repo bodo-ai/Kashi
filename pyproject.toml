@@ -72,6 +72,7 @@ tabulate = "*"
 [tool.pixi.tasks]
 build = "python -m pip install --no-deps -e ."
 test-python = "python -m pytest -m '(not cuda or cuda_codegen_only) and not rocm'"
+test-pantheonsim = "bash scripts/test_pantheonsim.sh"
 coverage-python = "python -m pytest -m '(not cuda or cuda_codegen_only) and not rocm' --cov --cov-report=term-missing --cov-report=xml:build/coverage/python.xml --cov-report=markdown:build/coverage/python.md"
 test-cpp = "python scripts/test_cpp.py"
 test-mutation = "python scripts/test_mutation.py"
@@ -82,6 +83,7 @@ format-cpp = '''bash -c 'find cpp -type f \( -name "*.cpp" -o -name "*.cc" -o -n
 check-format-cpp = '''bash -c 'find cpp -type f \( -name "*.cpp" -o -name "*.cc" -o -name "*.cxx" -o -name "*.h" -o -name "*.hh" -o -name "*.hpp" -o -name "*.hxx" \) -exec clang-format --dry-run --Werror {} +' '''
 lint-cpp = '''
 bash -c 'set -e
+pixi exec --spec doxygen=1.18.0 -- python scripts/lint_cpp_docs.py
 nanobind_dir=$(python -m nanobind --cmake_dir)
 build_dir=${KASHI_LINT_BUILD_DIR:-build/lint-cpp}
 cmake -S . -B "$build_dir" -G Ninja \
