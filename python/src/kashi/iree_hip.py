@@ -10,7 +10,14 @@ import torch
 from elftools.common.exceptions import ELFError
 from elftools.elf.elffile import ELFFile
 
-from kashi.iree_cuda import _balanced, _create_kernel, _metadata, _split, _unsupported
+from kashi.iree_dispatch import (
+    _alignment,
+    _balanced,
+    _create_kernel,
+    _metadata,
+    _split,
+    _unsupported,
+)
 
 _DRIVER = None
 _MODULES = {}
@@ -95,25 +102,6 @@ def _hsaco_symbols(image, symbol):
     except (ELFError, OverflowError, ValueError):
         invalid()
     raise RuntimeError(f"Missing HSACO kernel symbol {symbol}")
-
-
-def _alignment(attributes, name, export):
-    """Read an optional power-of-two alignment without ignoring malformed values."""
-    matches = [attr for attr in _split(attributes) if re.match(rf"{name}\b", attr)]
-    if not matches:
-        return 1
-    if len(matches) != 1:
-        _unsupported(export, f"duplicate {name} attributes")
-    match = re.fullmatch(
-        rf"{name}\s*=\s*(\d+)\s*:\s*i(?:32|64)|{name}\s*=\s*(\d+)\s*:\s*index",
-        matches[0],
-    )
-    if not match:
-        _unsupported(export, f"{name} attribute {matches[0]}")
-    alignment = int(next(value for value in match.groups() if value is not None))
-    if not alignment or alignment & (alignment - 1):
-        _unsupported(export, f"{name} alignment {alignment}")
-    return alignment
 
 
 def _hip_image(
@@ -302,8 +290,8 @@ def _launch_hip(image, symbol, shared, grid, block, stream, params, export):
 
 
 def create_hip_kernel(executable: str, export: str, *, artifact_dir: Path):
-    """Create the direct HIP counterpart to :func:`create_cuda_kernel`."""
+    """Create an FX-compatible direct HIP callable for an IREE Flow export."""
     metadata = _metadata(
-        Path(artifact_dir), executable, export, image_loader=_hip_image
+        Path(artifact_dir), executable, export, image_loader=_hip_image, backend="HIP"
     )
     return _create_kernel(executable, export, metadata, _launch_hip, "hip", __name__)

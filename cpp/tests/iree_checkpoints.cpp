@@ -1,5 +1,5 @@
-#include "kashi/cuda_manifest.h"
 #include "kashi/iree_compiler.h"
+#include "kashi/kernel_manifest.h"
 
 #include <cstdint>
 #include <cstdlib>
