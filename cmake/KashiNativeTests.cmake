@@ -8,7 +8,24 @@ file(GLOB_RECURSE KASHI_TEST_SOURCES CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/*.cc"
   "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/*.cxx")
 if(KASHI_TEST_SOURCES)
+  add_library(kashi_cpu_manifest_fixture MODULE cpp/tests/cpu_manifest_fixture.c)
+  target_compile_features(kashi_cpu_manifest_fixture PRIVATE c_std_11)
+  if(KASHI_IREE_SDK_DIR)
+    target_include_directories(kashi_cpu_manifest_fixture SYSTEM PRIVATE
+      "$<TARGET_PROPERTY:KashiIree::core,INTERFACE_INCLUDE_DIRECTORIES>")
+  else()
+    target_include_directories(kashi_cpu_manifest_fixture SYSTEM PRIVATE
+      "${KASHI_IREE_SOURCE_DIR}/runtime/src")
+  endif()
+  add_library(kashi_cpu_manifest_no_query_fixture MODULE
+    cpp/tests/cpu_manifest_no_query_fixture.c)
+
   add_executable(kashi_native_tests ${KASHI_TEST_SOURCES})
+  add_dependencies(kashi_native_tests
+    kashi_cpu_manifest_fixture kashi_cpu_manifest_no_query_fixture)
+  target_compile_definitions(kashi_native_tests PRIVATE
+    KASHI_CPU_MANIFEST_FIXTURE="$<TARGET_FILE:kashi_cpu_manifest_fixture>"
+    KASHI_CPU_MANIFEST_NO_QUERY_FIXTURE="$<TARGET_FILE:kashi_cpu_manifest_no_query_fixture>")
   if(KASHI_IREE_SDK_DIR)
     target_link_libraries(kashi_native_tests PRIVATE
       kashi_core Catch2::Catch2WithMain kashi_iree_plugin
@@ -24,6 +41,9 @@ if(KASHI_TEST_SOURCES)
       MLIRParser
       iree::schemas::cuda_executable_def_c_fbs
       iree::schemas::executable_debug_info_c_fbs)
+  endif()
+  if(IREE_TARGET_BACKEND_LLVM_CPU)
+    target_compile_definitions(kashi_native_tests PRIVATE KASHI_TEST_LLVMCPU_CODEGEN)
   endif()
   if(IREE_TARGET_BACKEND_CUDA)
     target_compile_definitions(kashi_native_tests PRIVATE KASHI_TEST_CUDA_CODEGEN)

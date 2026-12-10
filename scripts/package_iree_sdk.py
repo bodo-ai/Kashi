@@ -109,6 +109,9 @@ def package(build, output):
     rocm = cache.get("IREE_TARGET_BACKEND_ROCM", "OFF")
     if rocm not in {"ON", "OFF"} or (rocm == "ON" and system != "Linux"):
         raise ValueError(f"Unexpected ROCm setting for {system}: {rocm}")
+    llvmcpu = cache.get("IREE_TARGET_BACKEND_LLVM_CPU", "OFF")
+    if llvmcpu not in {"ON", "OFF"}:
+        raise ValueError(f"Unexpected LLVM CPU setting: {llvmcpu}")
     core = rule(graph, r"CMakeFiles/kashi_core.dir/.*iree_partition\.cpp\.o: ")
     compiler_plugin = rule(
         graph, r"iree/.*kashi_iree_plugin.dir/.*registration\.cpp\.o: "
@@ -154,6 +157,7 @@ def package(build, output):
             f'set(KASHI_SDK_ARCH "{arch}")',
             f'set(KASHI_SDK_CUDA "{cuda}")',
             f'set(KASHI_SDK_ROCM "{rocm}")',
+            f'set(KASHI_SDK_LLVMCPU "{llvmcpu}")',
             'set(KASHI_IREE_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/source")',
         ]
         if deployment:

@@ -26,16 +26,18 @@ Build a wheel with `pixi run python -m build --wheel`. Standard Python build too
 
 ### IREE compiler SDK
 
-CMake downloads the pinned IREE SDK by default on Linux x86-64 and compatible
-macOS arm64 builds (macOS and deployment target 26 or newer). It verifies
-SHA-256 before extraction and shares the extracted SDK across build trees in
-`~/.cache/kashi/iree-sdk` (or `$XDG_CACHE_HOME/kashi/iree-sdk`). Downloads are
-anonymous; neither developers nor CI need AWS credentials.
+CMake uses the published IREE SDKs, including LLVM CPU codegen, by default on
+Linux x86-64 and on arm64-only macOS 26 or newer builds that do not target an
+older macOS. Other configurations, including builds that request both CUDA
+and ROCm, default to building IREE from source. CI explicitly selects the
+published SDKs.
 
-Linux uses the CUDA codegen SDK by default. Set `KASHI_DISABLE_CUDA=1` to use
-the CPU SDK. Neither SDK needs a GPU to build the extension or run compiler-only
-tests. Use `-DKASHI_USE_PUBLISHED_IREE_SDK=OFF` to build IREE from source, or
-`-DKASHI_IREE_SDK_DIR=/path/to/iree-sdk` to use an already extracted SDK.
+Set `KASHI_USE_PUBLISHED_IREE_SDK` to `ON` or `OFF` in the environment to
+override the default for a fresh build, or pass the option with `-D` to change
+an existing CMake build. To use a locally extracted SDK instead, pass
+`-DKASHI_IREE_SDK_DIR=/path/to/iree-sdk`.
+Published downloads are SHA-256 verified and cached in `~/.cache/kashi/iree-sdk`
+(or `$XDG_CACHE_HOME/kashi/iree-sdk`).
 For an editable reinstall, pass these CMake options through `CMAKE_ARGS`.
 
 #### Build or update the archives
@@ -82,7 +84,8 @@ IREE's plugin manager. Rebuild the SDK when the IREE pin, toolchain, build flags
 or builtin registration contract changes, not for ordinary Kashi pass edits.
 
 The manual **IREE SDK archives** GitHub Actions workflow builds and verifies
-both Linux variants and uploads the archives and SHA-256 files as run artifacts.
+Linux x86-64 CPU, CUDA, and ROCm SDKs and the macOS arm64 CPU SDK. It uploads
+the archives and SHA-256 files as run artifacts.
 To publish, upload verified archives to the SDK bucket at
 `<IREE revision>/<SHA-256>/kashi-iree-sdk-<system>-<arch>-<backend>.tar.zst`,
 then update `cmake/iree-sdk.json`. When changing the IREE revision, also grant
@@ -169,32 +172,32 @@ Non-scalar integer tensor indexing, used for CPU rotary-embedding caches, is
 normalized to ATen advanced indexing and preserves negative and multidimensional
 indices.
 
-## Experimental IREE GPU execution
+## Experimental IREE execution
 
 `kashi.iree_backend.compile_iree_backend` is a `torch.compile` backend that
 imports an FX graph as Torch MLIR and sends the unpartitioned module to the
 embedded native compiler. C++ outlines IREE segments and a driver that retains
 custom operations and alias-sensitive PyTorch operations. The reconstructed
-graph executes on CUDA or ROCm. The existing `kashi.backend.compile_fx` continues
-to provide the direct FX-to-MLIR-to-FX round trip.
+graph executes on CPU, CUDA, or ROCm. The existing `kashi.backend.compile_fx`
+continues to provide the direct FX-to-MLIR-to-FX round trip.
 
 Set `KASHI_IREE_EXECUTION` before compilation to select the execution mode.
-Native launches run asynchronously on the caller's PyTorch stream and avoid
-the IREE bridge's segment synchronization. IREE runtime execution can instead
-manage work within a segment, for example by coalescing allocations. Kashi does
-not create GPU graphs itself; native launches can participate in external graph
-capture and replay, while runtime execution cannot.
+CPU graphs use LLVM CPU code for the host and require a system linker.
 
 - `cuda` (default on NVIDIA): launch individual IREE-generated PTX kernels.
 - `hip` (default on AMD): launch individual IREE-generated HSACO kernels
   through HIP. PyTorch exposes ROCm devices through its `cuda` namespace.
-- `iree`: execute each compiled segment through the IREE VM runtime. This mode
-  synchronizes the calling stream and copies fresh results device-to-device
-  into PyTorch-owned buffers. It does not support graph capture; for vLLM,
-  set `cudagraph_mode=CUDAGraphMode.NONE`.
+- `native` (default on CPU): call CPU library workgroups synchronously on the
+  calling thread.
+- `iree`: execute each compiled segment through the IREE VM runtime and copy
+  fresh results into PyTorch-owned buffers. CPU uses `local-task`; on GPU this
+  mode synchronizes the calling stream and copies results device-to-device.
 
+GPU native launches run asynchronously on PyTorch's current stream and can
+participate in external graph capture. IREE runtime execution cannot support
+GPU graph capture; for vLLM, set `cudagraph_mode=CUDAGraphMode.NONE`.
 Native-mode kernel inputs must be contiguous and satisfy generated binding
-alignment requirements on both platforms.
+alignment requirements on all platforms.
 
 For FP16 and BF16 sigmoid, the IREE backend computes in FP32 and casts back
 before consumers, matching PyTorch's intermediate precision and rounding.
@@ -216,8 +219,8 @@ and ROCm architecture selection, respectively. Unknown execution modes,
 unsupported operations, and compiler failures raise errors; neither mode
 silently falls back to the ordinary backend. A ROCm-enabled embedded compiler
 is required: ROCm is selected automatically when `/dev/kfd` exists, or set
-`KASHI_ENABLE_ROCM=1` when building without an AMD device. The published IREE
-SDK is CUDA/CPU-only, so ROCm builds compile IREE from source by default.
+`KASHI_ENABLE_ROCM=1` when building without an AMD device. An SDK built with
+ROCm codegen can also compile ROCm graphs.
 Direct HIP launches use `pyelftools` to validate linked HSACO exports; it is a
 runtime dependency installed with Kashi.
 ROCm compilation invokes IREE's packaged `iree-lld` executable. Kashi temporarily

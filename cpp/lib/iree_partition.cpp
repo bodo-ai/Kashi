@@ -108,6 +108,9 @@ bool isExplicitBoundary(StringRef name) {
          name == "torch.aten.unsafe_split_with_sizes" ||
          name.starts_with("torch.aten.unsafe_split_with_sizes.") ||
          name == "torch.aten.clone" || name.starts_with("torch.aten.clone.") ||
+         // Tensor lists are assembled in the driver. Torch-MLIR's cat
+         // lowering needs an in-segment ListConstruct, not a list argument.
+         name == Torch::AtenCatOp::getOperationName() ||
          // Copies can change devices or consume strided inputs, neither of
          // which the compiled segment ABI can represent faithfully.
          name == "torch.aten._to_copy" ||

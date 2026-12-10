@@ -21,8 +21,11 @@ elseif(APPLE AND CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64" AND
   # Darwin 25 is macOS 26, the minimum deployment target of the published SDK.
   set(_published_sdk_default ON)
 endif()
-# Published SDKs contain at most one GPU backend.
-if(KASHI_ENABLE_ROCM AND KASHI_ENABLE_CUDA)
+if(DEFINED ENV{KASHI_USE_PUBLISHED_IREE_SDK})
+  # Preserve explicit environment overrides, including CI's opt-in.
+  set(_published_sdk_default "$ENV{KASHI_USE_PUBLISHED_IREE_SDK}")
+elseif(KASHI_ENABLE_ROCM AND KASHI_ENABLE_CUDA)
+  # Published SDKs contain at most one GPU backend.
   set(_published_sdk_default OFF)
 endif()
 option(KASHI_USE_PUBLISHED_IREE_SDK "Download the pinned IREE SDK instead of building from source" ${_published_sdk_default})
@@ -52,6 +55,10 @@ if(KASHI_IREE_SDK_DIR)
   if(NOT KASHI_SDK_ROCM STREQUAL KASHI_ENABLE_ROCM)
     message(FATAL_ERROR "IREE SDK ROCm=${KASHI_SDK_ROCM}; this build requests ROCm=${KASHI_ENABLE_ROCM}")
   endif()
+  if(NOT DEFINED KASHI_SDK_LLVMCPU)
+    set(KASHI_SDK_LLVMCPU OFF)
+  endif()
+  set(IREE_TARGET_BACKEND_LLVM_CPU "${KASHI_SDK_LLVMCPU}")
   set(IREE_TARGET_BACKEND_ROCM "${KASHI_SDK_ROCM}")
   set(IREE_TARGET_BACKEND_CUDA "${KASHI_SDK_CUDA}")
   if(CMAKE_OSX_DEPLOYMENT_TARGET AND CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS KASHI_SDK_MACOS_DEPLOYMENT_TARGET)
