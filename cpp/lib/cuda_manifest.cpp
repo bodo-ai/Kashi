@@ -283,9 +283,11 @@ LogicalResult extractHipBinary(IREE::HAL::ExecutableBinaryOp binary,
 }
 #endif
 
-// CPU export names live in the shared library's query table, not in the HAL
-// binary op. Query the actual linked image so variant linking and pruning
-// cannot change the manifest's executable/export association or ordinal.
+/// Write the linked CPU `binary` into `directory` under the next image number.
+/// Populate `locations` from the image's IREE query table, not the HAL op:
+/// linking and pruning can change which exports end up in the image.
+/// Return failure if the library cannot be extracted, loaded, or queried,
+/// or if an export name is ambiguous.
 LogicalResult extractCpuBinary(IREE::HAL::ExecutableBinaryOp binary,
                                const std::filesystem::path &directory,
                                size_t &nextImage,
@@ -480,6 +482,7 @@ LogicalResult writeHipManifest(ModuleOp module,
   return writeManifest(module, directory, identities, ManifestBackend::HIP);
 }
 
+/// Write the original Flow-to-CPU export mapping and its shared libraries.
 LogicalResult writeCpuManifest(ModuleOp module,
                                const std::filesystem::path &directory,
                                const std::vector<KernelIdentity> &identities) {

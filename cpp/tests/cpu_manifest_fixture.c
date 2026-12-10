@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+/// Return success without executing any work; only the export metadata matters.
 static int fixture_dispatch(
     const iree_hal_executable_environment_v0_t *environment,
     const iree_hal_executable_dispatch_state_v0_t *dispatch_state,
@@ -41,6 +42,9 @@ static const iree_hal_executable_dispatch_v0_t missing_dispatch[] = {
     fixture_dispatch, NULL};
 static iree_hal_executable_library_v0_t library;
 
+/// Return the fixture's export table, optionally malformed for error tests.
+/// Return NULL if the caller's maximum ABI version is too old; the environment
+/// is unused because the fixture has no imports or per-device state.
 __attribute__((visibility("default")))
 const iree_hal_executable_library_header_t **
 iree_hal_executable_library_query(

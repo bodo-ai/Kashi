@@ -20,11 +20,11 @@ struct KernelIdentity {
   llvm::StringRef stableName;
 };
 
-// For each dispatch target (Flow executable symbol + export symbol), record
-// the original pair and assign a unique name to the function and export so
-// the kernel is still identifiable after executables are linked.
-// Save flow.mlir first: FX reassembly reads the original references from that
-// file and uses them as manifest keys. Only the in-memory IR is renamed.
+/// Assign link-unique names to the Flow exports and functions in `module`.
+/// Return their original executable/export keys and stable names, or failure
+/// if the symbols cannot be resolved, renamed, or retargeted.
+/// Save flow.mlir first: FX reassembly uses the original references as
+/// manifest keys. Only the in-memory IR is renamed.
 mlir::FailureOr<std::vector<KernelIdentity>>
 identifyCudaKernels(mlir::ModuleOp module);
 
@@ -38,7 +38,9 @@ mlir::LogicalResult
 writeHipManifest(mlir::ModuleOp module, const std::filesystem::path &directory,
                  const std::vector<KernelIdentity> &identities);
 
-// Resolve Flow identities against the IREE CPU library export tables.
+/// Extract linked CPU libraries from `module` into `directory` and write
+/// kernel_manifest.json by matching `identities` against their export tables.
+/// Return failure if extraction, export resolution, or writing fails.
 mlir::LogicalResult
 writeCpuManifest(mlir::ModuleOp module, const std::filesystem::path &directory,
                  const std::vector<KernelIdentity> &identities);

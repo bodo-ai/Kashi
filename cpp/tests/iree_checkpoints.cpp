@@ -30,6 +30,7 @@ namespace {
 namespace fs = std::filesystem;
 using kashi::IreeBackend;
 
+/// Read the bytes at `path` unchanged, failing the test if it cannot be opened.
 std::string readBinaryFile(const fs::path &path) {
   std::ifstream input(path, std::ios::binary);
   REQUIRE(input.good());
@@ -136,14 +137,18 @@ constexpr auto cpuImageName = "kernel_0.so";
 #endif
 
 struct CpuFixtureMode {
+  /// Save the current fixture mode, then select `mode` for this test scope.
   explicit CpuFixtureMode(const char *mode) {
     if (const char *oldMode = std::getenv(variable)) {
       previous = oldMode;
     }
     REQUIRE(setenv(variable, mode, 1) == 0);
   }
+  /// Disallow copying so only one guard restores the saved environment value.
   CpuFixtureMode(const CpuFixtureMode &) = delete;
+  /// Disallow assignment so an active guard cannot lose its saved value.
   CpuFixtureMode &operator=(const CpuFixtureMode &) = delete;
+  /// Restore the previous fixture mode, including an originally unset value.
   ~CpuFixtureMode() {
     if (previous) {
       setenv(variable, previous->c_str(), 1);
@@ -157,6 +162,7 @@ private:
   std::optional<std::string> previous;
 };
 
+/// Pack `bytes` as a dense i8 attribute, matching IREE's CPU binary payload.
 mlir::DenseIntElementsAttr makeCpuByteArray(mlir::Builder &builder,
                                             std::string_view bytes) {
   auto type = mlir::RankedTensorType::get({static_cast<int64_t>(bytes.size())},
@@ -166,6 +172,8 @@ mlir::DenseIntElementsAttr makeCpuByteArray(mlir::Builder &builder,
                                                 {bytes.data(), bytes.size()}));
 }
 
+/// Build a HAL module in `context` containing a CPU image from `bytes`.
+/// If `duplicate` is set, add a second copy to exercise export collisions.
 mlir::OwningOpRef<mlir::ModuleOp> makeCpuExecutable(mlir::MLIRContext &context,
                                                     std::string_view bytes,
                                                     bool duplicate = false) {
@@ -187,6 +195,8 @@ mlir::OwningOpRef<mlir::ModuleOp> makeCpuExecutable(mlir::MLIRContext &context,
   return module;
 }
 
+/// Require manifest generation for `module` to fail without writing a manifest
+/// in `artifacts`, and return the diagnostic for the caller to check.
 std::string cpuManifestFailure(mlir::ModuleOp module,
                                const Artifacts &artifacts) {
   std::string diagnostic;
