@@ -219,19 +219,6 @@ jobs:
         env:
           KASHI_ENABLE_ROCM: '1'
         run: pixi install --locked --platform linux-64-rocm
-      - name: Install the isolated FlyDSL wheel
-        # FlyDSL and IREE both package a shared object with the same name and will conflict if loaded together. We built a version of flydsl
-        # with the name changed to avoid the conflict. We'll need to figure this out when we publish a package.
-        run: |
-          sha=f7f8de4fb8528828ea685ac601a7f42e59bd2ccaeb1c9b5748a01f2ca1784d32
-          wheel=flydsl-0.4.0-cp312-cp312-linux_x86_64.whl
-          dir=$(mktemp -d)
-          trap 'rm -rf "$dir"' EXIT
-          curl --fail --silent --show-error --location --retry 3 \
-            "https://kashi-iree-sdk-427443013497-us-east-2.s3.us-east-2.amazonaws.com/flydsl/$sha/$wheel" \
-            --output "$dir/$wheel"
-          echo "$sha  $dir/$wheel" | sha256sum --check
-          pixi run --locked --no-install python -m pip install --no-deps --force-reinstall "$dir/$wheel"
       - name: Python ROCm tests with coverage
         run: >-
           pixi run --locked --no-install vgpu run
