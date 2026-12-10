@@ -23,17 +23,20 @@ def run_with_overlay(shim_dir, pytest_args):
                 if source.name != "lib":
                     (target / source.name).symlink_to(source)
             for source in (package / "lib").iterdir():
-                # The AMD SMI wheel prefers the SDK's absolute .so.27 path.
-                # Let it fall back to the simulator's unversioned shim instead.
+                link = lib / source.name
+                # PyTorch preloads AMD SMI through rocm_sdk, which requires a
+                # libamd_smi.so* in the SDK; the AMD SMI wheel also opens the
+                # SDK's absolute .so.27 path. Both must get the simulator's
+                # unversioned shim.
                 if source.name.startswith("libamd_smi.so"):
-                    continue
-                if source.name.startswith(
+                    source = (shim_dir / "libamd_smi.so").resolve(strict=True)
+                elif source.name.startswith(
                     ("libamdhip64.so", "libhsa-runtime64.so", "librocm_smi64.so")
                 ):
                     source = shim_dir / source.name
                     if not source.is_file():
                         continue
-                (lib / source.name).symlink_to(source)
+                link.symlink_to(source)
             library_paths.extend((str(lib), str(lib / "rocm_sysdeps" / "lib")))
 
         # AITER discovers the runtime architecture by running a tool from PATH.
