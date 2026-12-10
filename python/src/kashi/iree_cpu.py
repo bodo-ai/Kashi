@@ -109,6 +109,11 @@ _Dispatch = ctypes.CFUNCTYPE(
 )
 
 
+IREE_HAL_EXECUTABLE_MAX_BINDING_COUNT = 64
+IREE_HAL_EXECUTABLE_MAX_CONSTANT_COUNT = 64
+IREE_PAGE_SIZE = 4096
+IREE_PAGE_SIZE_SUB_1 = IREE_PAGE_SIZE - 1
+
 def _cpu_image(
     path, target, stable, stream_args, binding_count, constant_count, export, symbol
 ):
@@ -170,8 +175,8 @@ def _cpu_image(
     # this serial launcher satisfies by always running the declared static
     # workgroup size; any other flag or a nonzero reserved word is unknown.
     if (
-        binding_count > 64
-        or constant_count > 64
+        binding_count > IREE_HAL_EXECUTABLE_MAX_BINDING_COUNT
+        or constant_count > IREE_HAL_EXECUTABLE_MAX_CONSTANT_COUNT
         or attrs.flags & ~3
         or any(attrs.reserved)
     ):
@@ -199,7 +204,7 @@ def _launch_cpu(image, symbol, shared, grid, block, bindings, constants, export)
     declared = (attrs.workgroup_size_x, attrs.workgroup_size_y, attrs.workgroup_size_z)
     if any(size and size != actual for size, actual in zip(declared, block)):
         _unsupported(export, f"CPU library workgroup size {declared} != {block}")
-    local_size = attrs.local_memory_pages * 4096
+    local_size = attrs.local_memory_pages * IREE_PAGE_SIZE
     if shared > local_size:
         _unsupported(
             export, f"CPU local memory {shared} exceeds library allocation {local_size}"
@@ -227,9 +232,9 @@ def _launch_cpu(image, symbol, shared, grid, block, bindings, constants, export)
     )
     # IREE specifies 4096-byte pages; align the transient per-workgroup storage
     # to a page as well and reuse it only after the preceding workgroup returns.
-    scratch = ctypes.create_string_buffer(local_size + 4095) if local_size else None
+    scratch = ctypes.create_string_buffer(local_size + IREE_PAGE_SIZE_SUB_1) if local_size else None
     scratch_ptr = (
-        (ctypes.addressof(scratch) + 4095) & ~4095 if scratch is not None else None
+        (ctypes.addressof(scratch) + IREE_PAGE_SIZE_SUB_1) & ~IREE_PAGE_SIZE_SUB_1 if scratch is not None else None
     )
     workgroup = _WorkgroupState(local_memory=scratch_ptr, local_memory_size=local_size)
     # Run every workgroup serially on the calling thread, reusing one
