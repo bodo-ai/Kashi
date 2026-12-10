@@ -113,8 +113,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     container:
-      # PantheonSim 0.2.1, CUDA 13.0; the image also contains the HIP shims.
-      image: &pantheonsim-image ghcr.io/pantheongpu/pantheonsim@sha256:6fc89030484d0fd102cdea1a78fdb79e7421684b744f11b17c10b4e1dec50fc4
+      # The CUDA 13.0 image also contains the HIP shims.
+      image: &pantheonsim-image ghcr.io/pantheongpu/pantheonsim:0.2.2-cuda13.0
     defaults:
       run:
         shell: bash
@@ -184,7 +184,13 @@ jobs:
     name: PantheonSim ROCm (MI300X)
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    container:
+      image: *pantheonsim-image
+    defaults:
+      run:
+        shell: bash
     env:
+      VGPU_GPU: amd/mi300x
       CONDA_OVERRIDE_AMDGPU: '0'
       # Pytest collects native-backed modules before applying the marker expression.
       KASHI_DISABLE_CUDA: '1'
@@ -192,25 +198,13 @@ jobs:
       SCCACHE_GHA_ENABLED: 'false'
       COVERAGE_FILE: build/coverage/python.rocm
     steps:
+      - name: Install checkout and download tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/checkout@v6
-        with:
-          repository: pantheongpu/pantheonsim
-          ref: d91a876715890676e77a723797bf97b2426c80ad # v0.2.1
-          path: .github/actions/pantheonsim
-          persist-credentials: false
-      - name: Apply HIPK support before hashing simulator sources
-        run: git -C .github/actions/pantheonsim apply "$GITHUB_WORKSPACE/.github/patches/pantheonsim-hipk.patch"
-      - uses: ./.github/actions/pantheonsim
-        with:
-          gpu: amd/mi300x
-          cuda-toolkit: none
-          rocm: none
-          library-path: 'false'
-          prebuilt: 'false'
-          huge-pages: 'false'
       - uses: prefix-dev/setup-pixi@v0.11.3
         with:
           pixi-version: v0.84.2
