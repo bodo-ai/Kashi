@@ -15,9 +15,14 @@ find_package(nanobind CONFIG REQUIRED)
 include(cmake/KashiIreeSetup.cmake)
 
 set(KASHI_LIB_SOURCES
+  cpp/lib/cpu_manifest.cpp
   cpp/lib/cuda_manifest.cpp
   cpp/lib/iree_compiler.cpp
-  cpp/lib/iree_partition.cpp)
+  cpp/lib/iree_partition.cpp
+  cpp/lib/kernel_manifest.cpp)
+if(IREE_TARGET_BACKEND_ROCM)
+  list(APPEND KASHI_LIB_SOURCES cpp/lib/hip_manifest.cpp)
+endif()
 if(KASHI_COVERAGE)
   # Keep every translation unit in the test binary, even if no test calls it.
   add_library(kashi_core OBJECT ${KASHI_LIB_SOURCES})

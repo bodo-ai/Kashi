@@ -91,6 +91,20 @@ jobs:
         run: pixi run --locked --no-install -e cpp-coverage test-python --cov --cov-report= -vv -o faulthandler_timeout=1000
       - name: Native tests with coverage
         run: pixi run --locked --no-install -e cpp-coverage coverage-cpp --reuse-build "$KASHI_CI_BUILD_DIR"
+      - name: Native ROCm tests with coverage
+        env:
+          KASHI_ENABLE_ROCM: '1'
+          KASHI_DISABLE_CUDA: '1'
+        run: |
+          pixi run --locked --no-install -e cpp-coverage bash -eu <<'SH'
+          # ROCm code generation uses the bundled linker; these native tests
+          # compile and inspect HSACO without launching it on a device.
+          linker=$(python -c 'from iree.compiler.tools.binaries import find_tool; print(find_tool("iree-lld"))')
+          export PATH="$(dirname "$linker"):$PATH"
+          python scripts/test_cpp.py --coverage --report-dir build/coverage/rocm
+          SH
+          # The gate takes the maximum hit count for each source line across records.
+          cat build/coverage/rocm/cpp.lcov >> build/coverage/cpp.lcov
       - name: Upload Linux coverage data
         uses: actions/upload-artifact@v4
         with:
@@ -100,6 +114,8 @@ jobs:
             build/coverage/cpp.txt
             build/coverage/cpp.json
             build/coverage/cpp.lcov
+            build/coverage/rocm/cpp.txt
+            build/coverage/rocm/cpp.json
           if-no-files-found: error
 
   test-macos:
@@ -325,8 +341,10 @@ jobs:
           {
             printf '## Python coverage (CPU + CUDA + ROCm)\n\n'
             cat build/coverage/python.md
-            printf '\n## C++ coverage\n\n```text\n'
+            printf '\n## C++ coverage (CUDA + CPU build)\n\n```text\n'
             cat build/coverage/cpp.txt
+            printf '\n```\n\n## C++ coverage (ROCm + CPU build)\n\n```text\n'
+            cat build/coverage/rocm/cpp.txt
             printf '\n```\n'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Require more than 90% changed-line coverage
@@ -344,4 +362,6 @@ jobs:
             build/coverage/cpp.txt
             build/coverage/cpp.json
             build/coverage/cpp.lcov
+            build/coverage/rocm/cpp.txt
+            build/coverage/rocm/cpp.json
           if-no-files-found: warn
