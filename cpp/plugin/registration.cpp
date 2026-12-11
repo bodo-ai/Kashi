@@ -1,3 +1,5 @@
+#include "redundant_resize.h"
+
 #include "iree/compiler/Dialect/Flow/IR/FlowOps.h"
 #include "iree/compiler/Dialect/HAL/IR/HALOps.h"
 #include "iree/compiler/Dialect/VM/IR/VMOps.h"
@@ -63,7 +65,7 @@ public:
 };
 
 // The remaining passes are test-only. The embedding code selects them through
-// IreeTestPipeline; normal compilation runs only VerifySegments.
+// IreeTestPipeline; normal compilation does not run them.
 template <typename Derived, typename OpType>
 struct Probe : PassWrapper<Derived, OperationPass<ModuleOp>> {
 private:
@@ -189,9 +191,10 @@ struct FailFlow final : PassWrapper<FailFlow, OperationPass<ModuleOp>> {
 };
 
 struct KashiSession : PluginSession<KashiSession> {
-  /// Register the production verifier and the implementation-owned test passes.
+  /// Register the production passes and the implementation-owned test passes.
   static void registerPasses() {
     PassRegistration<VerifySegments>();
+    registerPass(kashi::createRedundantResizePass);
     PassRegistration<ProbeTorch>();
     PassRegistration<ProbeFlow>();
     PassRegistration<CollideFlowFunctions>();
