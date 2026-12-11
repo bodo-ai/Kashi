@@ -34,6 +34,7 @@ _TAG = get_opaque_type_name(Tag)
 
 LIB.define(f"scale(Tensor x, {_TAG} tag) -> Tensor")
 LIB.define(f"write(Tensor x, Tensor(a!) out, {_TAG} tag, *, Tensor dep) -> ()")
+LIB.define("pair(Tensor x, *, float shift) -> (Tensor, Tensor)")
 
 
 def _scale(x, tag):
@@ -51,6 +52,14 @@ torch.library.register_fake(
 )
 torch.library.register_fake(
     "kashi_test::write", lambda x, out, tag, *, dep: None, lib=LIB
+)
+LIB.impl(
+    "pair", lambda x, *, shift: (x + shift, x * shift), "CompositeExplicitAutograd"
+)
+torch.library.register_fake(
+    "kashi_test::pair",
+    lambda x, *, shift: (torch.empty_like(x), torch.empty_like(x)),
+    lib=LIB,
 )
 
 

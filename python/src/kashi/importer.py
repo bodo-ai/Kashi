@@ -13,7 +13,12 @@ from torch._opaque_base import OpaqueBase
 from torch.utils import _pytree as pytree
 
 from kashi import decompose
-from kashi.aliasing import check_in_place, shares_graph_input, view_sources
+from kashi.aliasing import (
+    check_in_place,
+    is_split_view,
+    shares_graph_input,
+    view_sources,
+)
 
 # vLLM's attention writes its result into ``output`` and returns nothing, which
 # value-semantic MLIR cannot express. ``import_fx`` replaces it with the
@@ -373,16 +378,8 @@ def _rewrite(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
             ):
                 _rewrite_tensor_index(graph, node, source, index)
             return
-        if target in (
-            operator.add,
-            operator.sub,
-            operator.mul,
-            operator.mod,
-            operator.eq,
-            operator.lt,
-            operator.and_,
-        ):
-            _rewrite_tensor_binary(graph, node)
+        if target in _TENSOR_BINARY:
+            _rewrite_binary(graph, node)
             return
         if target in (torch.rsqrt, torch.sigmoid):
             op = (
@@ -548,23 +545,20 @@ def _rewrite(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
                 graph, node, torch.ops.aten.flatten.using_ints, node.args, node.kwargs
             )
             return
-        if target in ("view", "reshape"):
+        if target in ("view", "reshape", "repeat"):
             if not node.args or node.kwargs:
                 raise NotImplementedError(
                     f"Unsupported Tensor.{target}: {node.format_node()}"
                 )
-            x, *shape = node.args
-            if len(shape) == 1 and _is_shape_list_node(shape[0]):
-                # A runtime shape list is already the complete shape operand.
-                shape = shape[0]
-            elif len(shape) == 1 and isinstance(shape[0], (list, tuple)):
-                shape = list(shape[0])
-            op = (
-                torch.ops.aten.view.default
-                if target == "view"
-                else torch.ops.aten.reshape.default
+            x, *dims = node.args
+            if len(dims) == 1 and _is_shape_list_node(dims[0]):
+                # Preserve a runtime list as the complete ATen operand.
+                dims = dims[0]
+            elif len(dims) == 1 and isinstance(dims[0], (list, tuple)):
+                dims = list(dims[0])
+            _replace(
+                graph, node, getattr(torch.ops.aten, target).default, (x, dims), {}
             )
-            _replace(graph, node, op, (x, shape), {})
             return
         if target == "chunk":
             _rewrite_chunk(graph, node)
@@ -603,8 +597,36 @@ def _rewrite_factory(graph, node, op, receiver):
     _replace(graph, node, op, (*receiver, size), kwargs)
 
 
-def _rewrite_tensor_binary(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
-    """Select the ATen tensor or scalar overload for tensor-first arithmetic."""
+_INTEGER_BINARY = {
+    operator.add: torch.ops.aten.add.int,
+    operator.sub: torch.ops.aten.sub.int,
+    operator.mul: torch.ops.aten.mul.int,
+    operator.floordiv: torch.ops.aten.floordiv.int,
+    operator.mod: torch.ops.aten.remainder.int,
+}
+
+_TENSOR_BINARY = {
+    operator.add: torch.ops.aten.add,
+    operator.sub: torch.ops.aten.sub,
+    operator.mul: torch.ops.aten.mul,
+    operator.floordiv: torch.ops.aten.floor_divide,
+    operator.mod: torch.ops.aten.remainder,
+    operator.eq: torch.ops.aten.eq,
+    operator.lt: torch.ops.aten.lt,
+    operator.and_: torch.ops.aten.bitwise_and,
+}
+
+
+def _rewrite_binary(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
+    """Select an ATen overload for tensor arithmetic or runtime dimensions."""
+    value = node.meta.get("val")
+    if type(value) is int or isinstance(value, torch.SymInt):
+        # Dynamo uses the same Python operators for SymInts and tensors.
+        # Preserve shape calculations as integer SSA values, not tensors.
+        target = _INTEGER_BINARY.get(node.target)
+        if target is not None:
+            _replace(graph, node, target, node.args, node.kwargs)
+            return
     left, right = node.args
     if not isinstance(left, torch.fx.Node) or not isinstance(
         left.meta.get("val"), torch.Tensor
@@ -612,15 +634,7 @@ def _rewrite_tensor_binary(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
         raise NotImplementedError(
             f"Unsupported tensor arithmetic: {node.format_node()}"
         )
-    packet = {
-        operator.add: torch.ops.aten.add,
-        operator.sub: torch.ops.aten.sub,
-        operator.mul: torch.ops.aten.mul,
-        operator.mod: torch.ops.aten.remainder,
-        operator.eq: torch.ops.aten.eq,
-        operator.lt: torch.ops.aten.lt,
-        operator.and_: torch.ops.aten.bitwise_and,
-    }[node.target]
+    packet = _TENSOR_BINARY[node.target]
     if isinstance(right, torch.fx.Node) and isinstance(
         right.meta.get("val"), torch.Tensor
     ):
@@ -653,24 +667,40 @@ def _rewrite_tensor_index(
         _replace(graph, node, torch.ops.aten.select.int, (source, 0, index), {})
         return
     if isinstance(index, slice):
-        dim = 0
-    elif (
-        isinstance(index, tuple)
-        and len(index) == 2
-        and index[0] is Ellipsis
-        and isinstance(index[1], slice)
+        index = (index,)
+    if (
+        not isinstance(index, tuple)
+        or not any(isinstance(part, slice) for part in index)
+        or not all(isinstance(part, slice) or part is Ellipsis for part in index)
+        or sum(part is Ellipsis for part in index) > 1
     ):
-        dim, index = -1, index[1]
-    else:
         raise NotImplementedError(f"Unsupported tensor indexing: {node.format_node()}")
-    step = 1 if index.step is None else index.step
-    _replace(
-        graph,
-        node,
-        torch.ops.aten.slice.Tensor,
-        (source, dim, index.start, index.stop, step),
-        {},
-    )
+
+    # Basic slicing changes lengths but not rank, so slices on distinct axes
+    # can be applied in index order without materializing an intermediate.
+    dim, slices = 0, []
+    for part in index:
+        if part is Ellipsis:
+            dim += source.meta["val"].ndim - len(index) + 1
+        else:
+            if part.start is not None or part.stop is not None or part.step is not None:
+                slices.append((dim, part))
+            dim += 1
+    if not slices:
+        # A full slice still creates a view with its own tensor metadata.
+        slices.append((0, slice(None)))
+
+    target = torch.ops.aten.slice.Tensor
+    for i, (dim, part) in enumerate(slices):
+        step = 1 if part.step is None else part.step
+        args = (source, dim, part.start, part.stop, step)
+        if i == len(slices) - 1:
+            _replace(graph, node, target, args, {})
+            break
+        with graph.inserting_before(node):
+            source = graph.call_function(target, args)
+        examples = torch.fx.node.map_arg(args, lambda arg: arg.meta["val"])
+        source.meta["val"] = target(*examples)
 
 
 def _rewrite_mean(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
@@ -924,16 +954,20 @@ def _functionalize_triton(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
     operands are only safe when nothing else can observe the writes (see
     ``check_in_place``).
 
-    Launches that write a graph input, or may share storage with one, are kept
-    as ``kashi.triton_launch``: the MLIR does not model their writes. So are
-    launches that write nothing.
+    Launches that write an input or split view stay ``kashi.triton_launch``.
+    Keep their storage intact: split pieces can interleave and raw pointer
+    accesses can cross piece boundaries. The IREE driver replays these writes
+    in program order, rather than representing them as isolated SSA results.
+    Launches that write nothing also stay opaque.
     """
     from kashi.triton import _encode_launch, _written_tensors, encode_allocations
 
     tensors, integers, template = _encode_launch(node)
     written = _written_tensors(node, tensors)
     mutated = [tensors[index] for index in written]
-    if not mutated or any(shares_graph_input(tensor) for tensor in mutated):
+    if not mutated or any(
+        shares_graph_input(tensor) or is_split_view(tensor) for tensor in mutated
+    ):
         _replace(
             graph,
             node,

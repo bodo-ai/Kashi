@@ -125,7 +125,7 @@ def rebuild_fx(
         if name in _STRUCTURAL:
             results = _STRUCTURAL[name](graph, op, operands)
         elif name.startswith("torch.aten."):
-            results = _call(graph, op, name, operands, max_results=1, min_results=1)
+            results = _call(graph, op, name, operands)
         elif name == "torch.operator":
             qualified = ir.StringAttr(op.attributes["name"]).value
             if qualified == "torch.kashi.unified_attention":
@@ -141,7 +141,7 @@ def rebuild_fx(
             elif qualified == "torch.kashi.mrope":
                 results = _build_mrope(graph, op, operands)
             else:
-                results = _call(graph, op, qualified, operands, max_results=1)
+                results = _call(graph, op, qualified, operands)
         elif name == "func.call" and segment_handlers is not None:
             callee = ir.FlatSymbolRefAttr(op.attributes["callee"]).value
             if callee not in segment_handlers:
@@ -200,7 +200,7 @@ def _supported_argument_type(type_str: str) -> bool:
     )
 
 
-def _call(graph, op, name, operands, *, max_results, min_results=0):
+def _call(graph, op, name, operands):
     """Reconstruct an MLIR operator as an FX call_function node.
 
     Use the operator schema to decode literals and distinguish positional and
@@ -213,13 +213,11 @@ def _call(graph, op, name, operands, *, max_results, min_results=0):
         z = torch.ops.aten.add.Tensor(x, y, alpha=alpha)
     """
     target = _resolve(op, name)
-    num_results = len(op.results)
-    if not min_results <= num_results <= max_results:
-        expected = (
-            f"{max_results}" if min_results == max_results else f"at most {max_results}"
-        )
-        raise _error(op, f"expected {expected} result, found {num_results}")
-    arguments = target._schema.arguments
+    schema = target._schema
+    num_results = len(schema.returns)
+    if len(op.results) != num_results:
+        raise _error(op, f"expected {num_results} results, found {len(op.results)}")
+    arguments = schema.arguments
     if len(operands) != len(arguments):
         raise _error(op, f"expected {len(arguments)} operands, found {len(operands)}")
     args, kwargs = [], {}
@@ -230,6 +228,12 @@ def _call(graph, op, name, operands, *, max_results, min_results=0):
         else:
             args.append(value)
     node = graph.call_function(target, tuple(args), kwargs)
+    if num_results > 1:
+        # MLIR has a separate SSA result per return; FX represents the same
+        # call as one tuple. Extract the results without calling the op again.
+        return [
+            graph.call_function(operator.getitem, (node, i)) for i in range(num_results)
+        ]
     return [node] if num_results else []
 
 

@@ -5,6 +5,7 @@ import pytest
 import torch
 from backend_spy import BackendSpy
 from fx_test_utils import assert_tree_close, call_targets
+from kashi.backend import compile_fx
 from torch import nn
 
 
@@ -119,6 +120,53 @@ def test_symbolic_dimension_reuses_compiled_graph():
     for ids in (first, torch.tensor([1, 2, 3, 4, 5])):
         assert_tree_close(compiled(ids), model(ids), uninitialized={1})
     assert len(spy.calls) == 1
+
+
+def test_tensor_repeat_matches_eager():
+    def repeat(x):
+        # Exercise variadic factors, a tuple that prepends an axis, and an
+        # empty result. Nonconstant input distinguishes tiling from expansion.
+        return x.repeat(1, 4), x.repeat((2, 1, 2)), x.repeat(1, 0)
+
+    x = torch.arange(6).reshape(2, 3).T
+    compiled = torch.compile(repeat, backend=compile_fx, fullgraph=True)
+    assert_tree_close(compiled(x), repeat(x))
+
+
+def test_basic_slice_tuples_preserve_input_views():
+    def model(x):
+        return x[:, :2], x[::2, ..., 1:-1]
+
+    x = torch.arange(60).reshape(3, 4, 5)
+    compiled = torch.compile(model, backend=compile_fx, fullgraph=True)
+    first, second = compiled(x)
+    torch.testing.assert_close((first, second), model(x))
+
+    expected = x.clone()
+    expected[::2, ..., 1:-1] = -1
+    second.fill_(-1)
+    torch.testing.assert_close(x, expected)
+
+
+def test_symbolic_integer_arithmetic_tracks_input_size():
+    def model(x):
+        n = x.shape[0]
+        return torch.arange((n + 8) // 2), torch.arange((3 * n - 4) % 11)
+
+    compiled = torch.compile(model, backend=compile_fx, dynamic=True, fullgraph=True)
+    for size in (4, 9):
+        x = torch.empty(size)
+        torch.testing.assert_close(compiled(x), model(x))
+
+
+def test_custom_operator_with_multiple_results():
+    def model(x):
+        shifted, scaled = torch.ops.kashi_test.pair(x, shift=3.0)
+        return scaled - shifted, shifted
+
+    x = torch.arange(4, dtype=torch.float32)
+    compiled = torch.compile(model, backend=compile_fx, fullgraph=True)
+    assert_tree_close(compiled(x), (2 * x - 3, x + 3))
 
 
 def test_custom_ops_with_opaque_inputs():

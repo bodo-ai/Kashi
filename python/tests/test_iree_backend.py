@@ -1,13 +1,14 @@
 """Integration tests for the opt-in IREE compilation and graph reassembly path."""
 
 import json
+import operator
 import os
 import re
 import shutil
 
 import pytest
 import torch
-from gpu_test_utils import cuda_codegen_only
+from gpu_test_utils import cuda_codegen_only, cuda_gpu_required, probe_cuda_target
 from iree.compiler import ir
 from kashi.mlir_to_fx import rebuild_fx
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -206,6 +207,34 @@ def test_compile_iree_fx_reassembles_real_ptx_and_custom_boundary(
         node for node in compiled.graph.graph.nodes if node.op == "output"
     ).args[0]
     assert isinstance(output, dict) and isinstance(output["result"], tuple)
+
+
+@cuda_gpu_required
+def test_native_consumer_reads_strided_view_after_mutation(tmp_path, monkeypatch):
+    """An IREE dispatch must pack a split view after the driver writes it."""
+    from fx_test_utils import RecordExamples
+    from kashi.iree_backend import compile_iree_fx
+
+    monkeypatch.setenv("KASHI_IREE_EXECUTION", "cuda")
+    graph = torch.fx.Graph()
+    base = graph.placeholder("base")
+    pieces = graph.call_function(torch.ops.aten.split.Tensor, (base, 2, -1))
+    right = graph.call_function(operator.getitem, (pieces, 1))
+    graph.call_function(torch.ops.kashi_iree_integration.fill.default, (right, 3.0))
+    total = graph.call_function(torch.ops.aten.sum.default, (right,))
+    graph.output(total)
+    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+    base = torch.arange(12.0, device="cuda").reshape(3, 4)
+    with FakeTensorMode() as mode:
+        RecordExamples(gm).run(mode.from_tensor(base))
+    target = probe_cuda_target(torch.cuda.get_device_capability(base.device))
+    compiled = compile_iree_fx(gm, output_dir=tmp_path, cuda_target=target)
+
+    expected = base.clone()
+    expected[:, 2:] = 3.0
+    torch.testing.assert_close(compiled.graph(base), expected[:, 2:].sum())
+    torch.testing.assert_close(base, expected)
 
 
 def test_factory_device_is_used_for_cuda_target(monkeypatch):

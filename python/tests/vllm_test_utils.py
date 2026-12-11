@@ -157,12 +157,16 @@ def generate(
     engine_options,
     sampling_options,
     generation_options=None,
+    before_generate=None,
     record_generation=False,
     dtype="float32",
     weights_preinitialized=False,
     gpu_device=None,
 ):
-    """Generate completions from a seeded dummy model and always clean up vLLM."""
+    """Generate seeded dummy-model completions and always clean up vLLM.
+
+    ``before_generate`` runs after engine startup and before any requests.
+    """
     from vllm import LLM, SamplingParams
     from vllm.distributed.parallel_state import cleanup_dist_env_and_memory
 
@@ -198,6 +202,8 @@ def generate(
             # Exclude vLLM's startup/profile calls: these counts must come from
             # the actual requests, not warmup of the compiled graph.
             VLLM_SPY.token_counts.clear()
+        if before_generate is not None:
+            before_generate()
         outputs = llm.generate(
             prompts, SamplingParams(**sampling_options), **(generation_options or {})
         )

@@ -145,11 +145,11 @@ def test_rebuild_keeps_unused_op():
 
 
 MULTI_RESULT = """
-func.func @main(%arg0: !torch.vtensor<[2,3],f32>) -> !torch.vtensor<[],f32> {
+func.func @main(%arg0: !torch.vtensor<[2,3],f32>) -> (!torch.vtensor<[],f32>, !torch.vtensor<[],f32>) {
   %none = torch.constant.none
   %false = torch.constant.bool false
   %0, %1 = torch.aten.var_mean.correction %arg0, %none, %none, %false : !torch.vtensor<[2,3],f32>, !torch.none, !torch.none, !torch.bool -> !torch.vtensor<[],f32>, !torch.vtensor<[],f32>
-  return %0 : !torch.vtensor<[],f32>
+  return %1, %0 : !torch.vtensor<[],f32>, !torch.vtensor<[],f32>
 }
 """
 
@@ -177,16 +177,22 @@ func.func @main(%arg0: !torch.float) -> !torch.float {
 @pytest.mark.parametrize(
     "src, match",
     [
-        (MULTI_RESULT, "torch.aten.var_mean.correction"),
         (CUSTOM_OP, "torch.operator"),
         (NON_TORCH_OP, "arith.constant"),
         (NON_TENSOR_ARG, "!torch.float"),
     ],
-    ids=["multi-result", "torch.operator", "non-torch-op", "non-tensor-arg"],
+    ids=["torch.operator", "non-torch-op", "non-tensor-arg"],
 )
 def test_rebuild_rejects(src, match):
     with pytest.raises(NotImplementedError, match=match):
         rebuild_fx(_parse(src))
+
+
+def test_rebuild_multiple_aten_results():
+    gm = rebuild_fx(_parse(MULTI_RESULT))
+    x = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    variance, mean = torch.var_mean(x)
+    torch.testing.assert_close(gm(x), (mean, variance))
 
 
 CHUNK = """

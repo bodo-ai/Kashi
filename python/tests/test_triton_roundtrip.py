@@ -1,5 +1,7 @@
 """Preserve mutating Triton launches through FX and IREE compilation."""
 
+import operator
+
 import pytest
 import torch
 from fx_test_utils import META_KEYS, RecordExamples, call_targets, round_trip
@@ -98,13 +100,16 @@ def _add_one_launch(graph, source, destination, count):
     )
 
 
-def _import(graph, *inputs):
-    """Import ``graph`` with fake examples; return the MLIR text and rebuilt
-    graph."""
+def _import_graph(graph, *inputs):
+    """Import a Triton HOP graph with fake examples, without running kernels."""
     gm = torch.fx.GraphModule(torch.nn.Module(), graph)
     with FakeTensorMode() as mode:
         RecordExamples(gm).run(*(mode.from_tensor(value) for value in inputs))
-    imported = import_fx(gm)
+    return import_fx(gm)
+
+
+def _import(graph, *inputs):
+    imported = _import_graph(graph, *inputs)
     return str(imported.module), rebuild_fx(imported.module, imported.out_spec)
 
 
@@ -268,6 +273,147 @@ def test_triton_launch_with_alias_read_after_call_is_rejected(monkeypatch):
     monkeypatch.setattr(kashi_triton, "_written_tensors", lambda node, _: [1])
     with pytest.raises(NotImplementedError, match="Triton launch.*alias"):
         _import(_fresh_output_graph(alias_read=True), torch.zeros(47))
+
+
+def _split_launch_graph(split, sections, *, read="sibling", sibling_operand=False):
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    weight = graph.placeholder("weight")
+    base = graph.call_function(torch.ops.aten.linear.default, (x, weight))
+    dim = -1
+    if read == "overlapping origin":
+        # The first element of the right piece is also in the left piece.
+        base = graph.call_function(torch.ops.aten.unfold.default, (base, 1, 3, 1))
+        dim, sections = 1, 1
+    pieces = graph.call_function(split, (base, sections, dim))
+    destination = graph.call_function(operator.getitem, (pieces, 1))
+    if read == "base":
+        other = base
+    else:
+        index = {"same piece": 1, "negative index": -1}.get(read, 0)
+        other = graph.call_function(operator.getitem, (pieces, index))
+    count = 3 if read == "stride gap" else 1
+    _add_one_launch(
+        graph, other if sibling_operand else destination, destination, count
+    )
+    written = graph.call_function(torch.ops.aten.neg.default, (destination,))
+    observed = graph.call_function(torch.ops.aten.neg.default, (other,))
+    graph.output((written, observed))
+    return graph
+
+
+@requires_interpreter
+@pytest.mark.parametrize(
+    ("split", "sections"),
+    [
+        (torch.ops.aten.split.Tensor, 2),
+        (torch.ops.aten.split_with_sizes.default, [2, 2]),
+    ],
+)
+@pytest.mark.parametrize("sibling_operand", [False, True])
+def test_triton_launch_with_disjoint_split_sibling_read(
+    monkeypatch, split, sections, sibling_operand
+):
+    if sibling_operand:
+        # The interpreter cannot analyze the kernel to identify its one write.
+        monkeypatch.setattr(kashi_triton, "_written_tensors", lambda node, _: [1])
+    graph = _split_launch_graph(split, sections, sibling_operand=sibling_operand)
+    x = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    weight = torch.eye(4)
+    eager = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+    _, rebuilt = _import(graph, x, weight)
+    expected = x[:, 2:].clone()
+    expected[0, 0] = x[0, 0 if sibling_operand else 2] + 1
+    eager_result = eager(x, weight)
+    torch.testing.assert_close(eager_result, (-expected, -x[:, :2]))
+    torch.testing.assert_close(rebuilt(x, weight), eager_result)
+
+
+@requires_interpreter
+@pytest.mark.parametrize(
+    "read",
+    [
+        "same piece",
+        "negative index",
+        "base",
+        "overlapping origin",
+        "stride gap",
+    ],
+)
+def test_triton_launch_preserves_split_alias_reads(read):
+    graph = _split_launch_graph(torch.ops.aten.split.Tensor, 2, read=read)
+    x = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    weight = torch.eye(4)
+    eager = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+    _, rebuilt = _import(graph, x, weight)
+
+    expected = eager(x, weight)
+    if read == "stride gap":
+        # The flat pointer store reaches the next row of the left piece.
+        assert expected[1][1, 0].item() == -5
+    torch.testing.assert_close(rebuilt(x, weight), expected)
+
+
+@requires_interpreter
+def test_partitioned_triton_launch_preserves_split_stride_gap(tmp_path):
+    """Compiled producers and consumers must observe the driver's split write."""
+    from iree.compiler import ir
+    from kashi import _native
+    from kashi.iree_reassembly import _segment_functions
+
+    runtime = pytest.importorskip("iree.runtime")
+    graph = _split_launch_graph(torch.ops.aten.split.Tensor, 2, read="stride gap")
+    x = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    weight = torch.eye(4)
+    imported = _import_graph(graph, x, weight)
+    _native.compile_iree(str(imported.module), str(tmp_path), target="vmvx")
+
+    module = runtime.load_vm_flatbuffer_file(
+        str(tmp_path / "module.vmfb"), driver="local-task"
+    )
+    with ir.Context():
+        driver = ir.Module.parse((tmp_path / "driver.mlir").read_text())
+        segments = ir.Module.parse((tmp_path / "partitioned.mlir").read_text())
+
+    def handle(name, arity):
+        segment = module[name]
+
+        def invoke(*args):
+            outputs = segment(*(value.contiguous().numpy() for value in args))
+            outputs = (outputs,) if arity == 1 else outputs
+            # The driver will mutate the linear result through a split view.
+            return tuple(torch.from_numpy(value.to_host().copy()) for value in outputs)
+
+        def splice(graph, args):
+            call = graph.call_function(invoke, tuple(args))
+            return [
+                graph.call_function(operator.getitem, (call, i)) for i in range(arity)
+            ]
+
+        return splice
+
+    handlers = {
+        name: handle(name, len(function.type.results))
+        for name, function in _segment_functions(segments).items()
+    }
+    rebuilt = rebuild_fx(driver, imported.out_spec, segment_handlers=handlers)
+    eager = torch.fx.GraphModule(torch.nn.Module(), graph)
+    torch.testing.assert_close(rebuilt(x, weight), eager(x, weight))
+
+
+@requires_interpreter
+def test_triton_launch_preserves_overlapping_split_operands(monkeypatch):
+    monkeypatch.setattr(kashi_triton, "_written_tensors", lambda node, _: [1])
+    graph = _split_launch_graph(
+        torch.ops.aten.split.Tensor, 2, read="overlapping origin", sibling_operand=True
+    )
+    x = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    weight = torch.eye(4)
+    eager = torch.fx.GraphModule(torch.nn.Module(), graph)
+    _, rebuilt = _import(graph, x, weight)
+    torch.testing.assert_close(rebuilt(x, weight), eager(x, weight))
 
 
 @(pytest.mark.rocm if torch.version.hip else pytest.mark.cuda)

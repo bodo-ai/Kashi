@@ -105,6 +105,22 @@ def shares_graph_input(node: torch.fx.Node) -> bool:
     return any(base.op == "placeholder" for base in _bases(node, possible_sources))
 
 
+# Split results share storage even when their logical tensor elements are
+# disjoint. A raw-pointer kernel can write into another piece's elements.
+_SPLIT_OPS = frozenset(
+    {torch.ops.aten.split.Tensor, torch.ops.aten.split_with_sizes.default}
+)
+
+
+def is_split_view(node: torch.fx.Node) -> bool:
+    """Whether a tensor is a split piece or a declared view of one."""
+    while is_view(node):
+        node = node.args[0]
+        if node.target in _SPLIT_OPS:
+            return True
+    return False
+
+
 def check_aliases(
     mutated, op, tag, position, op_position, sources: _Sources = view_sources
 ):
@@ -144,10 +160,10 @@ def check_in_place(
 ) -> None:
     """Check that ``op`` can write its operands ``mutated`` in place.
 
-    Reads of the new values must not be uses of ``mutated``: any read of these
-    nodes or their aliases after ``op`` is rejected. So are writes to a graph
-    input, and to storage shared with another operand. Undeclared aliases count
-    (see ``possible_sources``), so some safe graphs are rejected too.
+    Reads of the new values must not be uses of ``mutated``. Reject reads of
+    these nodes or overlapping aliases after ``op``, writes to graph inputs,
+    and writes overlapping another operand. Undeclared aliases count (see
+    ``possible_sources``), so some safe graphs are rejected too.
     """
     operands = [
         arg
@@ -158,7 +174,8 @@ def check_in_place(
     for node in mutated:
         # Count operands, not nodes: one node can be passed twice.
         own = _bases(node, possible_sources)
-        if sum(not own.isdisjoint(other) for other in bases) > 1:
+        overlapping = sum(not own.isdisjoint(other) for other in bases)
+        if overlapping > 1:
             raise NotImplementedError(
                 f"{tag} writes {node.name}, which shares storage with another "
                 f"operand: {op.format_node()}"

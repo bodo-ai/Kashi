@@ -28,11 +28,16 @@ _ELEMENT_TYPE_TO_DTYPE = {
 
 
 def _view_root(value):
-    """Find the storage-producing FX value beneath reconstructed views."""
+    """Find the possible storage owner beneath views and no-op copies."""
     while (
         isinstance(value, torch.fx.Node)
         and value.op == "call_function"
-        and value.target in (torch.ops.aten.view.default, torch.ops.aten.view.dtype)
+        and value.target
+        in (
+            torch.ops.aten.view.default,
+            torch.ops.aten.view.dtype,
+            torch.ops.aten.contiguous.default,
+        )
     ):
         value = value.args[0]
     return value
@@ -132,7 +137,16 @@ class _SegmentConverter:
                 f"{self.name}: called with {len(args)} operands but the compiled "
                 f"function takes {len(data_args)} data arguments"
             )
-        self.values.update(zip(data_args, args))
+        for formal, value in zip(data_args, args, strict=True):
+            if kernel_factory is not None and (
+                isinstance(formal.type, ir.RankedTensorType)
+                or str(formal.type) == "!hal.buffer_view"
+            ):
+                # IREE assumes packed live-ins even before a dispatch: it may
+                # reshape them with a view. Pack after the driver has replayed
+                # any writes, without changing the driver's original tensor.
+                value = graph.call_function(torch.ops.aten.contiguous.default, (value,))
+            self.values[formal] = value
         self.input_roots = {
             _view_root(arg) for arg in args if isinstance(arg, torch.fx.Node)
         }
