@@ -532,10 +532,11 @@ def test_import_fx_functionalizes_gdn_attention(op_name, dynamic):
     assert f'"torch.kashi.{op_name}"' in line
     rows = "?" if dynamic else "3"
     assert line.rstrip().endswith(f"-> !torch.vtensor<[{rows},2,5],f32>")
-    # mixed_qkv, b, a, size, layer_name
-    size = _ssa_operands(line)[3]
-    assert len(_ssa_operands(line)) == 5
+    # mixed_qkv, b, a, size, zeroed, layer_name
+    size, zeroed = _ssa_operands(line)[3:5]
+    assert len(_ssa_operands(line)) == 6
     assert re.search(rf"{re.escape(size)} = torch\.prim\.ListConstruct", text)
+    assert f"{zeroed} = torch.constant.bool true" in text
     assert re.search(rf"torch\.aten\.view {re.escape(_result(line))},", text)
     # The zeros that fed core_attn_out are dead once the op returns its result.
     assert "torch.aten.zeros" not in text
@@ -543,6 +544,26 @@ def test_import_fx_functionalizes_gdn_attention(op_name, dynamic):
     assert gm.graph.find_nodes(
         op="call_function", target=getattr(torch.ops.vllm, op_name)
     )
+
+
+def _gdn_empty(op, qkv, b, a, name):
+    out = torch.empty(3, 2, 4)
+    op(qkv, b, a, out, name)
+    return out
+
+
+@pytest.mark.parametrize("op_name", GDN_OPS)
+def test_import_fx_functionalizes_gdn_attention_into_empty_buffer(op_name):
+    """vLLM's CUDA path leaves the buffer uninitialized; the op records that so
+    ``rebuild_fx`` allocates the same way."""
+    text = str(import_fx(_capture_gdn(op_name, _gdn_empty)).module)
+
+    (line,) = _gdn_lines(text)
+    assert f'"torch.kashi.{op_name}"' in line
+    assert _returned(text) == _result(line)
+    zeroed = _ssa_operands(line)[4]
+    assert f"{zeroed} = torch.constant.bool false" in text
+    assert "torch.aten.empty" not in text
 
 
 def _two_gdn_layers(op, qkv, b, a, name):
@@ -579,12 +600,6 @@ def test_import_fx_keeps_unused_gdn_call(op_name):
 def _gdn_graph_input(op, qkv, b, a, name, buf):
     op(qkv, b, a, buf, name)
     return buf
-
-
-def _gdn_empty(op, qkv, b, a, name):
-    out = torch.empty(3, 2, 4)
-    op(qkv, b, a, out, name)
-    return out
 
 
 def _gdn_view(op, qkv, b, a, name):
@@ -624,14 +639,13 @@ def _gdn_wrong_device(op, qkv, b, a, name):
     "body, extra, match",
     [
         (_gdn_graph_input, (torch.zeros(3, 2, 4),), "not a fresh zeros"),
-        (_gdn_empty, (), "not a fresh zeros"),
         (_gdn_view, (), "not a fresh zeros"),
         (_gdn_reused_buffer, (), "not a fresh zeros"),
         (_gdn_alias_before, (), "used before the call"),
         (_gdn_wrong_dtype, (), "dtype or device"),
         (_gdn_wrong_device, (), "dtype or device"),
     ],
-    ids=["graph-input", "empty", "view", "reused", "alias", "dtype", "device"],
+    ids=["graph-input", "view", "reused", "alias", "dtype", "device"],
 )
 def test_import_fx_rejects_unsafe_gdn_attention(op_name, body, extra, match):
     gm = _capture_gdn(op_name, body, *extra)

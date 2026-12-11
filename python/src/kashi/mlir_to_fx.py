@@ -257,17 +257,21 @@ def _expand_attention(graph, op, operands):
 
 def _expand_gdn(graph, op, operands, name):
     """Expand a functional GDN attention op (see ``import_fx``) back into the
-    vLLM op ``name`` writing a fresh buffer, the result. The buffer must be
-    zeroed because the kernel can leave all or part of it unwritten."""
+    vLLM op ``name`` writing a fresh buffer, the result. The kernel can leave
+    all or part of the buffer unwritten, so it is allocated as the input graph
+    did: zeros or uninitialized, as ``zeroed`` records."""
     target = _resolve(op, name)
-    if len(op.results) != 1 or len(operands) != 5:
+    if len(op.results) != 1 or len(operands) != 6:
         raise _error(
             op,
-            f"expected 1 result and 5 operands, found {len(op.results)} "
+            f"expected 1 result and 6 operands, found {len(op.results)} "
             f"and {len(operands)}",
         )
-    mixed_qkv, b, a, size, layer_name = operands
-    output = graph.call_function(torch.ops.aten.new_zeros.default, (mixed_qkv, size))
+    mixed_qkv, b, a, size, zeroed, layer_name = operands
+    if type(zeroed) is not bool:
+        raise _error(op, "zeroed must be a constant bool")
+    factory = torch.ops.aten.new_zeros if zeroed else torch.ops.aten.new_empty
+    output = graph.call_function(factory.default, (mixed_qkv, size))
     graph.call_function(target, (mixed_qkv, b, a, output, layer_name))
     return [output]
 
