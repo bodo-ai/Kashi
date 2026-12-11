@@ -7,22 +7,36 @@ permissions:
   contents: read
 
 jobs:
-  linux-sdk:
-    runs-on: ubuntu-24.04
-    timeout-minutes: ${{ matrix.backend == 'rocm' && 210 || 120 }}
+  sdk:
+    name: SDK (${{ matrix.variant }})
+    runs-on: ${{ matrix.runner }}
+    # A cold source build includes LLVM, MLIR, and the native CPU linker.
+    timeout-minutes: 330
     strategy:
       fail-fast: false
       matrix:
         include:
-          - backend: cpu
+          - variant: linux-x86_64-cpu
+            runner: ubuntu-24.04
+            backend: cpu
             disable-cuda: '1'
-          - backend: cuda
+          - variant: linux-x86_64-cuda
+            runner: ubuntu-24.04
+            backend: cuda
             disable-cuda: '0'
-          - backend: rocm
+          - variant: linux-x86_64-rocm
+            runner: ubuntu-24.04
+            backend: rocm
+            disable-cuda: '1'
+          - variant: darwin-arm64-cpu
+            runner: macos-26
+            backend: cpu
             disable-cuda: '1'
     env:
       KASHI_DISABLE_CUDA: ${{ matrix.disable-cuda }}
       KASHI_ENABLE_ROCM: ${{ matrix.backend == 'rocm' && '1' || '0' }}
+      SDK_BACKEND: ${{ matrix.backend }}
+      SDK_VARIANT: ${{ matrix.variant }}
       CMAKE_BUILD_PARALLEL_LEVEL: 4
     steps:
       - uses: actions/checkout@v6
@@ -32,46 +46,55 @@ jobs:
         with:
           pixi-version: v0.86.0
           run-install: false
+      - name: Enable mold on Linux
+        if: runner.os == 'Linux'
+        run: echo 'CMAKE_LINKER_TYPE=MOLD' >> "$GITHUB_ENV"
       - name: Install native build dependencies
-        env:
-          SDK_BACKEND: ${{ matrix.backend }}
         run: |
           packages=(--only python --only cmake --only ninja --only catch2
-                    --only nanobind --only cxx-compiler --only clangxx --only mold)
+                    --only nanobind --only cxx-compiler --only clangxx)
+          if [ "$RUNNER_OS" = Linux ]; then
+            packages+=(--only mold)
+          fi
           if [ "$SDK_BACKEND" = rocm ]; then
             packages+=(--only iree-base-compiler)
           fi
           pixi install --locked "${packages[@]}"
       - name: Build, package, and verify SDK
-        env:
-          CMAKE_LINKER_TYPE: MOLD
-          SDK_BACKEND: ${{ matrix.backend }}
         run: |
           pixi run --locked --no-install bash -eu <<'SH'
-          archive="build/kashi-iree-sdk-linux-x86_64-${SDK_BACKEND}.tar.zst"
+          archive="build/kashi-iree-sdk-${SDK_VARIANT}.tar.zst"
+          if [ "$RUNNER_OS" = macOS ]; then
+            # Match the arm64-only, macOS 26 minimum of the existing SDK.
+            set -- -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0
+          fi
           configure() {
-            cmake -S . -B "$1" -G Ninja \
+            build_dir=$1 sdk_dir=$2
+            shift 2
+            cmake -S . -B "$build_dir" -G Ninja \
               -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
               -DCMAKE_BUILD_TYPE=Release -DKASHI_BUILD_TESTS=ON \
               -DKASHI_USE_PUBLISHED_IREE_SDK=OFF \
               -DCMAKE_PREFIX_PATH="$CONDA_PREFIX" -DPython_EXECUTABLE="$CONDA_PREFIX/bin/python" \
-              -Dnanobind_DIR="$(python -m nanobind --cmake_dir)" -DKASHI_IREE_SDK_DIR="$2"
+              -Dnanobind_DIR="$(python -m nanobind --cmake_dir)" -DKASHI_IREE_SDK_DIR="$sdk_dir" "$@"
           }
-          configure build/sdk-producer ''
+          configure build/sdk-producer '' "$@"
           cmake --build build/sdk-producer --target _native kashi_native_tests
           python scripts/package_iree_sdk.py build/sdk-producer "$archive"
-          (cd build && sha256sum "${archive##*/}" > "${archive##*/}.sha256")
+          (cd build && shasum -a 256 "${archive##*/}" > "${archive##*/}.sha256")
           mkdir -p build/sdk-extract
           tar --zstd -xf "$archive" -C build/sdk-extract
           # Remove the producer tree so it cannot hide stale references into the build.
           rm -rf build/sdk-producer
-          configure build/sdk-consumer "$PWD/build/sdk-extract/iree-sdk"
+          configure build/sdk-consumer "$PWD/build/sdk-extract/iree-sdk" "$@"
           cmake --build build/sdk-consumer --target _native kashi_native_tests
           if [ "$SDK_BACKEND" = rocm ]; then
             linker=$(python -c 'from iree.compiler.tools.binaries import find_tool; print(find_tool("iree-lld"))')
             export PATH="$(dirname "$linker"):$PATH"
           fi
-          ctest --test-dir build/sdk-consumer --output-on-failure
+          # Fail if the archive omits CPU codegen and the test is not discovered.
+          ctest --test-dir build/sdk-consumer -R '^LLVM CPU checkpoints' --output-on-failure --no-tests=error
+          ctest --test-dir build/sdk-consumer -E '^LLVM CPU checkpoints' --output-on-failure
           PYTHONPATH="$PWD/build/sdk-consumer" python -c 'import _native'
           cmake --install build/sdk-consumer --prefix "$PWD/build/sdk-install"
           if [ "$SDK_BACKEND" = cuda ]; then
@@ -80,7 +103,7 @@ jobs:
           SH
       - uses: actions/upload-artifact@v4
         with:
-          name: iree-sdk-linux-x86_64-${{ matrix.backend }}
-          path: build/kashi-iree-sdk-linux-x86_64-${{ matrix.backend }}.tar.zst*
+          name: iree-sdk-${{ matrix.variant }}
+          path: build/kashi-iree-sdk-${{ matrix.variant }}.tar.zst*
           compression-level: 0
           if-no-files-found: error

@@ -74,68 +74,77 @@ def main() -> int:
     parser.add_argument(
         "--coverage", action="store_true", help="generate LLVM source coverage"
     )
-    coverage = parser.parse_args().coverage
-    build_dir = COVERAGE_BUILD_DIR if coverage else BUILD_DIR
-    # Avoid building debug symbols for the entire embedded LLVM dependency.
-    config = "Release" if coverage else "Debug"
+    parser.add_argument(
+        "--reuse-build",
+        type=Path,
+        help="test an existing single-config Ninja build without rebuilding "
+        "(must be instrumented when using --coverage)",
+    )
+    args = parser.parse_args()
+    coverage = args.coverage
+    build_dir = (
+        args.reuse_build.resolve()
+        if args.reuse_build is not None
+        else (COVERAGE_BUILD_DIR if coverage else BUILD_DIR)
+    )
     try:
-        cmake_args = []
-        build_env = None
         if coverage:
             REPORT_DIR.mkdir(parents=True, exist_ok=True)
             for name in ("cpp.txt", "cpp.json", "cpp.lcov"):
                 (REPORT_DIR / name).unlink(missing_ok=True)
-            cmake_args = [
-                "-G",
-                "Ninja",
-                "-DCMAKE_C_COMPILER=clang",
-                "-DCMAKE_CXX_COMPILER=clang++",
-                "-DKASHI_COVERAGE=ON",
-            ]
-            # Catch2 may invoke the binary during discovery; do not count that run.
-            build_env = dict(
-                os.environ, LLVM_PROFILE_FILE=str(build_dir / "discovery.profraw")
-            )
-        nanobind_dir = subprocess.run(
-            [sys.executable, "-m", "nanobind", "--cmake_dir"],
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
-        if not nanobind_dir:
-            raise ValueError("nanobind did not report its CMake package directory")
 
-        subprocess.run(
-            [
-                "cmake",
-                "-S",
-                str(ROOT),
-                "-B",
-                str(build_dir),
-                *cmake_args,
-                "-DKASHI_BUILD_TESTS=ON",
-                "-DKASHI_MUTATION=OFF",
-                f"-DCMAKE_BUILD_TYPE={config}",
-                f"-DPython_EXECUTABLE={sys.executable}",
-                f"-Dnanobind_DIR={nanobind_dir}",
-                f"-DCMAKE_PREFIX_PATH={sys.prefix}",
-            ],
-            check=True,
-        )
-        subprocess.run(
-            ["cmake", "--build", str(build_dir), "--config", config],
-            check=True,
-            env=build_env,
-        )
-        ctest = [
-            "ctest",
-            "--test-dir",
-            str(build_dir),
-            "-C",
-            config,
-            "-LE",
-            "^(cuda|rocm)$",
-        ]
+        ctest = ["ctest", "--test-dir", str(build_dir)]
+        if args.reuse_build is None:
+            # Avoid building debug symbols for the entire embedded LLVM dependency.
+            config = "Release" if coverage else "Debug"
+            cmake_args = []
+            build_env = None
+            if coverage:
+                cmake_args = [
+                    "-G",
+                    "Ninja",
+                    "-DCMAKE_C_COMPILER=clang",
+                    "-DCMAKE_CXX_COMPILER=clang++",
+                    "-DKASHI_COVERAGE=ON",
+                ]
+                # Catch2 may invoke the binary during discovery; do not count that run.
+                build_env = dict(
+                    os.environ, LLVM_PROFILE_FILE=str(build_dir / "discovery.profraw")
+                )
+            nanobind_dir = subprocess.run(
+                [sys.executable, "-m", "nanobind", "--cmake_dir"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            if not nanobind_dir:
+                raise ValueError("nanobind did not report its CMake package directory")
+
+            subprocess.run(
+                [
+                    "cmake",
+                    "-S",
+                    str(ROOT),
+                    "-B",
+                    str(build_dir),
+                    *cmake_args,
+                    "-DKASHI_BUILD_TESTS=ON",
+                    "-DKASHI_MUTATION=OFF",
+                    f"-DCMAKE_BUILD_TYPE={config}",
+                    f"-DPython_EXECUTABLE={sys.executable}",
+                    f"-Dnanobind_DIR={nanobind_dir}",
+                    f"-DCMAKE_PREFIX_PATH={sys.prefix}",
+                ],
+                check=True,
+            )
+            subprocess.run(
+                ["cmake", "--build", str(build_dir), "--config", config],
+                check=True,
+                env=build_env,
+            )
+            ctest.extend(["-C", config])
+        # A reused single-config Ninja build has no configuration to select.
+        ctest.extend(["-LE", "^(cuda|rocm)$"])
         discovery = subprocess.run(
             [*ctest, "--show-only=json-v1"],
             check=True,

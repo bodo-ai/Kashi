@@ -5,6 +5,7 @@ physical binding/constant ABI, and executable-targets describes the launch.
 No IREE runtime or host-device copy is involved.
 """
 
+import contextlib
 import ctypes
 import json
 import operator
@@ -398,13 +399,15 @@ def _grid(count_args, body, maps, workload, export):
             values[match.group(1)] = int(match.group(2))
             continue
         match = re.fullmatch(
-            rf"({_SSA})\s*=\s*arith\.(addi|subi|muli|divui|ceildivui|minui|maxui)\s+({_SSA})\s*,\s*({_SSA})\s*:\s*index",
+            rf"({_SSA})\s*=\s*arith\.(addi|subi|muli|divui|divsi|ceildivui|minui|maxui)\s+({_SSA})\s*,\s*({_SSA})\s*:\s*index",
             line,
         )
         if match:
             dest, op, lhs, rhs = match.groups()
             a, b = values[lhs], values[rhs]
-            if op in ("divui", "ceildivui") and b <= 0:
+            # Unsigned division rejects non-positive divisors; signed division
+            # is only undefined at zero, so negative divisors are legal.
+            if op in ("divui", "ceildivui") and b <= 0 or op == "divsi" and b == 0:
                 _unsupported(export, f"workgroup divisor {b}")
             # Evaluate only the selected operation: unrelated division may have
             # a zero divisor even when the requested operation is valid.
@@ -416,12 +419,50 @@ def _grid(count_args, body, maps, workload, export):
                 values[dest] = a * b
             elif op == "divui":
                 values[dest] = a // b
+            elif op == "divsi":
+                # MLIR signed division truncates toward zero, unlike Python //.
+                values[dest] = (abs(a) // abs(b)) * (-1 if (a < 0) != (b < 0) else 1)
             elif op == "ceildivui":
                 values[dest] = -(-a // b)
             elif op == "minui":
                 values[dest] = min(a, b)
             else:
                 values[dest] = max(a, b)
+            continue
+        # `index` is pointer-width in IREE: unsigned predicates compare the
+        # two's-complement bit patterns of the Python ints, signed ones compare
+        # them as-is. The resulting bool feeds `arith.select` below.
+        match = re.fullmatch(
+            rf"({_SSA})\s*=\s*arith\.cmpi\s+(eq|ne|slt|sle|sgt|sge|ult|ule|ugt|uge),\s*({_SSA})\s*,\s*({_SSA})\s*:\s*index",
+            line,
+        )
+        if match:
+            dest, predicate, lhs, rhs = match.groups()
+            a, b = values[lhs], values[rhs]
+            if predicate.startswith("u"):
+                mask = (1 << (ctypes.sizeof(ctypes.c_void_p) * 8)) - 1
+                a, b = a & mask, b & mask
+            comparisons = {
+                "eq": operator.eq,
+                "ne": operator.ne,
+                "slt": operator.lt,
+                "sle": operator.le,
+                "sgt": operator.gt,
+                "sge": operator.ge,
+                "ult": operator.lt,
+                "ule": operator.le,
+                "ugt": operator.gt,
+                "uge": operator.ge,
+            }
+            values[dest] = comparisons[predicate](a, b)
+            continue
+        match = re.fullmatch(
+            rf"({_SSA})\s*=\s*arith\.select\s+({_SSA})\s*,\s*({_SSA})\s*,\s*({_SSA})\s*:\s*index",
+            line,
+        )
+        if match:
+            dest, condition, yes, no = match.groups()
+            values[dest] = values[yes if values[condition] else no]
             continue
         match = re.fullmatch(
             rf"({_SSA})\s*=\s*affine\.(apply|min|max)\s+(#[\w.$-]+)\(([^)]*)\)(?:\[([^]]*)\])?",
@@ -458,9 +499,9 @@ def _grid(count_args, body, maps, workload, export):
     _unsupported(export, "workgroup count without hal.return")
 
 
-def _metadata(directory, executable, export, *, image_loader=None):
+def _metadata(directory, executable, export, *, image_loader=None, backend=None):
     """Read and validate the flow, stream, target and executable ABI metadata."""
-    backend = "CUDA" if image_loader is None else "HIP"
+    backend = backend or ("CUDA" if image_loader is None else "HIP")
     if image_loader is None:
         image_loader = _ptx_image
     try:
@@ -500,17 +541,24 @@ def _metadata(directory, executable, export, *, image_loader=None):
     count_args, end = _balanced(target, match.end() - 1, "(", ")")
     start = target.find("{", end)
     count_body, end = _balanced(target, start, "{", "}")
+    # GPU exports always carry launch attributes; CPU exports may omit them.
     attr_match = re.match(r"\s*<([^>]+)>", target[end:])
-    if not attr_match:
+    if not attr_match and backend != "CPU":
         _unsupported(export, "missing workgroup launch attributes")
-    attrs = attr_match.group(1)
+    attrs = attr_match.group(1) if attr_match else ""
     size_match = re.search(r"workgroup_size\s*=\s*\[([^]]+)\]", attrs)
     if not size_match:
-        _unsupported(export, "missing workgroup_size")
-    sizes = _split(size_match.group(1))
-    if len(sizes) != 3 or any(not re.fullmatch(r"\d+\s*:\s*index", x) for x in sizes):
-        _unsupported(export, f"workgroup_size {size_match.group(1)}")
-    block = tuple(int(x.split(":")[0]) for x in sizes)
+        if backend != "CPU":
+            _unsupported(export, "missing workgroup_size")
+        # Local CPU dispatch defaults unspecified workgroup dimensions to 1.
+        block = (1, 1, 1)
+    else:
+        sizes = _split(size_match.group(1))
+        if len(sizes) != 3 or any(
+            not re.fullmatch(r"\d+\s*:\s*index", x) for x in sizes
+        ):
+            _unsupported(export, f"workgroup_size {size_match.group(1)}")
+        block = tuple(int(x.split(":")[0]) for x in sizes)
     shared_match = re.search(r"workgroup_local_memory\s*=\s*(\d+)", attrs)
     shared = int(shared_match.group(1)) if shared_match else 0
     maps = {}
@@ -729,18 +777,28 @@ def _create_kernel(executable, export, metadata, launch, backend, module):
         *args, workload, argument_dims, result_shapes, result_dtypes, tied_operands
     ):
         """Allocate logical outputs and launch directly on the caller's stream."""
+        device_label = "CPU" if backend == "cpu" else "GPU"
         # Dynamic shape operands are metadata, not extra kernel constants.
         if len(result_shapes) != len(result_dtypes) or len(result_shapes) != len(
             tied_operands
         ):
-            raise ValueError(f"IREE GPU export {export}: inconsistent result metadata")
+            raise ValueError(
+                f"IREE {device_label} export {export}: inconsistent result metadata"
+            )
         if len(flow_args) < len(args):
             _unsupported(export, "flow argument count")
         tensors = [arg for arg in args if isinstance(arg, torch.Tensor)]
-        if not tensors or not tensors[0].is_cuda:
-            _unsupported(export, "missing GPU tensor device")
-        device = tensors[0].device
-        if any(not tensor.is_cuda or tensor.device != device for tensor in tensors):
+        # A CPU export with only scalar arguments has no tensor to infer its
+        # device from; a GPU export needs a tensor to pick the CUDA device.
+        if not tensors and backend == "cpu":
+            device = torch.device("cpu")
+        elif not tensors or tensors[0].device.type != (
+            "cpu" if backend == "cpu" else "cuda"
+        ):
+            _unsupported(export, f"missing {backend.upper()} tensor device")
+        else:
+            device = tensors[0].device
+        if any(tensor.device != device for tensor in tensors):
             _unsupported(export, "mixed input devices")
         if any(not tensor.is_contiguous() for tensor in tensors):
             _unsupported(export, "non-contiguous tensor binding")
@@ -757,15 +815,18 @@ def _create_kernel(executable, export, metadata, launch, backend, module):
                 )
         if [operator.index(dim) for dim in argument_dims] != dynamic_dims:
             raise ValueError(
-                f"IREE GPU export {export}: argument dimensions do not match tensors"
+                f"IREE {device_label} export {export}: argument dimensions do not match tensors"
             )
         outputs, new_outputs = [], []
-        with torch.cuda.device(device):
+        device_context = (
+            contextlib.nullcontext() if backend == "cpu" else torch.cuda.device(device)
+        )
+        with device_context:
             for shape, dtype, tied in zip(result_shapes, result_dtypes, tied_operands):
                 shape = tuple(operator.index(dim) for dim in shape)
                 if any(dim < 0 for dim in shape):
                     raise ValueError(
-                        f"IREE GPU export {export}: negative output shape {shape}"
+                        f"IREE {device_label} export {export}: negative output shape {shape}"
                     )
                 if tied == -1:
                     out = torch.empty(shape, dtype=dtype, device=device)
@@ -815,19 +876,25 @@ def _create_kernel(executable, export, metadata, launch, backend, module):
                         _unsupported(export, "null tensor binding in nonempty launch")
                     if tensor.data_ptr() % alignment:
                         _unsupported(export, f"binding alignment {alignment}")
-                stream = torch.cuda.current_stream(device)
-                # PyTorch's stream allocator must keep every input and output
-                # alive until this externally issued kernel has completed.
-                for tensor in bindings:
-                    tensor.record_stream(stream)
-                # Driver kernelParams points to host storage for each argument;
-                # pointers are 64-bit, followed by IREE's 32-bit constants.
-                values = [ctypes.c_uint64(t.data_ptr()) for t in bindings]
-                values.extend(ctypes.c_uint32(c) for c in constants)
-                params = (ctypes.c_void_p * len(values))(
-                    *(ctypes.addressof(value) for value in values)
-                )
-                launch(image, symbol, shared, grid, block, stream, params, export)
+                if backend == "cpu":
+                    # The synchronous call retains tensors and host arrays until return.
+                    launch(
+                        image, symbol, shared, grid, block, bindings, constants, export
+                    )
+                else:
+                    stream = torch.cuda.current_stream(device)
+                    # PyTorch's stream allocator must keep every input and output
+                    # alive until this externally issued kernel has completed.
+                    for tensor in bindings:
+                        tensor.record_stream(stream)
+                    # Driver kernelParams points to host storage for each argument;
+                    # pointers are 64-bit, followed by IREE's 32-bit constants.
+                    values = [ctypes.c_uint64(t.data_ptr()) for t in bindings]
+                    values.extend(ctypes.c_uint32(c) for c in constants)
+                    params = (ctypes.c_void_p * len(values))(
+                        *(ctypes.addressof(value) for value in values)
+                    )
+                    launch(image, symbol, shared, grid, block, stream, params, export)
         return outputs[0] if len(outputs) == 1 else tuple(outputs)
 
     kernel.__name__ = re.sub(r"\W", "_", f"iree_{backend}_{executable}_{export}")

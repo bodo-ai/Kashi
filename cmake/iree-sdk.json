@@ -2,9 +2,9 @@
   "revision": "5332c68297a68fafd596277d7686f91009ebf1cb",
   "base_url": "https://kashi-iree-sdk-427443013497-us-east-2.s3.us-east-2.amazonaws.com",
   "sha256": {
-    "darwin-arm64-cpu": "64c4405cfc7c2092b36bb82134db3aa4eef26b922b7f697f932cb3faffe5eef8",
-    "linux-x86_64-cpu": "9291fee6ca8613974a92fe59f2cf3a84976ad778ab63bc82651f4e61f6b1ac46",
-    "linux-x86_64-cuda": "6965fc29105f036051a80d9fffb76a10c143a216cae7f652bd559deebbbeabe8",
-    "linux-x86_64-rocm": "5d4551c53d80ade66019c8cd194943137f146e230f90978537ca78db8855455b"
+    "darwin-arm64-cpu": "dbafa75383760f3fad56963c59d2d442efe9a6735190751dfccd84ebecd9efaf",
+    "linux-x86_64-cpu": "2316e10e996d02cf0479cca6d5053542a579b5c43e4361b42644ca9f6bd1803b",
+    "linux-x86_64-cuda": "f992faf9e93cc9ca1f1da59888726c6a15f05c91feb0f97fda112330de4f7b8d",
+    "linux-x86_64-rocm": "6e345319e3e7410c08ca9bcf7859cd5f870487372bcdebcfd24826a8c3cd11bd"
   }
 }

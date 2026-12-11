@@ -51,14 +51,8 @@ def test_cpu_memory_guard_respects_nested_cgroup_limit(tmp_path, monkeypatch):
     monkeypatch.setattr(
         psutil, "virtual_memory", lambda: SimpleNamespace(available=40 * gib)
     )
-    monkeypatch.setattr(sys.modules[__name__], "_compare", lambda *a, **k: None)
-    request = SimpleNamespace(
-        node=SimpleNamespace(
-            callspec=SimpleNamespace(params={"qwen38_model_dir": "bf16"})
-        )
-    )
     with pytest.raises(pytest.skip.Exception, match="at least 10 GiB"):
-        test_qwen38_cpu_matches_uncompiled(tmp_path, request)
+        _require_qwen38_cpu_memory()
 
 
 def test_gpu_selection_returns_visible_ordinal_for_mig_devices(monkeypatch):
@@ -303,24 +297,9 @@ def test_qwen38_fp8_gpu_matches_uncompiled(
         matmul.allow_bf16_reduced_precision_reduction = previous
 
 
-@pytest.mark.parametrize("qwen38_model_dir", ["bf16", "fp8"], indirect=True)
-@pytest.mark.skipif(
-    bool(torch.version.cuda or torch.version.hip), reason="CPU vLLM wheel required"
-)
-def test_qwen38_cpu_matches_uncompiled(qwen38_model_dir, request):
-    """Run BF16 and, on supported CPUs, FP8 two-layer model parity."""
+def _require_qwen38_cpu_memory():
+    """Skip the two-layer model if the host or an ancestor cgroup cannot fit it."""
     import psutil
-    from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
-
-    variant = request.node.callspec.params["qwen38_model_dir"]
-    if variant == "fp8":
-        from vllm import _custom_ops as ops
-
-        has_amx = getattr(torch.cpu, "_is_amx_tile_supported", lambda: False)()
-        if not has_amx or not getattr(ops, "_supports_cpu_fp8_w8a16", False):
-            pytest.skip(
-                "vLLM block-FP8 CPU kernels require AMX and the compiled FP8 op"
-            )
 
     available = psutil.virtual_memory().available
     root = Path("/sys/fs/cgroup")
@@ -347,6 +326,27 @@ def test_qwen38_cpu_matches_uncompiled(qwen38_model_dir, request):
         pytest.skip(
             "two-layer Qwen3.8 BF16 requires at least 10 GiB of available CPU memory"
         )
+
+
+@pytest.mark.parametrize("qwen38_model_dir", ["bf16", "fp8"], indirect=True)
+@pytest.mark.skipif(
+    bool(torch.version.cuda or torch.version.hip), reason="CPU vLLM wheel required"
+)
+def test_qwen38_cpu_matches_uncompiled(qwen38_model_dir, request):
+    """Run BF16 and, on supported CPUs, FP8 two-layer model parity."""
+    from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
+
+    variant = request.node.callspec.params["qwen38_model_dir"]
+    if variant == "fp8":
+        from vllm import _custom_ops as ops
+
+        has_amx = getattr(torch.cpu, "_is_amx_tile_supported", lambda: False)()
+        if not has_amx or not getattr(ops, "_supports_cpu_fp8_w8a16", False):
+            pytest.skip(
+                "vLLM block-FP8 CPU kernels require AMX and the compiled FP8 op"
+            )
+
+    _require_qwen38_cpu_memory()
     _compare(
         qwen38_model_dir,
         CompilationConfig(
@@ -355,4 +355,54 @@ def test_qwen38_cpu_matches_uncompiled(qwen38_model_dir, request):
             cudagraph_mode=CUDAGraphMode.NONE,
         ),
         expect_fp8=variant == "fp8",
+    )
+
+
+@pytest.mark.parametrize("qwen38_model_dir", ["bf16"], indirect=True)
+@pytest.mark.skipif(
+    bool(torch.version.cuda or torch.version.hip), reason="CPU vLLM wheel required"
+)
+def test_qwen38_iree_cpu_matches_uncompiled(qwen38_model_dir, monkeypatch, tmp_path):
+    """Run BF16 Qwen3.8 generation with LLVM CPU kernels and check vLLM parity."""
+    import backend_spy
+    from kashi.iree_backend import compile_iree_fx
+    from kashi.iree_runtime import _SegmentTarget
+    from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
+
+    _require_qwen38_cpu_memory()
+    monkeypatch.setenv("KASHI_IREE_EXECUTION", "iree")
+    invoke = _SegmentTarget.__call__
+    cpu = torch.device("cpu")
+    executions = 0
+
+    def record_segment(target, *args):
+        nonlocal executions
+        assert target.runtime.device == cpu
+        result = invoke(target, *args)
+        executions += 1
+        return result
+
+    def compile_iree(gm, _inputs):
+        compilation = compile_iree_fx(gm, output_dir=tmp_path)
+        assert compilation.vmfb_path is not None and compilation.vmfb_path.is_file()
+
+        def run(*args):
+            # Require a compiled CPU call during generation, not just warmup.
+            before = executions
+            result = compilation.graph(*args)
+            assert executions > before
+            return result
+
+        return run
+
+    monkeypatch.setattr(_SegmentTarget, "__call__", record_segment)
+    monkeypatch.setattr(backend_spy, "compile_fx", compile_iree)
+    _compare(
+        qwen38_model_dir,
+        CompilationConfig(
+            mode=CompilationMode.DYNAMO_TRACE_ONCE,
+            backend=VLLM_BACKEND,
+            cudagraph_mode=CUDAGraphMode.NONE,
+        ),
+        expect_fp8=False,
     )

@@ -9,6 +9,7 @@ permissions:
 
 env:
   SCCACHE_GHA_ENABLED: "true"
+  KASHI_USE_PUBLISHED_IREE_SDK: "ON"
 
 jobs:
   mutation:

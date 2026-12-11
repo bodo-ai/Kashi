@@ -46,10 +46,12 @@ bool supportsBoundaryType(Type type) {
   return isa<Torch::BaseTensorType, Torch::ListType, Torch::IntType>(type);
 }
 
+/// Recognize opaque Torch operations assigned to the driver.
 bool isCustomOp(Operation &op) {
   return op.getName().getStringRef() == Torch::OperatorOp::getOperationName();
 }
 
+/// Detect tensors nested inside Torch container types.
 bool containsTensor(Type type) {
   if (isa<Torch::BaseTensorType>(type)) {
     return true;
@@ -60,6 +62,7 @@ bool containsTensor(Type type) {
   return false;
 }
 
+/// Detect integers nested inside Torch container types.
 bool containsInt(Type type) {
   if (isa<Torch::IntType>(type)) {
     return true;
@@ -70,6 +73,7 @@ bool containsInt(Type type) {
   return false;
 }
 
+/// Identify list operations that must remain in the driver.
 bool isDriverList(Operation &op, const PartitionPlan &plan) {
   StringRef name = op.getName().getStringRef();
   if (name == Torch::PrimListConstructOp::getOperationName()) {
@@ -92,6 +96,7 @@ bool isDriverList(Operation &op, const PartitionPlan &plan) {
   return false;
 }
 
+/// Recognize ATen operations explicitly retained in the driver.
 bool isExplicitBoundary(StringRef name) {
   return name == "torch.aten.size" || name.starts_with("torch.aten.size.") ||
          name == "torch.aten.sym_size" ||
@@ -103,6 +108,9 @@ bool isExplicitBoundary(StringRef name) {
          name == "torch.aten.unsafe_split_with_sizes" ||
          name.starts_with("torch.aten.unsafe_split_with_sizes.") ||
          name == "torch.aten.clone" || name.starts_with("torch.aten.clone.") ||
+         // Tensor lists are assembled in the driver. Torch-MLIR's cat
+         // lowering needs an in-segment ListConstruct, not a list argument.
+         name == Torch::AtenCatOp::getOperationName() ||
          // Copies can change devices or consume strided inputs, neither of
          // which the compiled segment ABI can represent faithfully.
          name == "torch.aten._to_copy" ||
@@ -228,6 +236,7 @@ void collectConstantClosure(Operation &op,
   }
 }
 
+/// Determine the live inputs, outputs, and constant closure of a segment.
 LogicalResult computeSegmentABI(const PartitionPlan &plan, size_t index,
                                 StringRef name, Segment &segment,
                                 llvm::DenseSet<Operation *> &neededConstants) {
@@ -275,6 +284,7 @@ LogicalResult computeSegmentABI(const PartitionPlan &plan, size_t index,
   return success();
 }
 
+/// Clone a segment body and return its live outputs.
 void populateSegmentBody(Segment &segment, const ConstantOps &constants,
                          const llvm::DenseSet<Operation *> &neededConstants,
                          Location returnLoc) {
@@ -333,6 +343,7 @@ LogicalResult outlineSegments(PartitionPlan &plan, Partition &result,
   return success();
 }
 
+/// Insert a driver call to an outlined segment and map its results.
 void callSegment(OpBuilder &builder, Location loc, const Segment &segment,
                  IRMapping &mapping) {
   if (!segment.function) {
@@ -345,6 +356,7 @@ void callSegment(OpBuilder &builder, Location loc, const Segment &segment,
   mapping.map(segment.outputs, call.getResults());
 }
 
+/// Rebuild the driver with calls replacing outlined runs.
 void buildDriver(ModuleOp driver, const PartitionPlan &plan, func::FuncOp main,
                  func::ReturnOp ret) {
   OpBuilder builder = OpBuilder::atBlockEnd(driver.getBody());
@@ -370,6 +382,7 @@ void buildDriver(ModuleOp driver, const PartitionPlan &plan, func::FuncOp main,
 }
 } // namespace
 
+/// Split imported Torch IR into a driver and compiled segments.
 FailureOr<Partition> partitionTorchModule(
     ModuleOp source,
     const std::function<std::optional<bool>(std::string_view)> &schema) {

@@ -8,8 +8,22 @@ from gpu_test_utils import cuda_gpu_required
 from kashi.iree_cuda import _grid, create_cuda_kernel
 
 
-def test_linked_manifest_joins_original_flow_and_stable_phase_exports(tmp_path):
-    """The launcher uses all three names instead of guessing the PTX entry."""
+@pytest.mark.parametrize(
+    ("launch_attrs", "error"),
+    [
+        ("workgroup_size = [16 : index, 1 : index, 1 : index], ", None),
+        ("", "missing workgroup_size"),
+        (
+            "workgroup_size = [16 : index, 1 : index], ",
+            "workgroup_size 16 : index, 1 : index",
+        ),
+    ],
+    ids=["valid", "missing-block", "malformed-block"],
+)
+def test_linked_manifest_joins_original_flow_and_stable_phase_exports(
+    tmp_path, launch_attrs, error
+):
+    """Resolve the linked PTX entry only with a valid block shape."""
     from kashi.iree_cuda import _metadata
 
     phases = tmp_path / "phases"
@@ -25,15 +39,15 @@ stream.executable private @example {
   builtin.module { func.func @kashi_kernel_0() { return } }
 }
 """)
-    (phases / "module.executable-targets.mlir").write_text("""
-hal.executable private @example {
-  hal.executable.variant public @cuda_nvptx_fb target(#target) {
-    hal.executable.export public @kashi_kernel_0 ordinal(0) layout(#layout) count(%arg0: !hal.device) -> (index, index, index) {
+    (phases / "module.executable-targets.mlir").write_text(f"""
+hal.executable private @example {{
+  hal.executable.variant public @cuda_nvptx_fb target(#target) {{
+    hal.executable.export public @kashi_kernel_0 ordinal(0) layout(#layout) count(%arg0: !hal.device) -> (index, index, index) {{
       %c1 = arith.constant 1 : index
       hal.return %c1, %c1, %c1 : index, index, index
-    } <workgroup_size = [16 : index, 1 : index, 1 : index], subgroup_size = 32>
-  }
-}
+    }} <{launch_attrs}subgroup_size = 32>
+  }}
+}}
 """)
     (tmp_path / "kernel_0.ptx").write_text(".visible .entry linked_entry() { ret; }")
     (tmp_path / "kernel_manifest.json").write_text(
@@ -49,6 +63,10 @@ hal.executable private @example {
             }
         )
     )
+    if error is not None:
+        with pytest.raises(NotImplementedError, match=error):
+            _metadata(tmp_path, "example", "entry")
+        return
     metadata = _metadata(tmp_path, "example", "entry")
     assert metadata[7] == (16, 1, 1)
     assert metadata[10] == "linked_entry"
@@ -281,6 +299,20 @@ def test_workgroup_grid_arithmetic(op, lhs, rhs, expected):
     """
     args = ["%device: !hal.device", "%lhs: index", "%rhs: index"]
     assert _grid(args, body, {}, [lhs, rhs], "test") == (expected, 1, 1)
+
+
+@pytest.mark.parametrize(("predicate", "expected"), [("slt", 1), ("ult", 2)])
+def test_workgroup_grid_comparison_uses_index_signedness(predicate, expected):
+    """An all-ones index is below zero only for a signed comparison."""
+    body = f"""
+      %one = arith.constant 1 : index
+      %two = arith.constant 2 : index
+      %condition = arith.cmpi {predicate}, %lhs, %rhs : index
+      %result = arith.select %condition, %one, %two : index
+      hal.return %result, %one, %one : index, index, index
+    """
+    args = ["%device: !hal.device", "%lhs: index", "%rhs: index"]
+    assert _grid(args, body, {}, [-1, 0], "test") == (expected, 1, 1)
 
 
 @pytest.mark.parametrize("op", ["divui", "ceildivui"])

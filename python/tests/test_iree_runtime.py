@@ -1,15 +1,16 @@
-"""Exercise the runtime segment bridge with compiled CUDA and HIP VM functions."""
+"""Exercise the segment bridge with real CPU, CUDA, and HIP VM functions."""
 
 import ctypes
 import gc
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from gpu_test_utils import cuda_gpu_required, probe_cuda_target
 
 compiler = pytest.importorskip("iree.compiler")
-pytest.importorskip("iree.runtime")
+rt = pytest.importorskip("iree.runtime")
 
 from kashi import iree_runtime
 from kashi.iree_runtime import runtime_segment_handlers
@@ -447,3 +448,173 @@ def test_runtime_rejects_cuda_graph_capture(compiled_module):
     capture = torch.cuda.CUDAGraph()
     with torch.cuda.graph(capture), pytest.raises(RuntimeError, match="capture"):
         graph(source, 2)
+
+
+@pytest.fixture(scope="module")
+def cpu_device():
+    return rt.get_driver("local-task").create_default_device()
+
+
+def test_cpu_runtime_rejects_cuda_hint_for_nested_cpu_tensor(tmp_path):
+    runtime = iree_runtime._RuntimeModule(tmp_path / "segment.vmfb", "cuda:0", ())
+    with pytest.raises(RuntimeError, match="does not match its device hint"):
+        runtime.device_index(([1, (torch.ones(2, device="cpu"),)],))
+
+
+def test_cpu_runtime_runs_scalar_only_segment(tmp_path):
+    vmfb = compiler.compile_str(
+        """
+module {
+  func.func @scalar(%flip: i32, %x: f32) -> (f32, i32) {
+    %zero_i = arith.constant 0 : i32
+    %zero_f = arith.constant 0.0 : f32
+    %flip_bit = arith.cmpi ne, %flip, %zero_i : i32
+    %negative = arith.negf %x : f32
+    %value = arith.select %flip_bit, %negative, %x : f32
+    %positive = arith.cmpf ogt, %value, %zero_f : f32
+    %flag = arith.extui %positive : i1 to i32
+    return %value, %flag : f32, i32
+  }
+}
+""",
+        input_type="none",
+        target_backends=["llvm-cpu"],
+        extra_args=["--iree-llvmcpu-target-cpu=generic"],
+    )
+    path = tmp_path / "scalar.vmfb"
+    path.write_bytes(vmfb)
+    runtime = iree_runtime._RuntimeModule(path, "cpu", ("scalar",))
+    segment = iree_runtime._SegmentTarget(
+        runtime, "scalar", 2, ("!torch.float", "!torch.bool"), (None, None)
+    )
+
+    value, positive = segment(True, 1.25)
+    assert value == -1.25
+    assert positive is False
+    value, positive = segment(False, 2.75)
+    assert value == 2.75
+    assert positive is True
+
+
+def test_cpu_runtime_imports_nested_tensor_and_scalar_arguments(cpu_device):
+    source = torch.tensor([[1, -2], [3, 4]], dtype=torch.int16, device="cpu").T
+    imports = []
+    arguments = iree_runtime._import_argument(
+        ([True, source], (0.25, False, -8)), cpu_device, imports
+    )
+
+    assert type(arguments) is tuple
+    tensor_args, scalar_args = arguments
+    assert type(tensor_args) is list
+    assert type(scalar_args) is tuple
+    enabled, view = tensor_args
+    assert type(enabled) is int and enabled == 1
+    scale, disabled, offset = scalar_args
+    assert type(scale) is float and scale == 0.25
+    assert type(disabled) is int and disabled == 0
+    assert type(offset) is int and offset == -8
+    assert view.shape == [2, 2]
+    assert view.element_type == rt.HalElementType.SINT_16
+    np.testing.assert_array_equal(
+        view.map().asarray(view.shape, np.dtype(np.int16)), [[1, 3], [-2, 4]]
+    )
+
+
+def test_cpu_runtime_rejects_unsupported_arguments(cpu_device):
+    source = torch.tensor([1 + 2j], dtype=torch.complex64, device="cpu")
+    with pytest.raises(NotImplementedError, match=r"input dtype: torch\.complex64"):
+        iree_runtime._import_argument(source, cpu_device, [])
+    with pytest.raises(TypeError, match="segment argument: dict"):
+        iree_runtime._import_argument({"scale": 0.5}, cpu_device, [])
+
+
+@pytest.mark.parametrize(
+    ("offset", "aligned"),
+    [(0, True), (16, True), (1, False), (4, False), (15, False)],
+    ids=["base", "64-bytes-in", "4-bytes-in", "16-bytes-in", "60-bytes-in"],
+)
+def test_cpu_runtime_import_requires_aligned_storage(cpu_device, offset, aligned):
+    """A misaligned view must raise: IREE's CPU kernels would crash on it.
+
+    Generated kernels assume 64-byte aligned bindings and use aligned vector
+    loads, so importing a view that starts mid-allocation at a smaller
+    alignment faults (SIGSEGV) inside the kernel instead of reporting an error.
+    """
+    base = torch.arange(128, dtype=torch.float32)
+    # Slicing is a contiguous view: data_ptr moves by offset * 4 bytes, no copy.
+    source = base[offset : offset + 32]
+    assert (source.data_ptr() % 64 == 0) == aligned
+
+    imports = []
+    if not aligned:
+        with pytest.raises(NotImplementedError, match="64-byte aligned"):
+            iree_runtime._import_argument(source, cpu_device, imports)
+        return
+    view = iree_runtime._import_argument(source, cpu_device, imports)
+    np.testing.assert_array_equal(
+        view.map().asarray(view.shape, np.dtype(np.float32)), source.numpy()
+    )
+
+
+def _export_cpu_result(value, device, type_text):
+    (result,) = iree_runtime._export_results(
+        (value,), device, "cpu", None, (type_text,), (None,), ()
+    )
+    return result
+
+
+def test_cpu_runtime_exports_owned_tensors_from_nested_vm_results(cpu_device):
+    view = cpu_device.allocator.allocate_buffer_copy(
+        rt.MemoryType.HOST_LOCAL | rt.MemoryType.DEVICE_VISIBLE,
+        rt.BufferUsage.DEFAULT | rt.BufferUsage.MAPPING,
+        cpu_device,
+        np.array([-4, 9], dtype=np.int16),
+        rt.HalElementType.INT_16,
+    )
+    nested = rt.VmVariantList(2)
+    nested.push_ref(view.ref)
+    nested.push_float(2.5)
+    outer = rt.VmVariantList(2)
+    outer.push_int(-11)
+    outer.push_list(nested)
+
+    result = _export_cpu_result(
+        (outer.ref, [view.ref, None]),
+        cpu_device,
+        "!torch.tuple<list<any>, list<optional<vtensor>>>",
+    )
+    assert type(result) is tuple
+    vm_items, python_items = result
+    assert type(vm_items) is list and type(python_items) is list
+    count, inner_items = vm_items
+    assert type(count) is int and count == -11
+    assert type(inner_items) is list
+    first, scale = inner_items
+    assert type(scale) is float and scale == 2.5
+    second, absent = python_items
+    assert absent is None
+
+    view.get_buffer().fill_zero(0, view.byte_length)
+    del view, outer, nested
+    expected = torch.tensor([-4, 9], dtype=torch.int16, device="cpu")
+    torch.testing.assert_close(first, expected)
+    torch.testing.assert_close(second, expected)
+    first.fill_(100)
+    torch.testing.assert_close(second, expected)
+
+
+def test_cpu_runtime_rejects_unsupported_results(cpu_device):
+    opaque = rt.VmBuffer(8)
+    with pytest.raises(TypeError, match="VM result reference"):
+        _export_cpu_result(opaque.ref, cpu_device, "!torch.any")
+    with pytest.raises(TypeError, match="result: str"):
+        _export_cpu_result("unsupported", cpu_device, "!torch.any")
+
+
+def test_cpu_runtime_rejects_unknown_hal_result_dtype(cpu_device):
+    buffer = cpu_device.allocator.allocate_buffer(
+        rt.MemoryType.HOST_LOCAL, rt.BufferUsage.DEFAULT, 8
+    )
+    view = rt.HalBufferView(buffer, (1,), rt.HalElementType.COMPLEX_64)
+    with pytest.raises(NotImplementedError, match="tensor element type"):
+        _export_cpu_result([view], cpu_device, "!torch.list<vtensor>")
