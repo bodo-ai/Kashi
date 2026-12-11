@@ -71,6 +71,9 @@ def vllm_test_environment(
         "VLLM_USE_AOT_COMPILE": "0",  # the spy returns a Python callable
         "VLLM_ENABLE_V1_MULTIPROCESSING": "0",  # keep the spy in-process
         "VLLM_DISABLE_COMPILE_CACHE": "1",  # require a fresh backend invocation
+        # vLLM defaults Qwen3.5-architecture models to breakable CUDA graphs on
+        # GPUs, which forces compilation mode NONE and bypasses the backend.
+        "VLLM_USE_BREAKABLE_CUDAGRAPH": "0",
     }.items():
         monkeypatch.setenv(name, value)
     if offline:

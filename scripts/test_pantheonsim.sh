@@ -6,7 +6,9 @@ if [[ ${1-} == --rocm || ${CONDA_OVERRIDE_AMDGPU+x} ]]; then
     exit 1
 fi
 
-name="kashi-pantheonsim-$(uuidgen 2>/dev/null || printf '%s-%s-%s' "$$" "$RANDOM" "$RANDOM")"
+# Docker image names must be lowercase; macOS uuidgen prints uppercase.
+name="kashi-pantheonsim-$( (uuidgen 2>/dev/null || printf '%s-%s-%s' "$$" "$RANDOM" "$RANDOM") |
+    tr '[:upper:]' '[:lower:]')"
 cleanup() {
     docker rm -f "$name" >/dev/null 2>&1 || true
     docker image rm "$name" >/dev/null 2>&1 || true

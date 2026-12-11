@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 
 def run_with_overlay(shim_dir, pytest_args):
     # The SDK opens HIP by absolute path, so LD_LIBRARY_PATH alone is not enough.
+    amd_smi = (shim_dir / "libamd_smi.so").resolve(strict=True)
     with TemporaryDirectory() as tmp:
         overlay = Path(tmp)
         library_paths = [str(shim_dir)]
@@ -25,11 +26,9 @@ def run_with_overlay(shim_dir, pytest_args):
             for source in (package / "lib").iterdir():
                 link = lib / source.name
                 # PyTorch preloads AMD SMI through rocm_sdk, which requires a
-                # libamd_smi.so* in the SDK; the AMD SMI wheel also opens the
-                # SDK's absolute .so.27 path. Both must get the simulator's
-                # unversioned shim.
+                # libamd_smi.so* in the SDK. Link it to the simulator's shim.
                 if source.name.startswith("libamd_smi.so"):
-                    source = (shim_dir / "libamd_smi.so").resolve(strict=True)
+                    source = amd_smi
                 elif source.name.startswith(
                     ("libamdhip64.so", "libhsa-runtime64.so", "librocm_smi64.so")
                 ):
@@ -47,6 +46,9 @@ def run_with_overlay(shim_dir, pytest_args):
 
         env = os.environ.copy()
         env["PYTHONDONTWRITEBYTECODE"] = "1"
+        # The AMD SMI wheel resolves its own path and opens the real SDK's
+        # libamd_smi.so.27, bypassing the overlay; point it at the shim.
+        env["AMDSMI_LIB_OVERRIDE"] = str(amd_smi)
         env["PATH"] = os.pathsep.join((str(bin_dir), env["PATH"]))
         env["PYTHONPATH"] = os.pathsep.join(filter(None, (tmp, env.get("PYTHONPATH"))))
         env["LD_LIBRARY_PATH"] = os.pathsep.join(
