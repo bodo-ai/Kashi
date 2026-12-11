@@ -42,6 +42,84 @@ def test_cpu_kernel_executes_linked_export(cpu_relu_artifacts):
 
 
 @pytest.mark.parametrize(
+    ("tensor", "error", "message"),
+    [
+        (torch.empty(4, device="meta"), NotImplementedError, "missing CPU tensor"),
+        (torch.zeros(8)[::2], NotImplementedError, "non-contiguous tensor binding"),
+        (torch.zeros(4, dtype=torch.int32), ValueError, "tensor does not match"),
+        (torch.zeros(3), ValueError, "tensor does not match"),
+        (1, NotImplementedError, "non-tensor binding"),
+    ],
+    ids=[
+        "non-host-tensor",
+        "strided-input",
+        "wrong-dtype",
+        "wrong-static-shape",
+        "non-tensor",
+    ],
+)
+def test_cpu_kernel_rejects_incompatible_tensor(
+    cpu_relu_artifacts, tensor, error, message
+):
+    """Reject tensors the compiled export cannot safely read as dense host data."""
+    directory, executable, export, _ = cpu_relu_artifacts
+    kernel = iree_cpu.create_cpu_kernel(executable, export, artifact_dir=directory)
+    with pytest.raises(error, match=message):
+        kernel(
+            tensor,
+            workload=[],
+            argument_dims=[],
+            result_shapes=[[4]],
+            result_dtypes=[torch.float32],
+            tied_operands=[-1],
+        )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "error", "message"),
+    [
+        ({"result_dtypes": []}, ValueError, "inconsistent result metadata"),
+        ({"argument_dims": [4]}, ValueError, "argument dimensions do not match"),
+        ({"result_shapes": [[-1]]}, ValueError, "negative output shape"),
+        ({"tied_operands": [1]}, NotImplementedError, "tied operand 1"),
+        (
+            {"tied_operands": [0], "result_shapes": [[3]]},
+            NotImplementedError,
+            "result shape or dtype",
+        ),
+        (
+            {"result_shapes": [], "result_dtypes": [], "tied_operands": []},
+            NotImplementedError,
+            "flow result binding signature",
+        ),
+    ],
+    ids=[
+        "metadata-arity",
+        "unexpected-dynamic-dim",
+        "negative-size",
+        "unknown-tie",
+        "incompatible-tie",
+        "missing-output",
+    ],
+)
+def test_cpu_kernel_rejects_inconsistent_dispatch_metadata(
+    cpu_relu_artifacts, overrides, error, message
+):
+    """Reject invalid FX dispatch metadata instead of calling the native export."""
+    directory, executable, export, _ = cpu_relu_artifacts
+    kernel = iree_cpu.create_cpu_kernel(executable, export, artifact_dir=directory)
+    metadata = {
+        "workload": [],
+        "argument_dims": [],
+        "result_shapes": [[4]],
+        "result_dtypes": [torch.float32],
+        "tied_operands": [-1],
+    }
+    with pytest.raises(error, match=message):
+        kernel(torch.zeros(4), **(metadata | overrides))
+
+
+@pytest.mark.parametrize(
     ("fault", "error", "message"),
     [
         ("library", RuntimeError, r"Cannot load IREE CPU library .*absent-image"),
