@@ -50,9 +50,17 @@ _QWEN38_TRITON_PROMPTS = [
     {"prompt_token_ids": [1, 2, 3, 4, 6]},
     {"prompt_token_ids": [10, 11, 12, 13, 14, 15, 16, 17, 19]},
 ]
+# Same prompt lengths; on simulated MI300X the default prompts tie exactly in
+# BF16, while these keep top-two scores at least four BF16 ULPs apart.
+_QWEN38_ROCM_PROMPTS = [
+    {"prompt_token_ids": [1, 2, 3, 4, 8]},
+    {"prompt_token_ids": [10, 11, 12, 13, 14, 15, 16, 17, 21]},
+]
 
 
 def qwen38_prompts():
+    if torch.version.hip:
+        return _QWEN38_ROCM_PROMPTS
     return (
         _QWEN38_TRITON_PROMPTS
         if os.environ.get("KASHI_TEST_QWEN38_TRITON") == "1"
@@ -71,6 +79,9 @@ def vllm_test_environment(
         "VLLM_USE_AOT_COMPILE": "0",  # the spy returns a Python callable
         "VLLM_ENABLE_V1_MULTIPROCESSING": "0",  # keep the spy in-process
         "VLLM_DISABLE_COMPILE_CACHE": "1",  # require a fresh backend invocation
+        # vLLM defaults Qwen3.5-architecture models to breakable CUDA graphs on
+        # GPUs, which forces compilation mode NONE and bypasses the backend.
+        "VLLM_USE_BREAKABLE_CUDAGRAPH": "0",
     }.items():
         monkeypatch.setenv(name, value)
     if offline:
@@ -272,6 +283,25 @@ def _qwen38_dummy_loader():
 
 
 @contextmanager
+def _qwen38_compilable_model():
+    """Select vLLM's torch.compile Qwen3.5 model instead of the GPU eager one.
+
+    On CUDA and ROCm, vLLM maps Qwen3.5 architectures to eager models without
+    ``@support_torch_compile``, so the backend under test is never invoked.
+    """
+    from vllm import ModelRegistry
+
+    # These integration engines disable multiprocessing, so the in-process
+    # registry decides the model class. The original entry is always restored.
+    with patch.dict(ModelRegistry.models):
+        ModelRegistry.register_model(
+            "Qwen3_5ForConditionalGeneration",
+            "vllm.model_executor.models.qwen3_5:Qwen3_5ForConditionalGeneration",
+        )
+        yield
+
+
+@contextmanager
 def _qwen38_cpu_attention_profile():
     """Initialize skipped CPU attention outputs during vLLM's dummy profile run."""
     from vllm.platforms import current_platform
@@ -344,7 +374,11 @@ def generate_qwen38(
         if os.environ.get("KASHI_TEST_QWEN38_TRITON") == "1"
         else {}
     )
-    with _qwen38_dummy_loader(), _qwen38_cpu_attention_profile():
+    with (
+        _qwen38_compilable_model(),
+        _qwen38_dummy_loader(),
+        _qwen38_cpu_attention_profile(),
+    ):
         return generate(
             model_dir,
             compilation_config,

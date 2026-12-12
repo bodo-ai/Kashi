@@ -21,7 +21,8 @@ from kashi.aliasing import check_in_place, shares_graph_input, view_sources
 # ``rebuild_fx`` expands that back into the vLLM op writing a fresh buffer.
 # vLLM's GDN attention ops, which write ``core_attn_out``, are handled the same
 # way through ``kashi`` ops of the same name. Their result shape cannot be
-# derived from their other operands, so the functional ops take it as ``size``.
+# derived from their other operands, so the functional ops take it as ``size``,
+# and ``zeroed`` records whether the buffer was zeros or uninitialized.
 # vLLM's ``silu_and_mul``, which writes its first argument, is handled like them.
 # vLLM's ``mrope`` rotates its inputs ``query`` and ``key`` in place. The
 # functional ``kashi::mrope`` returns them, and ``rebuild_fx`` restores the
@@ -52,15 +53,15 @@ def _(query, key, value, layer_name, kv_cache_dummy_dep=None):
     return torch.empty_like(query, memory_format=torch.contiguous_format)
 
 
-def _fake_gdn(mixed_qkv, b, a, size, layer_name):
-    return mixed_qkv.new_zeros(size)
+def _fake_gdn(mixed_qkv, b, a, size, zeroed, layer_name):
+    return mixed_qkv.new_zeros(size) if zeroed else mixed_qkv.new_empty(size)
 
 
 for _name in sorted(_GDN_OPS):
     _name = _name.removeprefix("vllm::")
     _LIB.define(
         f"{_name}(Tensor mixed_qkv, Tensor b, Tensor a, SymInt[] size, "
-        f"{get_opaque_type_name(_LayerName)} layer_name) -> Tensor"
+        f"bool zeroed, {get_opaque_type_name(_LayerName)} layer_name) -> Tensor"
     )
     torch.library.register_fake(f"kashi::{_name}", _fake_gdn, lib=_LIB)
 
@@ -807,8 +808,8 @@ def _functionalize_gdn(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
 
     The kernel can leave all or part of its output buffer unwritten (e.g. it
     returns early during profiling), so the buffer's initial contents are
-    observable. Only safe when they are known to be zeros, which ``rebuild_fx``
-    recreates.
+    observable. Only safe for a fresh zeros or uninitialized (vLLM's CUDA
+    path) buffer, which ``rebuild_fx`` recreates as recorded in ``zeroed``.
 
     Calls with ``use_aiter``, which write a second buffer, are left unchanged:
     the MLIR does not model their writes.
@@ -824,13 +825,17 @@ def _functionalize_gdn(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
     qkv, b, a, output, layer_name, *use_aiter = decompose.bind_arguments(node)
     if any(use_aiter):
         return
-    size = _fresh_buffer_size(
-        graph, node, output, qkv, {torch.ops.aten.zeros.default: 0}, reject
-    )
+    factories = {
+        torch.ops.aten.zeros.default: 0,
+        torch.ops.aten.empty.memory_format: 0,
+    }
+    size = _fresh_buffer_size(graph, node, output, qkv, factories, reject)
+    zeroed = output.target is torch.ops.aten.zeros.default
     name = node.target._schema.name.removeprefix("vllm::")
     with graph.inserting_before(node):
         result = graph.call_function(
-            getattr(torch.ops.kashi, name).default, (qkv, b, a, size, layer_name)
+            getattr(torch.ops.kashi, name).default,
+            (qkv, b, a, size, zeroed, layer_name),
         )
     result.meta = dict(output.meta)
     graph.erase_node(node)

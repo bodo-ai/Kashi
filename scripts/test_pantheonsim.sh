@@ -6,7 +6,9 @@ if [[ ${1-} == --rocm || ${CONDA_OVERRIDE_AMDGPU+x} ]]; then
     exit 1
 fi
 
-name="kashi-pantheonsim-$(uuidgen 2>/dev/null || printf '%s-%s-%s' "$$" "$RANDOM" "$RANDOM")"
+# Docker image names must be lowercase; macOS uuidgen prints uppercase.
+name="kashi-pantheonsim-$( (uuidgen 2>/dev/null || printf '%s-%s-%s' "$$" "$RANDOM" "$RANDOM") |
+    tr '[:upper:]' '[:lower:]')"
 cleanup() {
     docker rm -f "$name" >/dev/null 2>&1 || true
     docker image rm "$name" >/dev/null 2>&1 || true
@@ -27,6 +29,7 @@ docker create --tty --name "$name" --platform linux/amd64 \
     -e VGPU_GPU=nvidia/h100 -e CONDA_OVERRIDE_CUDA=13.0 \
     -e CONDA_OVERRIDE_CUDA_ARCH=9.0 -e CMAKE_GENERATOR=Ninja \
     -e VGPU_MEMORY_RAM_MB=4096 -e KASHI_TEST_QWEN38_TRITON=1 \
+    -e FLASHINFER_USE_CUDA_NORM=1 \
     -e CMAKE_LINKER_TYPE=MOLD -e SCCACHE_GHA_ENABLED=false \
     "$name" -euo pipefail -c '
         tar -C /checkout --exclude=./.git --exclude=./.pixi --exclude=./build \

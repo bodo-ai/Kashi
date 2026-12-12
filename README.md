@@ -4,7 +4,7 @@ An experimental ML compiler that captures PyTorch FX graphs, translates them to 
 
 ## Development setup
 
-Install [Pixi 0.84.2 or newer](https://pixi.sh/latest/installation/). The supported development platforms are Linux x86-64 and macOS on Apple silicon. On macOS, install Xcode Command Line Tools (`xcode-select --install`), including the Apple SDK.
+Install [Pixi 0.86.0 or newer](https://pixi.sh/latest/installation/). The supported development platforms are Linux x86-64 and macOS on Apple silicon. On macOS, install Xcode Command Line Tools (`xcode-select --install`), including the Apple SDK.
 
 ```sh
 pixi install --locked
@@ -98,12 +98,12 @@ The default Pixi environment selects a locked platform based on the host. GPU va
 
 | Platform | Requirements | Python / PyTorch |
 | --- | --- | --- |
-| `linux-64-cuda` | NVIDIA driver supporting CUDA 13.0, compute capability 7.5+, glibc 2.39+ | 3.12 / 2.14.0 CUDA 13.0 |
-| `linux-64-rocm` | AMD GPU, compatible ROCm driver, glibc 2.39+ | 3.12 / 2.13.0 ROCm 10.0 |
-| `linux-64-cpu` | glibc 2.39+ | 3.12 / 2.14.0 CPU |
-| `osx-arm64-cpu` | macOS 14+ on Apple silicon | 3.12 / 2.14.0 |
+| `linux-64-cuda` | NVIDIA driver supporting CUDA 13.0, compute capability 7.5+, glibc 2.39+ | 3.14 / 2.14.0 CUDA 13.0 |
+| `linux-64-rocm` | AMD GPU, compatible ROCm driver, glibc 2.39+ | 3.14 / 2.13.0 ROCm 10.1 |
+| `linux-64-cpu` | glibc 2.39+ | 3.14 / 2.14.0 CPU |
+| `osx-arm64-cpu` | macOS 14+ on Apple silicon | 3.14 / 2.14.0 |
 
-All variants use vLLM 0.33.0 and IREE compiler/runtime 3.14.0. Python 3.12 and the shared Linux glibc requirement avoid a [Pixi lock validation bug](https://github.com/prefix-dev/pixi/issues/7040) with differing rich-platform wheel tags. ROCm uses PyTorch 2.13 to match its upstream vLLM wheel. Pixi detects AMD GPU presence but does not check ROCm driver compatibility or guarantee that the wheel supports the detected GPU; consult the [vLLM GPU requirements](https://docs.vllm.ai/en/v0.33.0/getting_started/installation/gpu/). Upstream macOS CPU support in vLLM is experimental.
+All variants use vLLM 0.35.0 and IREE compiler/runtime 3.14.0. A single Python version (3.14) and the shared Linux glibc requirement avoid a [Pixi lock validation bug](https://github.com/prefix-dev/pixi/issues/7040) with differing rich-platform wheel tags. ROCm uses PyTorch 2.13 to match its upstream vLLM wheel. On CUDA, torchvision 0.29.2 and torchaudio 2.11.1 come from PyPI: vLLM pins them, and the PyTorch CUDA 13.0 index has no builds of those versions. Pixi detects AMD GPU presence but does not check ROCm driver compatibility or guarantee that the wheel supports the detected GPU; consult the [vLLM GPU requirements](https://docs.vllm.ai/en/v0.35.0/getting_started/installation/gpu/). Upstream macOS CPU support in vLLM is experimental.
 
 On ROCm, vLLM also loads FlyDSL, whose MLIR Python bindings conflict with IREE's. Importing `kashi` makes later `iree.compiler` imports use a compatible copy of IREE's bindings, cached in `~/.cache/kashi/iree-libs` (or `$XDG_CACHE_HOME/kashi/iree-libs`). Import `kashi` before `iree.compiler`; if FlyDSL is installed, the opposite order raises an `ImportError`.
 

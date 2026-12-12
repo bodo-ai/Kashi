@@ -56,19 +56,19 @@ This section is specialized to `vllm::unified_attention_with_output` (vLLM 0.33 
 
 `vllm::cpu_gdn_attention_core(mixed_qkv, b, a, core_attn_out, layer_name) -> ()` writes `core_attn_out`, which vLLM allocates with `torch.zeros`. Two things differ from `unified_attention_with_output`:
 
-- **The buffer's initial contents are observable.** The kernel returns without writing when there is no attention metadata (profiling) or there are no actual tokens, and it otherwise writes only the scheduled tokens. The rebuilt buffer must therefore be zeroed.
+- **The buffer's initial contents are observable.** The kernel returns without writing when there is no attention metadata (profiling) or there are no actual tokens, and it otherwise writes only the scheduled tokens. The rebuilt buffer must therefore be allocated as the input graph did: zeroed, or uninitialized for `vllm::qwen_gdn_attention_core` on CUDA (vLLM 0.35+), where vLLM relies on unwritten rows never reaching sampled outputs.
 - **The result shape cannot be derived from the other operands** (`head_v_dim` is not a dimension of any of them), so the functional op takes it as an operand.
 
-**Dummy op.** `kashi::cpu_gdn_attention_core(Tensor mixed_qkv, Tensor b, Tensor a, SymInt[] size, <opaque> layer_name) -> Tensor`. The fake impl returns `mixed_qkv.new_zeros(size)`; there is no real kernel.
+**Dummy op.** `kashi::cpu_gdn_attention_core(Tensor mixed_qkv, Tensor b, Tensor a, SymInt[] size, bool zeroed, <opaque> layer_name) -> Tensor`. `zeroed` records whether the buffer came from `zeros` (true) or `empty` (false). The fake impl returns `mixed_qkv.new_zeros(size)` or `mixed_qkv.new_empty(size)` accordingly; there is no real kernel.
 
 **Importer.** The call is rejected (`NotImplementedError` naming the node) when:
-- `core_attn_out` is not itself the result of `aten.zeros` (`empty`, views, graph inputs and a buffer already written by another call are rejected);
+- `core_attn_out` is not itself the result of `aten.zeros` or `aten.empty.memory_format` (views, graph inputs and a buffer already written by another call are rejected);
 - `core_attn_out` and `mixed_qkv` differ in dtype or device, which the rebuilt buffer takes from `mixed_qkv`;
 - `core_attn_out` has any use before the call. Such a use could write to the buffer or create another alias, so no separate alias analysis is needed.
 
-Otherwise the call becomes the dummy, with the `zeros` call's size as `size`. All other uses of the buffer read the result, and the dead `zeros` is removed.
+Otherwise the call becomes the dummy, with the allocation's size as `size` and `zeroed` set by its kind. All other uses of the buffer read the result, and the dead allocation is removed.
 
-**Rebuild.** `torch.operator "torch.kashi.cpu_gdn_attention_core"` (exactly 5 operands and 1 result) becomes `aten.new_zeros(mixed_qkv, size)` followed by `torch.ops.vllm.cpu_gdn_attention_core.default(mixed_qkv, b, a, buffer, layer_name)`; the MLIR result maps to the buffer.
+**Rebuild.** `torch.operator "torch.kashi.cpu_gdn_attention_core"` (exactly 6 operands, a constant bool `zeroed`, and 1 result) becomes `aten.new_zeros(mixed_qkv, size)` (or `aten.new_empty` when `zeroed` is false) followed by `torch.ops.vllm.cpu_gdn_attention_core.default(mixed_qkv, b, a, buffer, layer_name)`; the MLIR result maps to the buffer.
 
 `vllm::qwen_gdn_attention_core` follows the same pattern; see [below](#rocm-qwen38-ops). The other GDN ops (e.g. `vllm::qwen_gdn_attention_core_fused_norm_packed`) are not functionalized.
 
@@ -78,7 +78,7 @@ Otherwise the call becomes the dummy, with the `zeros` call's size as `size`. Al
 
 | vLLM op | Writes | Functional op |
 | --- | --- | --- |
-| `vllm::qwen_gdn_attention_core` | `core_attn_out`, from `zeros` | `kashi::qwen_gdn_attention_core(mixed_qkv, b, a, size, layer_name) -> Tensor` |
+| `vllm::qwen_gdn_attention_core` | `core_attn_out`, from `zeros` (or `empty` on CUDA) | `kashi::qwen_gdn_attention_core(mixed_qkv, b, a, size, zeroed, layer_name) -> Tensor` |
 | `_C::silu_and_mul` | its first argument, from `empty` | `kashi::silu_and_mul(input, size) -> Tensor` |
 | `vllm::mrope` | its inputs `query` and `key` | `kashi::mrope(<same arguments>) -> (Tensor, Tensor)` |
 | Triton launch (`triton_kernel_wrapper_mutation`, e.g. vLLM's fused QK norm, RoPE and gate) | the tensors its kernel stores to, from `empty` | `kashi::triton_launch_functional(tensors, integers, sizes, template, allocations, written) -> Tensor[]` |
