@@ -50,9 +50,17 @@ _QWEN38_TRITON_PROMPTS = [
     {"prompt_token_ids": [1, 2, 3, 4, 6]},
     {"prompt_token_ids": [10, 11, 12, 13, 14, 15, 16, 17, 19]},
 ]
+# Same prompt lengths; on simulated MI300X the default prompts tie exactly in
+# BF16, while these keep top-two scores at least four BF16 ULPs apart.
+_QWEN38_ROCM_PROMPTS = [
+    {"prompt_token_ids": [1, 2, 3, 4, 8]},
+    {"prompt_token_ids": [10, 11, 12, 13, 14, 15, 16, 17, 21]},
+]
 
 
 def qwen38_prompts():
+    if torch.version.hip:
+        return _QWEN38_ROCM_PROMPTS
     return (
         _QWEN38_TRITON_PROMPTS
         if os.environ.get("KASHI_TEST_QWEN38_TRITON") == "1"
