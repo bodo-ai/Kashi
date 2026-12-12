@@ -98,28 +98,32 @@ def test_mutating_boundary_keeps_wiring_and_source_allocation_device(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "dtype, output_dtype, copy, memory_format, non_blocking, keeps_boundary",
+    "dtype, output_dtype, copy, memory_format, non_blocking, placement",
     [
-        ("6", "f32", "false", "%none", "false", False),
-        ("6", "f32", "false", "%preserve", "true", False),
-        ("3", "si32", "false", "%none", "false", True),
-        ("6", "f32", "true", "%none", "false", True),
-        ("6", "f32", "false", "%channels_last", "false", True),
-        (None, "f32", "false", "%none", "false", True),
+        ("6", "f32", "false", "%none", "false", "folded"),
+        ("6", "f32", "false", "%preserve", "true", "folded"),
+        ("3", "si32", "false", "%none", "false", "segment"),
+        ("3", "si32", "false", "%preserve", "false", "segment"),
+        ("6", "f32", "true", "%none", "false", "driver"),
+        ("6", "f32", "false", "%channels_last", "false", "driver"),
+        ("3", "si32", "false", "%channels_last", "false", "driver"),
+        (None, "f32", "false", "%none", "false", "driver"),
     ],
     ids=[
         "identity",
         "preserve-format",
         "conversion",
+        "conversion-preserve-format",
         "copy",
         "reformat",
+        "conversion-reformat",
         "dynamic-dtype",
     ],
 )
-def test_dtype_cast_splits_only_when_not_proven_identity(
-    tmp_path, dtype, output_dtype, copy, memory_format, non_blocking, keeps_boundary
+def test_dtype_cast_placement(
+    tmp_path, dtype, output_dtype, copy, memory_format, non_blocking, placement
 ):
-    """An identity cast must not prevent neighboring math from sharing a segment."""
+    """Keep neighboring math together only for casts with proven semantics."""
     input_type = "!torch.vtensor<[1,2,2,2],f32>"
     output_type = f"!torch.vtensor<[1,2,2,2],{output_dtype}>"
     dtype_arg = ", %dtype: !torch.int" if dtype is None else ""
@@ -149,10 +153,16 @@ module {{
     ]
     expected = (
         ["func.call", "torch.aten.to.dtype", "func.call"]
-        if keeps_boundary
+        if placement == "driver"
         else ["func.call"]
     )
     assert boundaries == expected
+    segment_ops = [
+        op.name
+        for func in result.module.body.operations
+        for op in _ops(func.regions[0].blocks[0])
+    ]
+    assert ("torch.aten.to.dtype" in segment_ops) == (placement == "segment")
 
 
 def test_split_view_mutation_retains_original_base(tmp_path):

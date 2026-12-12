@@ -202,10 +202,38 @@ def _normalize(
         decompose.decompose_custom_ops(graph)
     if promote_iree_sigmoid:
         _promote_iree_op(graph)
+    _keep_strided_dtype_changes_in_driver(graph)
 
     graph.eliminate_dead_code(is_impure_node=_is_impure)
     graph.lint()
     return torch.fx.GraphModule(gm, graph)
+
+
+def _keep_strided_dtype_changes_in_driver(graph: torch.fx.Graph) -> None:
+    """Keep conversions that consume strided inputs out of the dense ABI."""
+    for node in graph.find_nodes(op="call_function", target=torch.ops.aten.to.dtype):
+        source, dtype, non_blocking, _, memory_format = decompose.bind_arguments(node)
+        value = source.meta.get("val")
+        if (
+            not isinstance(value, torch.Tensor)
+            or not isinstance(dtype, torch.dtype)
+            or value.dtype == dtype
+            or value.is_contiguous()
+        ):
+            continue
+        # A dtype change already requires fresh storage. Expressing it as a
+        # copy keeps PyTorch's original stride handling without an extra copy.
+        _replace(
+            graph,
+            node,
+            torch.ops.aten._to_copy.default,
+            (source,),
+            {
+                "dtype": dtype,
+                "non_blocking": non_blocking,
+                "memory_format": memory_format,
+            },
+        )
 
 
 def _promote_iree_op(

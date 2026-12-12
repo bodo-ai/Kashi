@@ -24,6 +24,7 @@
 //                                                        Python: rebuild FX
 
 #include "kashi/iree_compiler.h"
+#include "iree_dtype_cast.h"
 #include "kashi/iree_partition.h"
 #include "kashi/kernel_manifest.h"
 
@@ -42,9 +43,6 @@
 #include "mlir/CAPI/IR.h"
 #include "mlir/IR/Matchers.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
-#include "torch-mlir/Dialect/Torch/IR/TorchTypes.h"
-#include "torch-mlir/Dialect/Torch/Utils/TorchUpstream.h"
-#include "torch-mlir/Dialect/Torch/Utils/Utils.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
@@ -346,65 +344,15 @@ struct PartitionResult {
   bool empty;
 };
 
-/// Compare an ATen dtype literal with the input's MLIR element type.
-bool matchesTorchDtype(int64_t dtype, Type elementType) {
-  using torch::torch_upstream::ScalarType;
-  if (dtype < 0 || dtype >= static_cast<int64_t>(ScalarType::NumOptions)) {
-    return false;
-  }
-  const auto scalarType = static_cast<ScalarType>(dtype);
-  // Torch-MLIR's mapping aborts for scalar IDs it doesn't support. Only ask
-  // it about supported PyTorch dtypes; leave the rest in the driver.
-  switch (scalarType) {
-  case ScalarType::Bool:
-  case ScalarType::Byte:
-  case ScalarType::Char:
-  case ScalarType::Short:
-  case ScalarType::Int:
-  case ScalarType::Long:
-  case ScalarType::UInt32:
-  case ScalarType::Half:
-  case ScalarType::BFloat16:
-  case ScalarType::Float:
-  case ScalarType::Double:
-  case ScalarType::ComplexHalf:
-  case ScalarType::ComplexFloat:
-  case ScalarType::ComplexDouble:
-  case ScalarType::QUInt8:
-  case ScalarType::QInt8:
-  case ScalarType::QInt32:
-  case ScalarType::Float8_e5m2:
-  case ScalarType::Float8_e4m3fn:
-  case ScalarType::Float8_e5m2fnuz:
-  case ScalarType::Float8_e4m3fnuz:
-  case ScalarType::Float8_e8m0fnu:
-  case ScalarType::Float4_e2m1fn_x2:
-    return Torch::getTypeForScalarType(elementType.getContext(), scalarType)
-               .value() == elementType;
-  default:
-    return false;
-  }
-}
-
 /// Remove casts that return the exact input tensor before outlining segments.
 void foldIdentityDtypeCasts(ModuleOp module) {
   module.walk([](Torch::AtenToDtypeOp cast) {
     Value input = cast.getSelf();
     auto type = dyn_cast<Torch::BaseTensorType>(input.getType());
     bool copy;
-    int64_t dtype;
     if (!type || type != cast.getType() || !type.hasDtype() ||
         !matchPattern(cast.getCopy(), Torch::m_TorchConstantBool(&copy)) ||
-        copy ||
-        !matchPattern(cast.getDtype(), Torch::m_TorchConstantInt(&dtype)) ||
-        !matchesTorchDtype(dtype, type.getDtype())) {
-      return;
-    }
-    Value format = cast.getMemoryFormat();
-    int64_t memoryFormat;
-    if (!isa<Torch::NoneType>(format.getType()) &&
-        (!matchPattern(format, Torch::m_TorchConstantInt(&memoryFormat)) ||
-         memoryFormat != torch::torch_upstream::MemoryFormat::Preserve)) {
+        copy || !isLayoutPreservingDtypeCast(cast, type.getDtype())) {
       return;
     }
     // This overload cannot change devices. With no copy or layout change,

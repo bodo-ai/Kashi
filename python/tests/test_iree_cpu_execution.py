@@ -95,6 +95,28 @@ def test_cpu_custom_op_boundary_preserves_mutation(tmp_path, monkeypatch, mode):
     torch.testing.assert_close(actual, -torch.relu(x))
 
 
+@pytest.mark.parametrize("mode", ["native", "iree"])
+@pytest.mark.parametrize("strided", [False, True], ids=["dense", "strided"])
+def test_cpu_dtype_changes_preserve_rounding(tmp_path, monkeypatch, mode, strided):
+    """Compiling through casts must preserve rounding and accept strided inputs."""
+    from kashi.iree_backend import compile_iree_fx
+
+    monkeypatch.setenv("KASHI_IREE_EXECUTION", mode)
+    torch._dynamo.reset()
+
+    def backend(gm, example_inputs):
+        return compile_iree_fx(gm, output_dir=tmp_path).graph.forward
+
+    def model(x):
+        return x.to(torch.bfloat16).float() + 1.0
+
+    x = torch.linspace(-3.1, 3.2, 80).reshape(10, 8)
+    if strided:
+        x = x[:, ::2]
+    compiled = torch.compile(model, backend=backend, fullgraph=True)
+    torch.testing.assert_close(compiled(x), model(x), rtol=0, atol=0)
+
+
 def test_cpu_runtime_accepts_noncontiguous_input(tmp_path, monkeypatch):
     """The IREE bridge packs strided CPU input without changing its values."""
     from kashi.iree_backend import compile_iree_fx

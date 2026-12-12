@@ -2,6 +2,7 @@
 // shape and container boundaries in the driver in their original order.
 
 #include "kashi/iree_partition.h"
+#include "iree_dtype_cast.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
@@ -125,6 +126,23 @@ bool isExplicitBoundary(StringRef name) {
          name.starts_with("torch.aten.new_empty_");
 }
 
+/// A real dtype change cannot return the input, unlike a same-dtype `to`.
+bool isValueDtypeConversion(Operation &op) {
+  auto cast = dyn_cast<Torch::AtenToDtypeOp>(&op);
+  if (!cast) {
+    return false;
+  }
+  auto input = dyn_cast<Torch::ValueTensorType>(cast.getSelf().getType());
+  auto result = dyn_cast<Torch::ValueTensorType>(cast.getType());
+  if (!input || !input.hasDtype() || !result || !result.hasDtype()) {
+    return false;
+  }
+  Type from = input.getDtype();
+  Type to = result.getDtype();
+  return from != to && from.isIntOrFloat() && to.isIntOrFloat() &&
+         isLayoutPreservingDtypeCast(cast, to);
+}
+
 /// Determine whether the PyTorch driver must retain this operation.
 FailureOr<bool> isDriverBoundary(
     Operation &op, const PartitionPlan &plan,
@@ -141,12 +159,13 @@ FailureOr<bool> isDriverBoundary(
     if (!it->second) {
       return op.emitError("unknown ATen schema: ") << name;
     }
-    boundary = boundary || *it->second;
+    boundary = boundary || (*it->second && !isValueDtypeConversion(op));
   } else if (name.starts_with("torch.aten.")) {
     if (!op.getName().isRegistered()) {
       return op.emitError("unknown ATen operation: ") << name;
     }
-    boundary = boundary || !op.hasTrait<Torch::OpTrait::HasValueSemantics>();
+    boundary = boundary || (!op.hasTrait<Torch::OpTrait::HasValueSemantics>() &&
+                            !isValueDtypeConversion(op));
   }
   if (!boundary && !name.starts_with("torch.aten.") &&
       !name.starts_with("torch.constant.") &&
