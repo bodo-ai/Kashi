@@ -28,6 +28,7 @@
 #include "kashi/kernel_manifest.h"
 
 #include <cassert>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -39,6 +40,11 @@
 #include "iree/compiler/embedding_api.h"
 #include "iree/compiler/mlir_interop.h"
 #include "mlir/CAPI/IR.h"
+#include "mlir/IR/Matchers.h"
+#include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
+#include "torch-mlir/Dialect/Torch/IR/TorchTypes.h"
+#include "torch-mlir/Dialect/Torch/Utils/TorchUpstream.h"
+#include "torch-mlir/Dialect/Torch/Utils/Utils.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
@@ -50,6 +56,7 @@ namespace kashi {
 namespace {
 using namespace mlir;
 using llvm::StringLiteral;
+namespace Torch = torch::Torch;
 namespace fs = std::filesystem;
 
 template <auto Destroy> struct Deleter {
@@ -339,11 +346,82 @@ struct PartitionResult {
   bool empty;
 };
 
+/// Compare an ATen dtype literal with the input's MLIR element type.
+bool matchesTorchDtype(int64_t dtype, Type elementType) {
+  using torch::torch_upstream::ScalarType;
+  if (dtype < 0 || dtype >= static_cast<int64_t>(ScalarType::NumOptions)) {
+    return false;
+  }
+  const auto scalarType = static_cast<ScalarType>(dtype);
+  // Torch-MLIR's mapping aborts for scalar IDs it doesn't support. Only ask
+  // it about supported PyTorch dtypes; leave the rest in the driver.
+  switch (scalarType) {
+  case ScalarType::Bool:
+  case ScalarType::Byte:
+  case ScalarType::Char:
+  case ScalarType::Short:
+  case ScalarType::Int:
+  case ScalarType::Long:
+  case ScalarType::UInt32:
+  case ScalarType::Half:
+  case ScalarType::BFloat16:
+  case ScalarType::Float:
+  case ScalarType::Double:
+  case ScalarType::ComplexHalf:
+  case ScalarType::ComplexFloat:
+  case ScalarType::ComplexDouble:
+  case ScalarType::QUInt8:
+  case ScalarType::QInt8:
+  case ScalarType::QInt32:
+  case ScalarType::Float8_e5m2:
+  case ScalarType::Float8_e4m3fn:
+  case ScalarType::Float8_e5m2fnuz:
+  case ScalarType::Float8_e4m3fnuz:
+  case ScalarType::Float8_e8m0fnu:
+  case ScalarType::Float4_e2m1fn_x2:
+    return Torch::getTypeForScalarType(elementType.getContext(), scalarType)
+               .value() == elementType;
+  default:
+    return false;
+  }
+}
+
+/// Remove casts that return the exact input tensor before outlining segments.
+void foldIdentityDtypeCasts(ModuleOp module) {
+  module.walk([](Torch::AtenToDtypeOp cast) {
+    Value input = cast.getSelf();
+    auto type = dyn_cast<Torch::BaseTensorType>(input.getType());
+    bool copy;
+    int64_t dtype;
+    if (!type || type != cast.getType() || !type.hasDtype() ||
+        !matchPattern(cast.getCopy(), Torch::m_TorchConstantBool(&copy)) ||
+        copy ||
+        !matchPattern(cast.getDtype(), Torch::m_TorchConstantInt(&dtype)) ||
+        !matchesTorchDtype(dtype, type.getDtype())) {
+      return;
+    }
+    Value format = cast.getMemoryFormat();
+    int64_t memoryFormat;
+    if (!isa<Torch::NoneType>(format.getType()) &&
+        (!matchPattern(format, Torch::m_TorchConstantInt(&memoryFormat)) ||
+         memoryFormat != torch::torch_upstream::MemoryFormat::Preserve)) {
+      return;
+    }
+    // This overload cannot change devices. With no copy or layout change,
+    // `non_blocking` is irrelevant: ATen returns self without a transfer.
+    cast.getResult().replaceAllUsesWith(input);
+    cast.erase();
+  });
+}
+
 /// Outline and write driver and segment artifacts before lowering.
 PartitionResult partitionInput(Invocation &invocation, const fs::path &dir,
                                const IreeCompileOptions &options,
                                Diagnostics &diagnostics) {
   auto original = invocation.takeModule();
+  // A no-op cast's ATen schema still advertises aliasing. If we defer this
+  // fold to an IREE checkpoint, the partitioner will already have split it.
+  foldIdentityDtypeCasts(*original);
   auto partition = diagnostics.require<UnsupportedPartition>(
       partitionTorchModule(*original, options.schema), "partition");
   writeModule(*partition.segments, dir / "partitioned.mlir", diagnostics);

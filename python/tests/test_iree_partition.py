@@ -97,6 +97,64 @@ def test_mutating_boundary_keeps_wiring_and_source_allocation_device(tmp_path):
     assert list(ops[-1].operands) == [calls[1].results[0]]
 
 
+@pytest.mark.parametrize(
+    "dtype, output_dtype, copy, memory_format, non_blocking, keeps_boundary",
+    [
+        ("6", "f32", "false", "%none", "false", False),
+        ("6", "f32", "false", "%preserve", "true", False),
+        ("3", "si32", "false", "%none", "false", True),
+        ("6", "f32", "true", "%none", "false", True),
+        ("6", "f32", "false", "%channels_last", "false", True),
+        (None, "f32", "false", "%none", "false", True),
+    ],
+    ids=[
+        "identity",
+        "preserve-format",
+        "conversion",
+        "copy",
+        "reformat",
+        "dynamic-dtype",
+    ],
+)
+def test_dtype_cast_splits_only_when_not_proven_identity(
+    tmp_path, dtype, output_dtype, copy, memory_format, non_blocking, keeps_boundary
+):
+    """An identity cast must not prevent neighboring math from sharing a segment."""
+    input_type = "!torch.vtensor<[1,2,2,2],f32>"
+    output_type = f"!torch.vtensor<[1,2,2,2],{output_dtype}>"
+    dtype_arg = ", %dtype: !torch.int" if dtype is None else ""
+    dtype_def = "" if dtype is None else f"%dtype = torch.constant.int {dtype}"
+    format_type = "!torch.none" if memory_format == "%none" else "!torch.int"
+    source = _parse(f"""
+module {{
+  func.func @main(%x: {input_type}{dtype_arg}) -> {output_type} {{
+    {dtype_def}
+    %copy = torch.constant.bool {copy}
+    %non_blocking = torch.constant.bool {non_blocking}
+    %none = torch.constant.none
+    %preserve = torch.constant.int 1
+    %channels_last = torch.constant.int 2
+    %before = torch.aten.relu %x : {input_type} -> {input_type}
+    %cast = torch.aten.to.dtype %before, %dtype, %non_blocking, %copy, {memory_format}
+        : {input_type}, !torch.int, !torch.bool, !torch.bool, {format_type} -> {output_type}
+    %after = torch.aten.neg %cast : {output_type} -> {output_type}
+    return %after : {output_type}
+  }}
+}}
+""")
+    result = _partition(source, tmp_path)
+    driver = _ops(_main(result.driver))
+    boundaries = [
+        op.name for op in driver if op.name in {"func.call", "torch.aten.to.dtype"}
+    ]
+    expected = (
+        ["func.call", "torch.aten.to.dtype", "func.call"]
+        if keeps_boundary
+        else ["func.call"]
+    )
+    assert boundaries == expected
+
+
 def test_split_view_mutation_retains_original_base(tmp_path):
     """A mutating custom op must receive a view of the original input storage."""
     source = _parse("""

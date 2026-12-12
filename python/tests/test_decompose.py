@@ -5,7 +5,8 @@ Graphs are plain Python functions traced with ``make_fx`` on fake tensors.
 
 import pytest
 import torch
-import vllm._custom_ops  # noqa # registers torch.ops._C
+import vllm._custom_ops  # registers torch.ops._C
+import vllm.model_executor.layers.rotary_embedding.mrope  # noqa: F401
 from gpu_test_utils import cuda_codegen_only, cuda_gpu_required
 from kashi.decompose import DECOMPOSED_FROM_KEY, decompose_custom_ops
 from kashi.importer import _normalize, import_fx
@@ -157,6 +158,55 @@ def test_rotary_embedding_neox():
 
     torch.testing.assert_close(q_out, _ref_rope(pos, q, cache))
     torch.testing.assert_close(k_out, _ref_rope(pos, k, cache))
+
+
+@pytest.mark.parametrize("is_neox", [True, False], ids=["neox", "gptj"])
+@pytest.mark.parametrize(
+    "interleaved, axes",
+    [(True, [0, 1, 2, 0]), (False, [0, 0, 1, 2])],
+    ids=["interleaved", "sectioned"],
+)
+def test_mrope_rotates_partial_heads_with_distinct_axis_positions(
+    is_neox, interleaved, axes
+):
+    """Both results use the selected axis per pair and leave the tail intact."""
+    from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
+
+    head_size, rotary_dim = 12, 8
+
+    def program(positions, q, k, cache):
+        q, k = q * 2, k * 2
+        before = q + 1
+        torch.ops.vllm.mrope(
+            positions, q, k, cache, head_size, rotary_dim, 2, 1, 1, interleaved, is_neox
+        )
+        return before, q, k
+
+    rng = torch.Generator().manual_seed(7)
+    positions = torch.tensor([[0, 3, 1], [1, 5, 6], [4, 7, 2]])
+    q = torch.randn(3, 2 * head_size, generator=rng, dtype=torch.bfloat16)
+    k = torch.randn(3, head_size, generator=rng, dtype=torch.bfloat16)
+    cache = torch.randn(8, rotary_dim, generator=rng, dtype=torch.bfloat16)
+    gm = _decompose(program, positions[:, :2], q[:2], k[:2], cache)
+
+    # Run at a different token count than the traced inputs. Distinct axes
+    # and frequencies detect selecting the right position for the wrong pair.
+    before, actual_q, actual_k = gm(positions, q, k, cache)
+    freq = torch.arange(rotary_dim // 2)
+    rows = positions[axes].T
+    cos = cache[rows, freq]
+    sin = cache[rows, freq + rotary_dim // 2]
+    torch.testing.assert_close(before, q * 2 + 1, atol=0, rtol=0)
+    for actual, source in ((actual_q, q), (actual_k, k)):
+        heads = (source * 2).view(3, -1, head_size)
+        got = actual.view_as(heads)
+        expected = ApplyRotaryEmb.forward_static(
+            heads[..., :rotary_dim], cos, sin, is_neox
+        )
+        torch.testing.assert_close(got[..., :rotary_dim], expected, atol=0, rtol=0)
+        torch.testing.assert_close(
+            got[..., rotary_dim:], heads[..., rotary_dim:], atol=0, rtol=0
+        )
 
 
 def test_rotary_views_keep_token_dim_symbolic():

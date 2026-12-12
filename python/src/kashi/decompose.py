@@ -4,8 +4,8 @@ vLLM's ``_C`` operators write their results into argument buffers instead of
 returning them. Each decomposition emits ATen nodes computing the new values,
 then redirects reads of a mutated argument that follow the call to its new
 value. Writes that would be observable through another alias are rejected.
-``_C.silu_and_mul`` is the exception: the importer has already replaced it with
-the functional ``kashi.silu_and_mul``, whose result is redirected instead.
+For already-functional Kashi ops, replace the result or its tuple projections
+instead of redirecting reads of the original input tensors.
 
 Every emitted node records which call it came from under
 ``meta[DECOMPOSED_FROM_KEY]`` (for example ``"_C.rms_norm#2"``); the importer
@@ -35,18 +35,25 @@ class _Emitter:
         self.graph = graph
         self.before = before
         self.tag = tag
+        # Use the graph's mode, not a Dynamo TracingContext's mode. Even a
+        # factory with no tensor operands must not allocate on the real device.
+        self.fake_mode = next(
+            (
+                value.fake_mode
+                for node in before.all_input_nodes
+                if isinstance(value := node.meta["val"], FakeTensor)
+            ),
+            None,
+        )
 
-    def __call__(self, target: torch._ops.OpOverload, *args) -> torch.fx.Node:
+    def __call__(self, target: torch._ops.OpOverload, *args, **kwargs) -> torch.fx.Node:
         with self.graph.inserting_before(self.before):
-            node = self.graph.call_function(target, args)
-        values = pytree.tree_map_only(torch.fx.Node, lambda n: n.meta["val"], args)
-        # Use the mode that made the graph's values; detect_fake_mode would
-        # prefer a Dynamo backend's TracingContext mode, which differs.
-        modes = [
-            v.fake_mode for v in pytree.tree_leaves(values) if isinstance(v, FakeTensor)
-        ]
-        with modes[0] if modes else nullcontext():
-            node.meta["val"] = target(*values)
+            node = self.graph.call_function(target, args, kwargs)
+        values, keywords = pytree.tree_map_only(
+            torch.fx.Node, lambda n: n.meta["val"], (args, kwargs)
+        )
+        with self.fake_mode if self.fake_mode else nullcontext():
+            node.meta["val"] = target(*values, **keywords)
         node.meta[DECOMPOSED_FROM_KEY] = self.tag
         return node
 
@@ -84,6 +91,21 @@ def _silu_and_mul(emit: _Emitter, args: list) -> dict:
     gate = emit(aten.slice.Tensor, x, -1, 0, half)
     up = emit(aten.slice.Tensor, x, -1, half, 2 * half)
     return {emit.before: emit(aten.mul.Tensor, emit(aten.silu.default, gate), up)}
+
+
+def _rotate_pairs(emit: _Emitter, x1, x2, cos, sin) -> tuple:
+    """Apply the same plane rotation to each pair of input channels."""
+    first = emit(
+        aten.sub.Tensor,
+        emit(aten.mul.Tensor, x1, cos),
+        emit(aten.mul.Tensor, x2, sin),
+    )
+    second = emit(
+        aten.add.Tensor,
+        emit(aten.mul.Tensor, x2, cos),
+        emit(aten.mul.Tensor, x1, sin),
+    )
+    return first, second
 
 
 def _rotary_embedding(emit: _Emitter, args: list) -> dict:
@@ -146,17 +168,7 @@ def _rotary_embedding(emit: _Emitter, args: list) -> dict:
         heads_view = emit(aten.view.default, x, [-1, heads, head_size])
         x1 = emit(aten.slice.Tensor, heads_view, -1, 0, half)
         x2 = emit(aten.slice.Tensor, heads_view, -1, half, head_size)
-        # first = x1 * cos - x2 * sin, second = x2 * cos + x1 * sin.
-        first = emit(
-            aten.sub.Tensor,
-            emit(aten.mul.Tensor, x1, cos),
-            emit(aten.mul.Tensor, x2, sin),
-        )
-        second = emit(
-            aten.add.Tensor,
-            emit(aten.mul.Tensor, x2, cos),
-            emit(aten.mul.Tensor, x1, sin),
-        )
+        first, second = _rotate_pairs(emit, x1, x2, cos, sin)
         # x = cat(first, second), back in x's original shape.
         rotated = emit(aten.cat.default, [first, second], -1)
         return emit(aten.view.default, rotated, [-1, *shape])
@@ -164,15 +176,92 @@ def _rotary_embedding(emit: _Emitter, args: list) -> dict:
     return {query: rotate(query), key: rotate(key)}
 
 
+def _mrope(emit: _Emitter, args: list) -> dict:
+    """Decompose functional MRoPE into a shared factor lookup and two rotations.
+
+    The three position rows select time, height, and width cache rows for
+    each token. Only the leading ``rotary_dim`` channels of each head rotate.
+    Return replacements for the two FX tuple projections made by the importer.
+    """
+    positions, query, key, cache, head_size, rotary_dim, t, h, w, interleaved, neox = (
+        args
+    )
+    half = rotary_dim // 2
+    indices = {}
+
+    def column_indices(start, end, step=1):
+        span = start, end, step
+        if span not in indices:
+            indices[span] = emit(
+                aten.arange.start_step,
+                *span,
+                dtype=torch.long,
+                device=positions.meta["val"].device,
+            )
+        return indices[span]
+
+    freq = column_indices(0, half)
+    if interleaved:
+        # Select the position axis before the cache lookup, so the other
+        # axes' factors never need to be gathered and assembled with copies.
+        lane = emit(aten.remainder.Scalar, freq, 3)
+        use_height = emit(
+            aten.bitwise_and.Tensor,
+            emit(aten.eq.Scalar, lane, 1),
+            emit(aten.lt.Scalar, freq, 3 * h),
+        )
+        use_width = emit(
+            aten.bitwise_and.Tensor,
+            emit(aten.eq.Scalar, lane, 2),
+            emit(aten.lt.Scalar, freq, 3 * w),
+        )
+    else:
+        use_height = emit(aten.ge.Scalar, freq, t)
+        use_width = emit(aten.ge.Scalar, freq, t + h)
+
+    time, height, width = (
+        emit(aten.unsqueeze.default, emit(aten.select.int, positions, 0, axis), -1)
+        for axis in range(3)
+    )
+    row = emit(aten.where.self, use_height, height, time)
+    row = emit(aten.where.self, use_width, width, row)
+    cos = emit(aten.index.Tensor, cache, [row, freq])
+    sin = emit(aten.index.Tensor, cache, [row, column_indices(half, rotary_dim)])
+    cos = emit(aten.unsqueeze.default, cos, -2)
+    sin = emit(aten.unsqueeze.default, sin, -2)
+    first_span = (0, half, 1) if neox else (0, rotary_dim, 2)
+    second_span = (half, rotary_dim, 1) if neox else (1, rotary_dim, 2)
+
+    def rotate(value):
+        shape = value.meta["val"].shape[1:]
+        heads = emit(
+            aten.view.default, value, [-1, math.prod(shape) // head_size, head_size]
+        )
+        # Gather dense halves instead of passing strided slice views across
+        # a segment boundary: the native dispatch ABI needs contiguous inputs.
+        x1 = emit(aten.index_select.default, heads, -1, column_indices(*first_span))
+        x2 = emit(aten.index_select.default, heads, -1, column_indices(*second_span))
+        first, second = _rotate_pairs(emit, x1, x2, cos, sin)
+        # Insert into the original head so the unrotated tail is copied
+        # unchanged, rather than passing it through arithmetic.
+        result = emit(aten.slice_scatter.default, heads, first, -1, *first_span)
+        result = emit(aten.slice_scatter.default, result, second, -1, *second_span)
+        return emit(aten.view.default, result, [-1, *shape])
+
+    results = (rotate(query), rotate(key))
+    return {user: results[user.args[1]] for user in emit.before.users}
+
+
 _DECOMPOSITIONS: dict[str, _Rule] = {
     "_C::rms_norm": _rms_norm,
     "_C::fused_add_rms_norm": _fused_add_rms_norm,
     "kashi::silu_and_mul": _silu_and_mul,
+    "kashi::mrope": _mrope,
     "_C::rotary_embedding": _rotary_embedding,
 }
 
 # Tags name the vLLM operator, not the functional version that replaced it.
-_TAG_NAMES = {"kashi::silu_and_mul": "_C.silu_and_mul"}
+_TAG_NAMES = {"kashi::silu_and_mul": "_C.silu_and_mul", "kashi::mrope": "vllm.mrope"}
 
 
 def bind_arguments(node: torch.fx.Node) -> list:
@@ -217,6 +306,12 @@ def decompose_custom_ops(graph: torch.fx.Graph) -> None:
                     f"{tag} result {tuple(new.shape)}/{new.dtype} does not match "
                     f"{mutated.name} {tuple(old.shape)}/{old.dtype}"
                 )
+            if mutated in op.users:
+                # The importer already checked the in-place writes. This is
+                # a projection of the functional op, not a mutated operand.
+                mutated.replace_all_uses_with(value)
+                graph.erase_node(mutated)
+                continue
             mutated.replace_all_uses_with(
                 value,
                 delete_user_cb=lambda user, at=op_position: position.get(user, at) > at,
