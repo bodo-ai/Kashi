@@ -146,22 +146,22 @@ def test_symbolic_views_preserve_independent_inputs(tmp_path):
 
     class Model(torch.nn.Module):
         def forward(self, x, y):
-            source = x.view(-1, 8)
+            source = x.view(2, -1, 4)
             base = source.clone(memory_format=torch.contiguous_format)
-            return base.view(-1, 2, 4).view(-1, 8), y.clone(
+            return base.view(2, -1, 2, 2).view(2, -1, 4), y.clone(
                 memory_format=torch.contiguous_format
             )
 
     model = Model()
     n = torch.export.Dim("n")
     graph = torch.export.export(
-        model, (torch.zeros(3, 8), torch.ones(3, 8)), dynamic_shapes=({0: n}, {0: n})
+        model, (torch.zeros(2, 3, 4), torch.ones(3, 8)), dynamic_shapes=({1: n}, {0: n})
     ).graph_module
     compiled = compile_iree_fx(graph, output_dir=tmp_path)
     driver = (compiled.artifact_dir / "driver.mlir").read_text()
-    assert "!torch.vtensor<[?,2,4],f32>" not in driver
+    assert "!torch.vtensor<[2,?,2,2],f32>" not in driver
     for rows in (0, 1, 5):
-        x = torch.arange(rows * 8, dtype=torch.float32).reshape(rows, 8)
+        x = torch.arange(rows * 8, dtype=torch.float32).reshape(2, rows, 4)
         y = torch.ones(rows + 1, 8)
         torch.testing.assert_close(compiled.graph(x, y), model(x, y))
 

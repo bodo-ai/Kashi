@@ -41,34 +41,44 @@ bool matchesInputShape(ValueRange dims, Value input, ArrayRef<int64_t> sizes) {
          });
 }
 
-/// Multiply matching positive literal extents (rank zero has one element).
-std::optional<int64_t> checkedExplicitExtentProduct(ValueRange dims,
-                                                    ArrayRef<int64_t> sizes) {
-  int64_t count = 1;
-  for (auto [extent, size] : llvm::zip_equal(dims, sizes)) {
-    if (size <= 0 || constantInt(extent) != size ||
-        llvm::MulOverflow(count, size, count)) {
+struct ShapePattern {
+  std::optional<int64_t> dynamicAxis;
+  int64_t staticProduct;
+};
+
+/// All but one extent must be positive literals matching the declared shape.
+std::optional<ShapePattern> matchShape(ValueRange dims,
+                                       ArrayRef<int64_t> sizes) {
+  if (dims.size() != sizes.size()) {
+    return std::nullopt;
+  }
+  std::optional<int64_t> axis;
+  llvm::SmallVector<int64_t> factors;
+  for (auto [i, size] : llvm::enumerate(sizes)) {
+    if (size == kUnknownSize && !axis) {
+      axis = static_cast<int64_t>(i);
+    } else if (size > 0 && constantInt(dims[i]) == size) {
+      factors.push_back(size);
+    } else {
       return std::nullopt;
     }
   }
-  return count;
-}
-
-/// Prove an explicit, nonempty reshape preserves the element count.
-bool isStaticResize(ValueRange dims, ValueTensorType source,
-                    ValueTensorType target) {
-  const auto count = checkedExplicitExtentProduct(dims, target.getSizes());
-  return count && count == staticElementCount(source.getSizes());
+  auto product = staticElementCount(factors);
+  if (!product) {
+    return std::nullopt;
+  }
+  return ShapePattern{axis, *product};
 }
 
 struct SymbolicShape {
   Value origin;
-  int64_t leadingScale;
+  int64_t dynamicAxis;
+  int64_t extentScale;
   int64_t elementScale;
 };
 using SymbolicShapes = llvm::DenseMap<Value, SymbolicShape>;
 
-/// Only executable shape lists establish a static tail at the FX boundary.
+/// Only executable shape lists establish static extents at the FX boundary.
 PrimListConstructOp shapeList(Operation *op) {
   Value list;
   if (isResize(op) || isa<AtenNewEmptyOp, AtenNewZerosOp>(op)) {
@@ -105,43 +115,29 @@ void propagateClone(AtenCloneOp clone, SymbolicShapes &shapes,
       isListPotentiallyMutated(list.getResult()) || !type.hasSizes()) {
     return;
   }
-  auto sizes = type.getSizes();
-  if (sizes.empty() || sizes.front() >= 0 ||
-      sizes.size() != list->getNumOperands()) {
-    return;
-  }
-  if (auto tail = checkedExplicitExtentProduct(list->getOperands().drop_front(),
-                                               sizes.drop_front())) {
-    SymbolicShape fact{source, 1, *tail};
+  auto pattern = matchShape(list->getOperands(), type.getSizes());
+  if (pattern && pattern->dynamicAxis) {
+    SymbolicShape fact{source, *pattern->dynamicAxis, 1,
+                       pattern->staticProduct};
     shapes.try_emplace(source, fact);
     shapes.try_emplace(result, fact);
   }
 }
 
-/// Check exact element counts for a dynamic leading axis and static tail.
+/// The inferred coefficient must be exact even when the symbolic extent is
+/// zero.
 std::optional<SymbolicShape>
-symbolicResize(ValueRange dims, Value input, ValueTensorType target,
-               const SymbolicShapes &shapes,
+symbolicResize(ValueRange dims, int64_t axis, Value input,
+               int64_t staticProduct, const SymbolicShapes &shapes,
                const llvm::DenseSet<Value> &observed) {
   auto fact = shapes.find(input);
-  auto sizes = target.getSizes();
-  if (fact == shapes.end() || sizes.empty() || sizes.front() >= 0) {
+  if (fact == shapes.end() || fact->second.elementScale % staticProduct != 0) {
     return std::nullopt;
   }
-  // Only the leading axis can be dynamic. The tail must match the
-  // executable shape list, not just the result type.
-  const auto tail =
-      checkedExplicitExtentProduct(dims.drop_front(), sizes.drop_front());
-  // The source has elementScale * symbol elements. Dividing the
-  // coefficient by the target tail must be exact for every symbol value.
-  if (!tail || fact->second.elementScale % *tail != 0) {
-    return std::nullopt;
-  }
-  const int64_t scale = fact->second.elementScale / *tail;
-  // A leading -1 infers scale * symbol. An explicit size query instead
-  // needs to prove that same extent, and cannot read an observed alias.
-  if (constantInt(dims.front()) != -1) {
-    auto query = dims.front().getDefiningOp<AtenSizeIntOp>();
+  const int64_t scale = fact->second.elementScale / staticProduct;
+  Value extent = dims[axis];
+  if (constantInt(extent) != -1) {
+    auto query = extent.getDefiningOp<AtenSizeIntOp>();
     if (!query || observed.contains(query.getSelf())) {
       return std::nullopt;
     }
@@ -151,16 +147,14 @@ symbolicResize(ValueRange dims, Value input, ValueTensorType target,
     }
     auto queriedType = cast<ValueTensorType>(query.getSelf().getType());
     const auto rank = static_cast<int64_t>(queriedType.getSizes().size());
-    if (normalizeAxis(query.getDim(), rank) != 0 ||
+    if (normalizeAxis(query.getDim(), rank) != queried->second.dynamicAxis ||
         queried->second.origin != fact->second.origin ||
-        queried->second.leadingScale != scale) {
+        queried->second.extentScale != scale) {
       return std::nullopt;
     }
   }
-  // Empty canonical tensors keep their strides for an unchanged shape and
-  // receive canonical strides otherwise. The positive tail also makes -1
-  // unambiguous when the symbolic extent is zero.
-  return SymbolicShape{fact->second.origin, scale, fact->second.elementScale};
+  return SymbolicShape{fact->second.origin, axis, scale,
+                       fact->second.elementScale};
 }
 
 /// Record a derived extent only after proving the reshape cannot fail.
@@ -169,14 +163,15 @@ bool proveResize(ValueRange dims, Value input, Value result,
                  const llvm::DenseSet<Value> &observed) {
   auto source = cast<ValueTensorType>(input.getType());
   auto target = cast<ValueTensorType>(result.getType());
-  if (source.getOptionalDtype() != target.getOptionalDtype() ||
-      dims.size() != target.getSizes().size()) {
+  auto pattern = matchShape(dims, target.getSizes());
+  if (!pattern || source.getOptionalDtype() != target.getOptionalDtype()) {
     return false;
   }
-  if (isStaticResize(dims, source, target)) {
-    return true;
+  if (!pattern->dynamicAxis) {
+    return pattern->staticProduct == staticElementCount(source.getSizes());
   }
-  auto fact = symbolicResize(dims, input, target, shapes, observed);
+  auto fact = symbolicResize(dims, *pattern->dynamicAxis, input,
+                             pattern->staticProduct, shapes, observed);
   if (!fact) {
     return false;
   }

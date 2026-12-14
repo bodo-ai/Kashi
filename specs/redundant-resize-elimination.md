@@ -27,9 +27,9 @@ Register the C++ pass with Kashi’s native IREE integration and run it on impor
 
 Bind a tensor axis to a symbolic SSA value or shape expression only when the relationship follows from the graph. Never infer equality from matching `?` extents, matching example sizes, or the mere presence of symbolic FX metadata.
 
-Use an internal allocation or reshape result as the origin of a dynamic leading extent `N`. Its executable shape list must have positive literal trailing dimensions matching the type. A contiguous clone preserves that origin. Reject observed aliases and potentially mutated shape lists; unrelated operations need not invalidate the proof. Neither argument types nor independently supplied symbolic integers prove tensor sizes.
+Use an internal allocation or reshape result as the origin of one dynamic extent `N` at any axis. Every other extent must be a positive literal matching the type in the executable shape list. A contiguous clone preserves that origin. Reject observed aliases and potentially mutated shape lists; unrelated operations need not invalidate the proof. Neither argument types nor independently supplied symbolic integers prove tensor sizes.
 
-Track the leading extent and element count as multiples of `N`. For example, `[N, 8] → [-1, 4]` gives `[2N, 4]`. Require exact division for a leading `-1`, or a size query with the same origin and coefficient. Preserve errors even for zero-sized inputs, layout and aliasing checks, the final shape operand, and intermediates with other users.
+Track the dynamic axis and express its extent and the element count as multiples of `N`. For example, `[N, 8] → [4, -1]` gives `[4, 2N]`. Require exact division for `-1`, or a query of the referenced tensor's dynamic axis with the same origin and coefficient. Preserve errors even for zero-sized inputs, layout and aliasing checks, the final shape operand, and intermediates with other users.
 
 ## Acceptance
 

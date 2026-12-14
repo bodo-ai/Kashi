@@ -311,14 +311,14 @@ TEST_CASE("Symbolic views distinguish N from twice N", "[redundant-resize]") {
       %shape = torch.prim.ListConstruct %infer, %eight : (!torch.int, !torch.int) -> !torch.list<int>
       %source = torch.aten.view %x, %shape : !torch.vtensor<[?,8],f32>, !torch.list<int> -> !torch.vtensor<[?,8],f32>
       %base = torch.aten.clone %source, %zero : !torch.vtensor<[?,8],f32>, !torch.int -> !torch.vtensor<[?,8],f32>
-      %split = torch.prim.ListConstruct %infer, %four : (!torch.int, !torch.int) -> !torch.list<int>
-      %a = torch.aten.view %base, %split : !torch.vtensor<[?,8],f32>, !torch.list<int> -> !torch.vtensor<[?,4],f32>
+      %split = torch.prim.ListConstruct %four, %infer : (!torch.int, !torch.int) -> !torch.list<int>
+      %a = torch.aten.view %base, %split : !torch.vtensor<[?,8],f32>, !torch.list<int> -> !torch.vtensor<[4,?],f32>
       %n = torch.aten.size.int %base, %zero : !torch.vtensor<[?,8],f32>, !torch.int -> !torch.int
-      %twice = torch.aten.size.int %a, %zero : !torch.vtensor<[?,4],f32>, !torch.int -> !torch.int
+      %twice = torch.aten.size.int %a, %infer : !torch.vtensor<[4,?],f32>, !torch.int -> !torch.int
       %good = torch.prim.ListConstruct %twice, %two, %two : (!torch.int, !torch.int, !torch.int) -> !torch.list<int>
       %bad = torch.prim.ListConstruct %n, %two, %two : (!torch.int, !torch.int, !torch.int) -> !torch.list<int>
-      %b = torch.aten.view %a, %good : !torch.vtensor<[?,4],f32>, !torch.list<int> -> !torch.vtensor<[?,2,2],f32>
-      %c = torch.aten.view %a, %bad : !torch.vtensor<[?,4],f32>, !torch.list<int> -> !torch.vtensor<[?,2,2],f32>
+      %b = torch.aten.view %a, %good : !torch.vtensor<[4,?],f32>, !torch.list<int> -> !torch.vtensor<[?,2,2],f32>
+      %c = torch.aten.view %a, %bad : !torch.vtensor<[4,?],f32>, !torch.list<int> -> !torch.vtensor<[?,2,2],f32>
       return %b, %c : !torch.vtensor<[?,2,2],f32>, !torch.vtensor<[?,2,2],f32>
     }
   )mlir",
