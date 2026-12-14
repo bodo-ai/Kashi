@@ -6,7 +6,7 @@ ENV PATH="/root/.pixi/bin:${PATH}" \
 RUN apt-get update -qq && apt-get install -y --no-install-recommends ca-certificates curl git \
     && rm -rf /var/lib/apt/lists/*
 RUN curl -fsSLo /tmp/install-pixi.sh https://pixi.sh/install.sh \
-    && PIXI_VERSION=v0.84.2 bash /tmp/install-pixi.sh && rm /tmp/install-pixi.sh
+    && PIXI_VERSION=v0.86.0 bash /tmp/install-pixi.sh && rm /tmp/install-pixi.sh
 WORKDIR /workspace
 COPY pyproject.toml pixi.lock ./
 RUN --mount=type=cache,target=/root/.cache/rattler/cache,sharing=locked \

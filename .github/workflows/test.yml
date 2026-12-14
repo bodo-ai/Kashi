@@ -39,7 +39,7 @@ jobs:
         run: echo 'CMAKE_LINKER_TYPE=MOLD' >> "$GITHUB_ENV"
       - uses: prefix-dev/setup-pixi@v0.11.3
         with:
-          pixi-version: v0.84.2
+          pixi-version: v0.86.0
           run-install: false
       - name: Install lint and build tools
         run: >-
@@ -62,7 +62,7 @@ jobs:
       - *mold
       - uses: prefix-dev/setup-pixi@v0.11.3
         with:
-          pixi-version: v0.84.2
+          pixi-version: v0.86.0
           run-install: false
       - name: Install Linux dependencies
         run: pixi install --locked -e cpp-coverage --skip kashi
@@ -130,7 +130,7 @@ jobs:
       - *sccache
       - uses: prefix-dev/setup-pixi@v0.11.3
         with:
-          pixi-version: v0.84.2
+          pixi-version: v0.86.0
           run-install: false
       - name: Install macOS dependencies
         run: pixi install --locked --skip kashi
@@ -192,7 +192,7 @@ jobs:
           persist-credentials: false
       - uses: prefix-dev/setup-pixi@v0.11.3
         with:
-          pixi-version: v0.84.2
+          pixi-version: v0.86.0
           run-install: false
       - name: Install locked CUDA environment
         run: pixi install --locked --platform linux-64-cuda
@@ -202,6 +202,9 @@ jobs:
           VGPU_MEMORY_RAM_MB: '4096'
           # PantheonSim cannot execute FlashInfer's Hopper FP8 and GDN kernels.
           KASHI_TEST_QWEN38_TRITON: '1'
+          # FlashInfer's CuTe DSL norms link cudart statically, which the simulator
+          # cannot run; its CUDA JIT norms build with the simulator's nvcc.
+          FLASHINFER_USE_CUDA_NORM: '1'
         run: |
           # Keep the simulator wrapper first so JIT builds use shared cudart.
           export PATH="/opt/pantheonsim/bin:$PATH:/usr/local/cuda-13.0/bin"
@@ -253,25 +256,12 @@ jobs:
           persist-credentials: false
       - uses: prefix-dev/setup-pixi@v0.11.3
         with:
-          pixi-version: v0.84.2
+          pixi-version: v0.86.0
           run-install: false
       - name: Install locked ROCm environment with the published IREE ROCm SDK
         env:
           KASHI_ENABLE_ROCM: '1'
         run: pixi install --locked --platform linux-64-rocm
-      - name: Install the isolated FlyDSL wheel
-        # FlyDSL and IREE both package a shared object with the same name and will conflict if loaded together. We built a version of flydsl
-        # with the name changed to avoid the conflict. We'll need to figure this out when we publish a package.
-        run: |
-          sha=f7f8de4fb8528828ea685ac601a7f42e59bd2ccaeb1c9b5748a01f2ca1784d32
-          wheel=flydsl-0.4.0-cp312-cp312-linux_x86_64.whl
-          dir=$(mktemp -d)
-          trap 'rm -rf "$dir"' EXIT
-          curl --fail --silent --show-error --location --retry 3 \
-            "https://kashi-iree-sdk-427443013497-us-east-2.s3.us-east-2.amazonaws.com/flydsl/$sha/$wheel" \
-            --output "$dir/$wheel"
-          echo "$sha  $dir/$wheel" | sha256sum --check
-          pixi run --locked --no-install python -m pip install --no-deps --force-reinstall "$dir/$wheel"
       - name: Build the standalone PantheonSim rocminfo tool
         # The release image omits this tool. AITER needs it to discover the simulated GPU.
         run: |
@@ -307,7 +297,7 @@ jobs:
           persist-credentials: false
       - uses: prefix-dev/setup-pixi@v0.11.3
         with:
-          pixi-version: v0.84.2
+          pixi-version: v0.86.0
           run-install: false
       - name: Install coverage tool
         run: pixi install --locked --platform linux-64-cpu --only coverage

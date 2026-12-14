@@ -32,6 +32,20 @@ def test_qwen38_initializes_distinct_fp8_layers():
         torch.testing.assert_close(layer.weight_scale_inv, torch.full((1,), 0.01))
 
 
+def test_qwen38_uses_torch_compile_model_on_every_platform():
+    """GPU vLLM's eager Qwen3.5 model would bypass the backend under test."""
+    import vllm.model_executor.models.qwen3_5 as compiled_qwen3_5
+    from vllm import ModelRegistry
+    from vllm_test_utils import _qwen38_compilable_model
+
+    arch = "Qwen3_5ForConditionalGeneration"
+    original = ModelRegistry.models[arch]
+    with _qwen38_compilable_model():
+        model_cls = ModelRegistry._try_load_model_cls(arch)
+    assert model_cls is compiled_qwen3_5.Qwen3_5ForConditionalGeneration
+    assert ModelRegistry.models[arch] is original
+
+
 @pytest.mark.skipif(
     bool(torch.version.cuda or torch.version.hip), reason="CPU vLLM wheel required"
 )
