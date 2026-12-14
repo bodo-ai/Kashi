@@ -90,3 +90,52 @@ module {
         assert module.operation.verify()
         assert 'loc("fixture.py":7:3)' in text
         assert "0x040000000000803f000080bf00000040000000c0" in text.lower()
+
+
+@pytest.mark.parametrize("chain", [False, True], ids=["identity", "chain-and-slice"])
+def test_native_compiler_eliminates_redundant_resizes_on_cpu(tmp_path, chain):
+    import iree.runtime as rt
+
+    assembly = """module {
+      func.func @main() -> !torch.vtensor<[4],f32> {
+        %x = torch.vtensor.literal(dense<[1.0, -2.0, 3.0, -4.0]> : tensor<4xf32>) : !torch.vtensor<[4],f32>
+        %zero = torch.constant.int 0
+        %one = torch.constant.int 1
+        %two = torch.constant.int 2
+        %four = torch.constant.int 4
+        %shape = torch.prim.ListConstruct %four : (!torch.int) -> !torch.list<int>
+        %view = torch.aten.view %x, %shape : !torch.vtensor<[4],f32>, !torch.list<int> -> !torch.vtensor<[4],f32>
+        %matrix = torch.prim.ListConstruct %two, %two : (!torch.int, !torch.int) -> !torch.list<int>
+        %reshape = torch.aten.reshape %view, %matrix : !torch.vtensor<[4],f32>, !torch.list<int> -> !torch.vtensor<[2,2],f32>
+        %flat = torch.aten.view %reshape, %shape : !torch.vtensor<[2,2],f32>, !torch.list<int> -> !torch.vtensor<[4],f32>
+        %slice = torch.aten.slice.Tensor %flat, %zero, %zero, %four, %one : !torch.vtensor<[4],f32>, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[4],f32>
+        %out = torch.aten.neg %slice : !torch.vtensor<[4],f32> -> !torch.vtensor<[4],f32>
+        return %out : !torch.vtensor<[4],f32>
+      }
+    }"""
+    if not chain:
+        start = assembly.index("        %matrix =")
+        end = assembly.index("        %out =")
+        assembly = (assembly[:start] + assembly[end:]).replace(
+            "torch.aten.neg %slice", "torch.aten.neg %view"
+        )
+    _native.compile_iree(assembly, str(tmp_path), target="vmvx")
+    artifacts = "\n".join(
+        (tmp_path / artifact).read_text()
+        for artifact in ("partitioned.mlir", "driver.mlir")
+    )
+    assert artifacts.count("torch.aten.view") == int(chain)
+    assert "torch.aten.reshape" not in artifacts
+    assert "torch.aten.slice.Tensor" not in artifacts
+    if chain:
+        # The surviving view runs in the driver, not the compiled segment.
+        return
+
+    config = rt.Config("local-task")
+    module = rt.VmModule.copy_buffer(
+        config.vm_instance, (tmp_path / "module.vmfb").read_bytes()
+    )
+    actual = rt.load_vm_module(module, config=config)["segment_0"]()
+    torch.testing.assert_close(
+        torch.from_numpy(actual.to_host()), torch.tensor([-1.0, 2.0, -3.0, 4.0])
+    )
