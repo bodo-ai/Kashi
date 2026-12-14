@@ -5,10 +5,12 @@ profiles in profiles/qwen3.8-27b_<PLATFORM>_gpugraphs-<GPU_GRAPHS>_bs-<BATCH_SIZ
 Environment variables:
     PLATFORM: Target platform/architecture (e.g., rocm), just for naming the output directory.
     GPU_GRAPHS: Enable GPU graphs (0 or 1), 1 corresponds to the default in vLLM but 0 matches tests.
+    USE_KASHI: Enable Kashi IREE backend (0 or 1), 1 to use Kashi IREE, 0 to use vLLM.
+    KASHI_IREE_EXECUTION: Specify the IREE backend execution mode.
 
 Example usage:
     PLATFORM=$(python -c 'import torch; print(torch.cuda.get_device_name(0))' | awk '{print $NF}') \
-        GPU_GRAPHS=0 python profile_qwen38.py
+        USE_KASHI=1 python profile_qwen38.py
 """
 
 import os
@@ -18,22 +20,27 @@ from pathlib import Path
 MODEL = "Qwen/Qwen3.8-27B-FP8"
 GPU_GRAPHS = os.environ.get("GPU_GRAPHS", "0") == "1"
 PLATFORM = os.environ.get("PLATFORM")
+USE_KASHI = os.environ.get("USE_KASHI", "0") == "1"
+IREE_BACKEND = os.environ.get("KASHI_IREE_EXECUTION", "default")
 
-BATCH_SIZE = 2  # Number of prompts and max concurrency
+BATCH_SIZE = 2
 INPUT_LEN = 128
 OUTPUT_LEN = 32
 WARMUP_ITERS = 5
 
 prefix = f"{PLATFORM}_" if PLATFORM else ""
+backend_prefix = f"kashi-iree-backend-{IREE_BACKEND}_" if USE_KASHI else "vllm_"
 OUT = Path(
-    f"profiles/{prefix}{MODEL.split('/')[-1]}"
+    f"profiles/{prefix}{backend_prefix}{MODEL.split('/')[-1]}"
     f"_cudagraphs-{int(GPU_GRAPHS)}"
     f"_bs-{BATCH_SIZE}"
     f"_in-{INPUT_LEN}"
     f"_out-{OUTPUT_LEN}"
 ).resolve()
 
-os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] = "0"
+os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] = (
+    "0"  # Disable vLLM eager mode, which bypasses compilation.
+)
 os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
 
 # Compiler traces and cache configuration.
@@ -55,12 +62,29 @@ from vllm.config.compilation import (
 )
 
 
+def iree_backend(gm, example_inputs):
+    from kashi.iree_backend import compile_iree_fx
+
+    result = compile_iree_fx(
+        gm,
+        output_dir=OUT / "iree_artifacts",
+    )
+
+    return result.graph.forward
+
+
+if USE_KASHI:
+    from torch._dynamo import register_backend
+
+    register_backend(iree_backend, name="kashi_iree")
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
 
     compilation_config = CompilationConfig(
         mode=CompilationMode.DYNAMO_TRACE_ONCE,
-        backend="inductor",
+        backend="kashi_iree" if USE_KASHI else "inductor",
         cudagraph_mode=(
             CUDAGraphMode.FULL_DECODE_ONLY  # default for this mode
             if GPU_GRAPHS
