@@ -3,7 +3,7 @@ Profile vLLM in offline mode using settings comparable to compiler tests and wri
 profiles in profiles/qwen3.8-27b_<PLATFORM>_gpugraphs-<GPU_GRAPHS>_bs-<BATCH_SIZE>_in-<INPUT_LEN>_out-<OUTPUT_LEN>
 
 Environment variables:
-    PLATFORM: Target platform/architecture (e.g., rocm), just for naming the output directory.
+    PLATFORM: Target platform/architecture (e.g., MI350x), just for naming the output directory.
     GPU_GRAPHS: Enable GPU graphs (0 or 1), 1 corresponds to the default in vLLM but 0 matches tests.
     USE_KASHI: Enable Kashi IREE backend (0 or 1), 1 to use Kashi IREE, 0 to use vLLM.
     KASHI_IREE_EXECUTION: Specify the IREE backend execution mode.
