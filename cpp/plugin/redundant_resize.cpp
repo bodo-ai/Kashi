@@ -141,7 +141,7 @@ symbolicResize(ValueRange dims, Value input, ValueTensorType target,
     }
     auto queriedType = cast<ValueTensorType>(query.getSelf().getType());
     const auto rank = static_cast<int64_t>(queriedType.getSizes().size());
-    if (axis(query.getDim(), rank) != 0 ||
+    if (normalizeAxis(query.getDim(), rank) != 0 ||
         queried->second.symbol != fact->second.symbol ||
         queried->second.leadingScale != scale) {
       return std::nullopt;
