@@ -211,14 +211,12 @@ def test_native_compiler_collapses_symbolic_view_chain_on_cpu(tmp_path, case):
         clone.kwargs = {**clone.kwargs, "self": source}
         clone.args = ()
         graph.recompile()
-    imported = _import_fx(graph, bind_reshape_shapes=True)
+    imported = _import_fx(graph)
     _native.compile_iree(str(imported.module), str(tmp_path), target="vmvx")
     driver = (tmp_path / "driver.mlir").read_text()
     partitioned = (tmp_path / "partitioned.mlir").read_text()
-    assert "torch.bind_symbolic_shape" not in driver + partitioned
-    assert "torch.symbolic_int" not in driver + partitioned
     assert ("!torch.vtensor<[?,128,32],f32>" not in driver + partitioned) == (
-        case in {"bound", "guarded"}
+        case == "bound"
     )
 
     config = rt.Config("local-task")

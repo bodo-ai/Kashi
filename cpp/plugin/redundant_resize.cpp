@@ -62,50 +62,60 @@ bool isStaticResize(ValueRange dims, ValueTensorType source,
 }
 
 struct SymbolicShape {
-  Value symbol;
+  Value origin;
   int64_t leadingScale;
   int64_t elementScale;
 };
 using SymbolicShapes = llvm::DenseMap<Value, SymbolicShape>;
 
-/// Read a binding with a symbolic leading axis and a positive static tail.
-std::optional<SymbolicShape> boundShape(BindSymbolicShapeOp binding) {
-  auto type = cast<ValueTensorType>(binding.getOperand().getType());
-  if (!type.hasSizes() || type.getSizes().empty() || type.getSizes()[0] >= 0) {
-    return std::nullopt;
+/// Only executable shape lists establish a static tail at the FX boundary.
+PrimListConstructOp shapeList(Operation *op) {
+  Value list;
+  if (isResize(op) || isa<AtenNewEmptyOp, AtenNewZerosOp>(op)) {
+    list = op->getOperand(1);
+  } else if (isa<AtenEmptyMemoryFormatOp, AtenZerosOp>(op)) {
+    list = op->getOperand(0);
+  } else {
+    return {};
   }
-  auto sizes = type.getSizes();
-  auto map = binding.getShapeExpressions().getValue();
-  if (map.getNumResults() != sizes.size()) {
-    return std::nullopt;
-  }
-  auto symbol = dyn_cast<AffineSymbolExpr>(map.getResult(0));
-  auto tail = staticElementCount(sizes.drop_front());
-  if (!symbol || !tail || *tail <= 0) {
-    return std::nullopt;
-  }
-  for (auto [expr, size] :
-       llvm::zip_equal(map.getResults().drop_front(), sizes.drop_front())) {
-    auto constant = dyn_cast<AffineConstantExpr>(expr);
-    if (!constant || constant.getValue() != size) {
-      return std::nullopt;
-    }
-  }
-  return SymbolicShape{binding.getShapeSymbols()[symbol.getPosition()], 1,
-                       *tail};
+  return list.getDefiningOp<PrimListConstructOp>();
 }
 
-/// Consume shape bindings before alias and liveness analysis.
-SymbolicShapes takeBoundShapes(Block &body) {
-  SymbolicShapes shapes;
-  for (auto binding :
-       llvm::make_early_inc_range(body.getOps<BindSymbolicShapeOp>())) {
-    if (auto fact = boundShape(binding)) {
-      shapes.try_emplace(binding.getOperand(), *fact);
-    }
-    binding.erase();
+/// A clone preserves extents, but does not validate a caller's tensor type.
+void propagateClone(AtenCloneOp clone, SymbolicShapes &shapes,
+                    const llvm::DenseSet<Value> &observed) {
+  Value source = clone.getSelf();
+  Value result = clone.getResult();
+  if (observed.contains(source) || observed.contains(result) ||
+      !hasCanonicalLayout(result) || source.getType() != result.getType()) {
+    return;
   }
-  return shapes;
+  if (auto known = shapes.find(source); known != shapes.end()) {
+    auto fact = known->second;
+    shapes.try_emplace(result, fact);
+    return;
+  }
+  auto *producer = source.getDefiningOp();
+  if (!producer) {
+    return;
+  }
+  auto list = shapeList(producer);
+  auto type = cast<ValueTensorType>(source.getType());
+  if (!list || observed.contains(list.getResult()) ||
+      isListPotentiallyMutated(list.getResult()) || !type.hasSizes()) {
+    return;
+  }
+  auto sizes = type.getSizes();
+  if (sizes.empty() || sizes.front() >= 0 ||
+      sizes.size() != list->getNumOperands()) {
+    return;
+  }
+  if (auto tail = checkedExplicitExtentProduct(list->getOperands().drop_front(),
+                                               sizes.drop_front())) {
+    SymbolicShape fact{source, 1, *tail};
+    shapes.try_emplace(source, fact);
+    shapes.try_emplace(result, fact);
+  }
 }
 
 /// Check exact element counts for a dynamic leading axis and static tail.
@@ -142,7 +152,7 @@ symbolicResize(ValueRange dims, Value input, ValueTensorType target,
     auto queriedType = cast<ValueTensorType>(query.getSelf().getType());
     const auto rank = static_cast<int64_t>(queriedType.getSizes().size());
     if (normalizeAxis(query.getDim(), rank) != 0 ||
-        queried->second.symbol != fact->second.symbol ||
+        queried->second.origin != fact->second.origin ||
         queried->second.leadingScale != scale) {
       return std::nullopt;
     }
@@ -150,7 +160,28 @@ symbolicResize(ValueRange dims, Value input, ValueTensorType target,
   // Empty canonical tensors keep their strides for an unchanged shape and
   // receive canonical strides otherwise. The positive tail also makes -1
   // unambiguous when the symbolic extent is zero.
-  return SymbolicShape{fact->second.symbol, scale, fact->second.elementScale};
+  return SymbolicShape{fact->second.origin, scale, fact->second.elementScale};
+}
+
+/// Record a derived extent only after proving the reshape cannot fail.
+bool proveResize(ValueRange dims, Value input, Value result,
+                 SymbolicShapes &shapes,
+                 const llvm::DenseSet<Value> &observed) {
+  auto source = cast<ValueTensorType>(input.getType());
+  auto target = cast<ValueTensorType>(result.getType());
+  if (source.getOptionalDtype() != target.getOptionalDtype() ||
+      dims.size() != target.getSizes().size()) {
+    return false;
+  }
+  if (isStaticResize(dims, source, target)) {
+    return true;
+  }
+  auto fact = symbolicResize(dims, input, target, shapes, observed);
+  if (!fact) {
+    return false;
+  }
+  shapes.insert_or_assign(result, *fact);
+  return true;
 }
 
 /// Rewire to the base while preserving the final op's shape operand.
@@ -303,13 +334,6 @@ struct EliminateRedundantResize final
       }
       rewriteResizes(body);
     }
-    // Remove any remaining symbolic shape bindings and unused symbols.
-    getOperation().walk([](BindSymbolicShapeOp binding) { binding.erase(); });
-    getOperation().walk([](SymbolicIntOp symbol) {
-      if (symbol->use_empty()) {
-        symbol.erase();
-      }
-    });
   }
 
   /// Find values that can expose tensor metadata to callers.
@@ -332,7 +356,7 @@ struct EliminateRedundantResize final
 
   /// Fold identities and collapse chains while keeping live intermediates.
   static void rewriteResizes(Block &body) {
-    auto shapes = takeBoundShapes(body);
+    SymbolicShapes shapes;
     const auto observed = findObservedAliases(body);
     const auto escaped = findEscapes(body);
     llvm::DenseSet<Value> canonicalResizes;
@@ -340,6 +364,10 @@ struct EliminateRedundantResize final
     for (Operation &operation :
          llvm::make_early_inc_range(body.without_terminator())) {
       Operation *op = &operation;
+      if (auto clone = dyn_cast<AtenCloneOp>(op)) {
+        propagateClone(clone, shapes, observed);
+        continue;
+      }
       auto slice = dyn_cast<AtenSliceTensorOp>(op);
       if (!slice && !isResize(op)) {
         continue;
@@ -368,7 +396,7 @@ struct EliminateRedundantResize final
       if (!inputIsResize && !hasCanonicalLayout(input)) {
         continue;
       }
-      auto shape = op->getOperand(1).getDefiningOp<PrimListConstructOp>();
+      auto shape = shapeList(op);
       if (!shape || observed.contains(shape.getResult()) ||
           isListPotentiallyMutated(shape.getResult())) {
         continue;
@@ -379,16 +407,8 @@ struct EliminateRedundantResize final
         forwardInput(op);
         continue;
       }
-      if (source.getOptionalDtype() != target.getOptionalDtype() ||
-          dims.size() != target.getSizes().size()) {
+      if (!proveResize(dims, input, result, shapes, observed)) {
         continue;
-      }
-      if (!isStaticResize(dims, source, target)) {
-        auto fact = symbolicResize(dims, input, target, shapes, observed);
-        if (!fact) {
-          continue;
-        }
-        shapes.insert_or_assign(result, *fact);
       }
       canonicalResizes.insert(result);
       if (inputIsResize) {

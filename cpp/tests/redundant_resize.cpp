@@ -234,24 +234,25 @@ TEST_CASE("Redundant Torch resizes preserve shape, layout and live users",
       negInput(returns("sparse_slice")[0]).getDefiningOp<AtenSliceTensorOp>());
 }
 
-TEST_CASE("Symbolic chain bypass requires a bound input extent",
+TEST_CASE("Symbolic chain bypass requires a proven input extent",
           "[redundant-resize]") {
   MLIRContext context;
   context.loadDialect<func::FuncDialect, TorchDialect>();
-  const bool bound = GENERATE(false, true);
+  const bool sameSource = GENERATE(false, true);
   const int width = GENERATE(4096, 768, 0);
   const bool valid = width == 4096;
   std::string assembly = R"mlir(
-    func.func @main(%x: !torch.vtensor<[?,4096],f32>) -> (!torch.vtensor<[?,4096],f32>LIVE_TYPE) {
+    func.func @main(%x: !torch.vtensor<[?,4096],f32>, %y: !torch.vtensor<[?,4096],f32>) -> (!torch.vtensor<[?,4096],f32>LIVE_TYPE) {
       %zero = torch.constant.int 0
-      %base = torch.aten.clone %x, %zero : !torch.vtensor<[?,4096],f32>, !torch.int -> !torch.vtensor<[?,4096],f32>
-      BINDING
-      %n = torch.aten.size.int %x, %zero : !torch.vtensor<[?,4096],f32>, !torch.int -> !torch.int
       %heads = torch.constant.int 128
       %width = torch.constant.int 32
       %hidden = torch.constant.int 4096
       %bad_width = torch.constant.int BAD_WIDTH
       %infer = torch.constant.int -1
+      %shape = torch.prim.ListConstruct %infer, %hidden : (!torch.int, !torch.int) -> !torch.list<int>
+      %source = torch.aten.view %x, %shape : !torch.vtensor<[?,4096],f32>, !torch.list<int> -> !torch.vtensor<[?,4096],f32>
+      %base = torch.aten.clone %source, %zero : !torch.vtensor<[?,4096],f32>, !torch.int -> !torch.vtensor<[?,4096],f32>
+      %n = torch.aten.size.int QUERY, %zero : !torch.vtensor<[?,4096],f32>, !torch.int -> !torch.int
       SPLIT
       %a = torch.aten.view %base, %split : !torch.vtensor<[?,4096],f32>, !torch.list<int> -> !torch.vtensor<[?,INNER],f32>
       %merge = torch.prim.ListConstruct %infer, %hidden : (!torch.int, !torch.int) -> !torch.list<int>
@@ -259,19 +260,13 @@ TEST_CASE("Symbolic chain bypass requires a bound input extent",
       return %bLIVE_VALUE : !torch.vtensor<[?,4096],f32>LIVE_TYPE
     }
   )mlir";
-  assembly.replace(assembly.find("BINDING"), 7,
-                   bound ? R"mlir(
-                     %symbol = torch.symbolic_int "n" {min_val = 0, max_val = 9223372036854775807} : !torch.int
-                     torch.bind_symbolic_shape %x, [%symbol], affine_map<()[s0] -> (s0, 4096)> : !torch.vtensor<[?,4096],f32>
-                     torch.bind_symbolic_shape %base, [%symbol], affine_map<()[s0] -> (s0, 4096)> : !torch.vtensor<[?,4096],f32>
-                   )mlir"
-                         : "");
   auto replace = [&](const std::string &token, const std::string &replacement) {
     for (auto offset = assembly.find(token); offset != std::string::npos;
          offset = assembly.find(token, offset + replacement.size())) {
       assembly.replace(offset, token.size(), replacement);
     }
   };
+  replace("QUERY", sameSource ? "%source" : "%y");
   const auto badWidth = std::to_string(width);
   replace("BAD_WIDTH", badWidth);
   replace("INNER", valid ? "128,32" : badWidth);
@@ -291,13 +286,12 @@ TEST_CASE("Symbolic chain bypass requires a bound input extent",
   auto *ret = function.front().getTerminator();
   auto view = ret->getOperand(0).getDefiningOp<AtenViewOp>();
   REQUIRE(view);
-  CHECK(function.front().getOps<BindSymbolicShapeOp>().empty());
   if (valid) {
     auto live = ret->getOperand(1).getDefiningOp<AtenViewOp>();
     REQUIRE(live);
     CHECK(live->getOperand(0).getDefiningOp<AtenCloneOp>());
   }
-  if (bound && valid) {
+  if (sameSource && valid) {
     CHECK(view->getOperand(0).getDefiningOp<AtenCloneOp>());
   } else {
     CHECK(view->getOperand(0).getDefiningOp<AtenViewOp>());
@@ -313,9 +307,10 @@ TEST_CASE("Symbolic views distinguish N from twice N", "[redundant-resize]") {
       %infer = torch.constant.int -1
       %two = torch.constant.int 2
       %four = torch.constant.int 4
-      %base = torch.aten.clone %x, %zero : !torch.vtensor<[?,8],f32>, !torch.int -> !torch.vtensor<[?,8],f32>
-      %symbol = torch.symbolic_int "n" {min_val = 0, max_val = 9223372036854775807} : !torch.int
-      torch.bind_symbolic_shape %base, [%symbol], affine_map<()[s0] -> (s0, 8)> : !torch.vtensor<[?,8],f32>
+      %eight = torch.constant.int 8
+      %shape = torch.prim.ListConstruct %infer, %eight : (!torch.int, !torch.int) -> !torch.list<int>
+      %source = torch.aten.view %x, %shape : !torch.vtensor<[?,8],f32>, !torch.list<int> -> !torch.vtensor<[?,8],f32>
+      %base = torch.aten.clone %source, %zero : !torch.vtensor<[?,8],f32>, !torch.int -> !torch.vtensor<[?,8],f32>
       %split = torch.prim.ListConstruct %infer, %four : (!torch.int, !torch.int) -> !torch.list<int>
       %a = torch.aten.view %base, %split : !torch.vtensor<[?,8],f32>, !torch.list<int> -> !torch.vtensor<[?,4],f32>
       %n = torch.aten.size.int %base, %zero : !torch.vtensor<[?,8],f32>, !torch.int -> !torch.int
