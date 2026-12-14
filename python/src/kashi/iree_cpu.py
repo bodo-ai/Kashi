@@ -4,8 +4,7 @@ import ctypes
 import re
 from pathlib import Path
 
-from kashi.iree_cuda import _create_kernel, _metadata, _unsupported
-from kashi.iree_hip import _alignment
+from kashi.iree_dispatch import _alignment, _create_kernel, _metadata, _unsupported
 
 
 # These structures are the pinned IREE executable_library.h v0.6 ABI, not the

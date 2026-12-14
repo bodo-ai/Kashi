@@ -7,7 +7,7 @@ import struct
 
 import pytest
 import torch
-from kashi.iree_cuda import _metadata
+from kashi.iree_dispatch import _metadata
 from kashi.iree_hip import _hip_image, create_hip_kernel
 
 
@@ -91,7 +91,9 @@ hal.executable private @example {{
 def test_hip_metadata_resolves_linked_name_and_strongest_alignment(tmp_path):
     """LLVM's pointer alignment and the stronger stream assumption both apply."""
     _artifacts(tmp_path)
-    metadata = _metadata(tmp_path, "example", "entry", image_loader=_hip_image)
+    metadata = _metadata(
+        tmp_path, "example", "entry", image_loader=_hip_image, backend="HIP"
+    )
     assert metadata[7] == (64, 1, 1)
     assert metadata[10] == "linked_entry"
     assert metadata[11] == [64]

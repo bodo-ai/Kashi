@@ -24,8 +24,8 @@
 //                                                        Python: rebuild FX
 
 #include "kashi/iree_compiler.h"
-#include "kashi/cuda_manifest.h"
 #include "kashi/iree_partition.h"
+#include "kashi/kernel_manifest.h"
 
 #include <cassert>
 #include <filesystem>
@@ -422,8 +422,8 @@ std::vector<KernelIdentity> captureFlow(Invocation &invocation,
   writeModule(*flow, dir / "phases" / "module.flow.mlir", diagnostics);
   std::vector<KernelIdentity> identities;
   if (native) {
-    identities = diagnostics.require(identifyCudaKernels(*flow),
-                                     "identify Flow exports");
+    identities =
+        diagnostics.require(identifyKernels(*flow), "identify Flow exports");
   }
   invocation.putModule(std::move(flow), "verify Flow checkpoint");
   return identities;

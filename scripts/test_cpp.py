@@ -17,7 +17,8 @@ TEST_DIR = ROOT / "cpp" / "tests"
 SOURCE_EXTENSIONS = {".cpp", ".cc", ".cxx"}
 
 
-def report_coverage(profile_dir: Path, build_dir: Path) -> None:
+def report_coverage(profile_dir: Path, build_dir: Path, report_dir: Path) -> None:
+    """Export coverage for one instrumented native build into report_dir."""
     profiles = sorted(profile_dir.glob("*.profraw"))
     if not profiles:
         raise ValueError("CTest produced no LLVM coverage profiles")
@@ -35,7 +36,7 @@ def report_coverage(profile_dir: Path, build_dir: Path) -> None:
     if not sources:
         message = "no project-owned native sources to report"
         print(message)
-        (REPORT_DIR / "cpp.txt").write_text(message + "\n")
+        (report_dir / "cpp.txt").write_text(message + "\n")
         return
 
     args = [
@@ -53,16 +54,16 @@ def report_coverage(profile_dir: Path, build_dir: Path) -> None:
     if not any(record["files"] for record in json.loads(exported)["data"]):
         message = "no project-owned native sources mapped in the test executable"
         print(message)
-        (REPORT_DIR / "cpp.txt").write_text(message + "\n")
+        (report_dir / "cpp.txt").write_text(message + "\n")
         return
     print(summary, end="")
-    (REPORT_DIR / "cpp.txt").write_text(summary)
-    (REPORT_DIR / "cpp.json").write_text(exported)
+    (report_dir / "cpp.txt").write_text(summary)
+    (report_dir / "cpp.json").write_text(exported)
     lcov = subprocess.check_output(
         ["llvm-cov", "export", "--format=lcov", *args], cwd=ROOT
     )
     source_prefix = b"SF:" + os.fsencode(ROOT) + os.fsencode(os.sep)
-    with (REPORT_DIR / "cpp.lcov").open("wb") as report:
+    with (report_dir / "cpp.lcov").open("wb") as report:
         for line in lcov.splitlines(keepends=True):
             if line.startswith(source_prefix):
                 line = b"SF:" + line[len(source_prefix) :]
@@ -73,6 +74,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--coverage", action="store_true", help="generate LLVM source coverage"
+    )
+    parser.add_argument(
+        "--report-dir",
+        type=Path,
+        default=REPORT_DIR,
+        help="write native coverage reports here (default: build/coverage)",
     )
     parser.add_argument(
         "--reuse-build",
@@ -89,9 +96,9 @@ def main() -> int:
     )
     try:
         if coverage:
-            REPORT_DIR.mkdir(parents=True, exist_ok=True)
+            args.report_dir.mkdir(parents=True, exist_ok=True)
             for name in ("cpp.txt", "cpp.json", "cpp.lcov"):
-                (REPORT_DIR / name).unlink(missing_ok=True)
+                (args.report_dir / name).unlink(missing_ok=True)
 
         ctest = ["ctest", "--test-dir", str(build_dir)]
         if args.reuse_build is None:
@@ -165,7 +172,7 @@ def main() -> int:
                 return 1
             print("no native tests yet")
             if coverage:
-                (REPORT_DIR / "cpp.txt").write_text("no native tests yet\n")
+                (args.report_dir / "cpp.txt").write_text("no native tests yet\n")
             return 0
 
         command = [*ctest, "--output-on-failure", "--no-tests=error"]
@@ -176,7 +183,7 @@ def main() -> int:
                     os.environ, LLVM_PROFILE_FILE=str(profile_dir / "%m-%p.profraw")
                 )
                 subprocess.run(command, check=True, env=env)
-                report_coverage(profile_dir, build_dir)
+                report_coverage(profile_dir, build_dir, args.report_dir)
         else:
             subprocess.run(command, check=True)
         return 0

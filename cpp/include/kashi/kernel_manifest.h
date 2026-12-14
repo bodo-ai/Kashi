@@ -26,7 +26,7 @@ struct KernelIdentity {
 /// Save flow.mlir first: FX reassembly uses the original references as
 /// manifest keys. Only the in-memory IR is renamed.
 mlir::FailureOr<std::vector<KernelIdentity>>
-identifyCudaKernels(mlir::ModuleOp module);
+identifyKernels(mlir::ModuleOp module);
 
 /// Resolve Flow keys against CUDA exports and write the manifest and PTX.
 mlir::LogicalResult
