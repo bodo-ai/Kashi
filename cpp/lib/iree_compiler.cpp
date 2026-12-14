@@ -24,12 +24,10 @@
 //                                                        Python: rebuild FX
 
 #include "kashi/iree_compiler.h"
-#include "iree_dtype_cast.h"
 #include "kashi/iree_partition.h"
 #include "kashi/kernel_manifest.h"
 
 #include <cassert>
-#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -41,8 +39,6 @@
 #include "iree/compiler/embedding_api.h"
 #include "iree/compiler/mlir_interop.h"
 #include "mlir/CAPI/IR.h"
-#include "mlir/IR/Matchers.h"
-#include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
@@ -54,7 +50,6 @@ namespace kashi {
 namespace {
 using namespace mlir;
 using llvm::StringLiteral;
-namespace Torch = torch::Torch;
 namespace fs = std::filesystem;
 
 template <auto Destroy> struct Deleter {
@@ -344,27 +339,9 @@ struct PartitionResult {
   bool empty;
 };
 
-/// Remove casts that return the exact input tensor before outlining segments.
-void foldIdentityDtypeCasts(ModuleOp module) {
-  module.walk([](Torch::AtenToDtypeOp cast) {
-    Value input = cast.getSelf();
-    auto type = dyn_cast<Torch::BaseTensorType>(input.getType());
-    bool copy;
-    if (!type || type != cast.getType() || !type.hasDtype() ||
-        !matchPattern(cast.getCopy(), Torch::m_TorchConstantBool(&copy)) ||
-        copy || !isLayoutPreservingDtypeCast(cast, type.getDtype())) {
-      return;
-    }
-    // This overload cannot change devices. With no copy or layout change,
-    // `non_blocking` is irrelevant: ATen returns self without a transfer.
-    cast.getResult().replaceAllUsesWith(input);
-    cast.erase();
-  });
-}
-
 /// Select passes that need the original Torch IR before outlining.
 StringLiteral prePartitionPasses() {
-  return "kashi-eliminate-redundant-resize";
+  return "kashi-eliminate-redundant-resize,kashi-fold-identity-dtype-casts";
 }
 
 /// Outline and write driver and segment artifacts before lowering.
@@ -372,9 +349,6 @@ PartitionResult partitionInput(Invocation &invocation, const fs::path &dir,
                                const IreeCompileOptions &options,
                                Diagnostics &diagnostics) {
   auto original = invocation.takeModule();
-  // A no-op cast's ATen schema still advertises aliasing. If we defer this
-  // fold to an IREE checkpoint, the partitioner will already have split it.
-  foldIdentityDtypeCasts(*original);
   auto partition = diagnostics.require<UnsupportedPartition>(
       partitionTorchModule(*original, options.schema), "partition");
   writeModule(*partition.segments, dir / "partitioned.mlir", diagnostics);

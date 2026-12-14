@@ -1,3 +1,4 @@
+#include "../lib/iree_dtype_cast.h"
 #include "redundant_resize.h"
 
 #include "iree/compiler/Dialect/Flow/IR/FlowOps.h"
@@ -9,6 +10,7 @@
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassRegistry.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
@@ -16,6 +18,42 @@
 namespace {
 using namespace mlir;
 using namespace mlir::iree_compiler;
+
+// ATen marks even a no-op `to.dtype` as potentially aliasing. Fold it before
+// outlining so it does not split adjacent math into separate segments.
+// Before: %y = aten.to.dtype(%x, f32, copy=false, memory_format=None)
+// After: use %x directly if it is already f32.
+struct FoldIdentityDtypeCasts final
+    : PassWrapper<FoldIdentityDtypeCasts, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FoldIdentityDtypeCasts)
+
+  /// Return the registered name for the pre-partition pipeline.
+  StringRef getArgument() const override {
+    return "kashi-fold-identity-dtype-casts";
+  }
+  /// Describe which casts can be removed.
+  StringRef getDescription() const override {
+    return "Fold Torch dtype casts that return their input";
+  }
+  /// Replace only casts that provably return the same tensor object.
+  void runOnOperation() override {
+    namespace Torch = torch::Torch;
+    getOperation().walk([](Torch::AtenToDtypeOp cast) {
+      Value input = cast.getSelf();
+      auto type = dyn_cast<Torch::BaseTensorType>(input.getType());
+      bool copy;
+      if (!type || type != cast.getType() || !type.hasDtype() ||
+          !matchPattern(cast.getCopy(), Torch::m_TorchConstantBool(&copy)) ||
+          copy || !kashi::isLayoutPreservingDtypeCast(cast, type.getDtype())) {
+        return;
+      }
+      // This overload cannot change devices. With no copy or layout change,
+      // `non_blocking` is irrelevant: ATen returns self without a transfer.
+      cast.getResult().replaceAllUsesWith(input);
+      cast.erase();
+    });
+  }
+};
 
 struct VerifySegments final
     : PassWrapper<VerifySegments, OperationPass<ModuleOp>> {
@@ -195,6 +233,7 @@ struct KashiSession : PluginSession<KashiSession> {
   static void registerPasses() {
     PassRegistration<VerifySegments>();
     registerPass(kashi::createRedundantResizePass);
+    PassRegistration<FoldIdentityDtypeCasts>();
     PassRegistration<ProbeTorch>();
     PassRegistration<ProbeFlow>();
     PassRegistration<CollideFlowFunctions>();
