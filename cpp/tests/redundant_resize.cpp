@@ -303,4 +303,42 @@ TEST_CASE("Symbolic chain bypass requires a bound input extent",
     CHECK(view->getOperand(0).getDefiningOp<AtenViewOp>());
   }
 }
+
+TEST_CASE("Symbolic views distinguish N from twice N", "[redundant-resize]") {
+  MLIRContext context;
+  context.loadDialect<func::FuncDialect, TorchDialect>();
+  auto module = parseSourceString<ModuleOp>(R"mlir(
+    func.func @main(%x: !torch.vtensor<[?,8],f32>) -> (!torch.vtensor<[?,2,2],f32>, !torch.vtensor<[?,2,2],f32>) {
+      %zero = torch.constant.int 0
+      %infer = torch.constant.int -1
+      %two = torch.constant.int 2
+      %four = torch.constant.int 4
+      %base = torch.aten.clone %x, %zero : !torch.vtensor<[?,8],f32>, !torch.int -> !torch.vtensor<[?,8],f32>
+      %symbol = torch.symbolic_int "n" {min_val = 0, max_val = 9223372036854775807} : !torch.int
+      torch.bind_symbolic_shape %base, [%symbol], affine_map<()[s0] -> (s0, 8)> : !torch.vtensor<[?,8],f32>
+      %split = torch.prim.ListConstruct %infer, %four : (!torch.int, !torch.int) -> !torch.list<int>
+      %a = torch.aten.view %base, %split : !torch.vtensor<[?,8],f32>, !torch.list<int> -> !torch.vtensor<[?,4],f32>
+      %n = torch.aten.size.int %base, %zero : !torch.vtensor<[?,8],f32>, !torch.int -> !torch.int
+      %twice = torch.aten.size.int %a, %zero : !torch.vtensor<[?,4],f32>, !torch.int -> !torch.int
+      %good = torch.prim.ListConstruct %twice, %two, %two : (!torch.int, !torch.int, !torch.int) -> !torch.list<int>
+      %bad = torch.prim.ListConstruct %n, %two, %two : (!torch.int, !torch.int, !torch.int) -> !torch.list<int>
+      %b = torch.aten.view %a, %good : !torch.vtensor<[?,4],f32>, !torch.list<int> -> !torch.vtensor<[?,2,2],f32>
+      %c = torch.aten.view %a, %bad : !torch.vtensor<[?,4],f32>, !torch.list<int> -> !torch.vtensor<[?,2,2],f32>
+      return %b, %c : !torch.vtensor<[?,2,2],f32>, !torch.vtensor<[?,2,2],f32>
+    }
+  )mlir",
+                                            &context);
+  REQUIRE(module);
+  PassManager manager(&context);
+  manager.addPass(kashi::createRedundantResizePass());
+  REQUIRE(succeeded(manager.run(*module)));
+  auto function = module->lookupSymbol<func::FuncOp>("main");
+  auto *ret = function.front().getTerminator();
+  auto good = ret->getOperand(0).getDefiningOp<AtenViewOp>();
+  auto bad = ret->getOperand(1).getDefiningOp<AtenViewOp>();
+  REQUIRE(good);
+  REQUIRE(bad);
+  CHECK(good->getOperand(0).getDefiningOp<AtenCloneOp>());
+  CHECK(bad->getOperand(0).getDefiningOp<AtenViewOp>());
+}
 } // namespace

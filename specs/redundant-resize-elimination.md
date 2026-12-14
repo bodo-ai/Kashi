@@ -4,7 +4,7 @@
 
 ## Intent
 
-Remove redundant shape operations from imported Torch dialect MLIR using a C++ pass in Kashi’s native compiler. “Resize” means reshape, view, and slice here, not interpolation or in-place `resize_`. Preserve tensor values, shape, dtype, and observable layout and aliasing for inputs that satisfy the compiled shape contract. The native pass adds no runtime guards; the compiled FX entry point checks the input shape assumptions described below. Adding fusion patterns is out of scope.
+Remove redundant shape operations from imported Torch dialect MLIR using a C++ pass in Kashi’s native compiler. “Resize” means reshape, view, and slice here, not interpolation or in-place `resize_`. Preserve tensor values, shape, dtype, and observable layout and aliasing without adding runtime guards. Adding fusion patterns is out of scope.
 
 ## Prior art
 
@@ -25,9 +25,9 @@ Register the C++ pass with Kashi’s native IREE integration and run it on impor
 
 ### Symbolic reshape/view chains
 
-Bind a tensor axis to a symbolic SSA value or shape expression only when the relationship follows from the graph or from an enforced entry-point check. Never infer equality from matching `?` extents, matching example sizes, or the mere presence of symbolic FX metadata.
+Bind a tensor axis to a symbolic SSA value or shape expression only when the relationship follows from the graph. Never infer equality from matching `?` extents, matching example sizes, or the mere presence of symbolic FX metadata.
 
-In a graph with only read-only ATen calls, the importer propagates shape facts from a tensor to its contiguous clones. For an internal allocation or reshape source, the trailing extents must be positive constants in the executable shape operands. For eligible input tensors sharing a symbolic leading extent, the compiled FX entry point checks their ranks, trailing extents, and leading-axis equality before dispatch. A mismatch raises `ValueError`; there is no fallback graph. Independently supplied symbolic integers are not treated as tensor sizes.
+In a graph with only read-only ATen calls, the importer propagates shape facts from internal allocations and reshapes to their contiguous clones. Trailing extents must be positive constants in the executable shape operands. Independently supplied symbolic integers are not treated as tensor sizes.
 
 Use the bindings to establish element-count equality and exact inference for a single `-1`. Preserve error behavior: if an intermediate can fail for an admitted input, do not bypass it. Do not assume that dynamic dimensions are nonzero or relax the layout and aliasing checks. Preserve the final shape operand and intermediates with other users. Remove the shape bindings before partitioning; they are not runtime operations or guards.
 
@@ -37,4 +37,4 @@ Native MLIR tests should show removal of a proven identity reshape/view, collaps
 
 For symbolic chains, cover a guaranteed equality that collapses the chain, the same chain without that guarantee, and a mismatched extent whose error must not be suppressed. Also cover ambiguous or non-exact inference and a live intermediate. Check that no shape bindings reach partitioning and that CPU execution agrees with eager execution across multiple dynamic sizes.
 
-Verify that the compiled FX entry point raises `ValueError` before dispatch on a rank mismatch, a trailing extent mismatch, or unequal leading extents. Inputs that pass these checks must retain any reshape errors from the original graph.
+Verify that inputs sharing a traced symbol can have different leading extents when the graph permits it. Distinguish a leading extent of `N` from `2*N` when checking explicit size queries.

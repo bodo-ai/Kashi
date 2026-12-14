@@ -99,7 +99,6 @@ class ImportedModule:
 
     module: ir.Module
     out_spec: pytree.TreeSpec
-    shape_guards: tuple[tuple[tuple[int, tuple[int, ...]], ...], ...] = ()
 
 
 def import_fx(
@@ -137,39 +136,14 @@ def _import_fx(
     # IREE's graph importer flattens only the outermost container. Flatten all
     # output pytrees here so reconstruction can restore nested structures.
     output.args = (tuple(leaves),)
-    groups = _resize_input_groups(normalized) if bind_reshape_shapes else ()
-
-    class ResizeShapeImporter(_ResizeShapeNodeImporter):
-        input_groups = groups
-
     importer = FxImporter(
-        graph_node_importer_cls=ResizeShapeImporter if bind_reshape_shapes else None
+        graph_node_importer_cls=_ResizeShapeNodeImporter
+        if bind_reshape_shapes
+        else None
     )
     _use_opaque_types(importer)
     importer.import_graph_module(normalized)
-    return ImportedModule(importer.module, out_spec, groups)
-
-
-def _resize_input_groups(gm):
-    clones = _resize_clones(gm.graph.nodes)
-    if not clones:
-        return ()
-    sources = {_clone_source(clone) for clone in clones}
-    groups = {}
-    for index, node in enumerate(gm.graph.find_nodes(op="placeholder")):
-        value = node.meta.get("val")
-        if not isinstance(value, torch.Tensor) or not value.ndim:
-            continue
-        leading, *tail = value.shape
-        if isinstance(leading, torch.SymInt) and all(
-            type(dim) is int and dim > 0 for dim in tail
-        ):
-            groups.setdefault(leading.node.expr, []).append((index, tuple(tail), node))
-    return tuple(
-        tuple((index, tail) for index, tail, _ in group)
-        for group in groups.values()
-        if len(group) > 1 and any(node in sources for _, _, node in group)
-    )
+    return ImportedModule(importer.module, out_spec)
 
 
 def _clone_source(clone):
@@ -200,8 +174,6 @@ def _resize_clones(nodes):
 class _ResizeShapeNodeImporter(GraphNodeImporter):
     """Import shape equalities established by contiguous clones in read-only FX."""
 
-    input_groups = ()
-
     def import_nodes(self, nodes, **kwargs):
         super().import_nodes(nodes, **kwargs)
         if kwargs.get("skip_placeholders_outputs"):
@@ -216,14 +188,6 @@ class _ResizeShapeNodeImporter(GraphNodeImporter):
             ir.Location.unknown(),
             ir.InsertionPoint(self._b.operations[len(self._b.operations) - 1]),
         ):
-            inputs = [node for node in nodes if node.op == "placeholder"]
-            for group in self.input_groups:
-                symbol = self._new_resize_symbol(inputs[group[0][0]].name)
-                for index, tail in group:
-                    node = inputs[index]
-                    shape = self._resize_shape(tail)
-                    symbols[node] = symbol, shape
-                    self._bind_resize_shape(node, symbol, shape)
             for clone in clones:
                 source = _clone_source(clone)
                 if source not in symbols:
