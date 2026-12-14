@@ -187,18 +187,16 @@ def _mrope(emit: _Emitter, args: list) -> dict:
         args
     )
     half = rotary_dim // 2
-    indices = {}
 
-    def column_indices(start, end, step=1):
-        span = start, end, step
-        if span not in indices:
-            indices[span] = emit(
-                aten.arange.start_step,
-                *span,
-                dtype=torch.long,
-                device=positions.meta["val"].device,
-            )
-        return indices[span]
+    def column_indices(start, end):
+        return emit(
+            aten.arange.start_step,
+            start,
+            end,
+            1,
+            dtype=torch.long,
+            device=positions.meta["val"].device,
+        )
 
     freq = column_indices(0, half)
     if interleaved:
@@ -219,6 +217,27 @@ def _mrope(emit: _Emitter, args: list) -> dict:
         use_height = emit(aten.ge.Scalar, freq, t)
         use_width = emit(aten.ge.Scalar, freq, t + h)
 
+    # Every output lane uses its own value and its partner's. Tail lanes
+    # select the input unchanged; clamp their unused gathers to valid pairs
+    # even when an odd head size leaves the final lane without a partner.
+    lanes = column_indices(0, head_size)
+    partial = rotary_dim < head_size
+    active = emit(aten.lt.Scalar, lanes, rotary_dim) if partial else None
+    rotated_lane = (
+        emit(aten.clamp_max.default, lanes, rotary_dim - 1) if partial else lanes
+    )
+    if neox:
+        first = emit(aten.lt.Scalar, rotated_lane, half)
+        lower = emit(aten.sub.Scalar, rotated_lane, half)
+        upper = emit(aten.add.Scalar, rotated_lane, half)
+        pair_index = emit(aten.where.self, first, rotated_lane, lower)
+    else:
+        first = emit(aten.eq.Scalar, emit(aten.remainder.Scalar, rotated_lane, 2), 0)
+        lower = emit(aten.sub.Scalar, rotated_lane, 1)
+        upper = emit(aten.add.Scalar, rotated_lane, 1)
+        pair_index = emit(aten.floor_divide.Scalar, rotated_lane, 2)
+    partner_index = emit(aten.where.self, first, upper, lower)
+
     time, height, width = (
         emit(aten.unsqueeze.default, emit(aten.select.int, positions, 0, axis), -1)
         for axis in range(3)
@@ -229,23 +248,26 @@ def _mrope(emit: _Emitter, args: list) -> dict:
     sin = emit(aten.index.Tensor, cache, [row, column_indices(half, rotary_dim)])
     cos = emit(aten.unsqueeze.default, cos, -2)
     sin = emit(aten.unsqueeze.default, sin, -2)
-    first_span = (0, half, 1) if neox else (0, rotary_dim, 2)
-    second_span = (half, rotary_dim, 1) if neox else (1, rotary_dim, 2)
 
     def rotate(value):
         shape = value.meta["val"].shape[1:]
         heads = emit(
             aten.view.default, value, [-1, math.prod(shape) // head_size, head_size]
         )
-        # Gather dense halves instead of passing strided slice views across
-        # a segment boundary: the native dispatch ABI needs contiguous inputs.
-        x1 = emit(aten.index_select.default, heads, -1, column_indices(*first_span))
-        x2 = emit(aten.index_select.default, heads, -1, column_indices(*second_span))
-        first, second = _rotate_pairs(emit, x1, x2, cos, sin)
-        # Insert into the original head so the unrotated tail is copied
-        # unchanged, rather than passing it through arithmetic.
-        result = emit(aten.slice_scatter.default, heads, first, -1, *first_span)
-        result = emit(aten.slice_scatter.default, result, second, -1, *second_span)
+        # Keep the lookup and arithmetic together after the head view, so
+        # IREE can inline them instead of writing separate rotated slices.
+        lane_cos = emit(aten.index_select.default, cos, -1, pair_index)
+        lane_sin = emit(aten.index_select.default, sin, -1, pair_index)
+        partner = emit(aten.index_select.default, heads, -1, partner_index)
+        cross = emit(aten.mul.Tensor, partner, lane_sin)
+        signed_cross = emit(
+            aten.where.self, first, emit(aten.neg.default, cross), cross
+        )
+        result = emit(
+            aten.add.Tensor, emit(aten.mul.Tensor, heads, lane_cos), signed_cross
+        )
+        if active is not None:
+            result = emit(aten.where.self, active, result, heads)
         return emit(aten.view.default, result, [-1, *shape])
 
     results = (rotate(query), rotate(key))

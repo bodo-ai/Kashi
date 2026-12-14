@@ -166,13 +166,14 @@ def test_rotary_embedding_neox():
     [(True, [0, 1, 2, 0]), (False, [0, 0, 1, 2])],
     ids=["interleaved", "sectioned"],
 )
-def test_mrope_rotates_partial_heads_with_distinct_axis_positions(
-    is_neox, interleaved, axes
+@pytest.mark.parametrize("head_size", [8, 11], ids=["full-head", "partial-head"])
+def test_mrope_rotates_heads_with_distinct_axis_positions(
+    is_neox, interleaved, axes, head_size
 ):
-    """Both results use the selected axis per pair and leave the tail intact."""
+    """Both results use the selected axis per pair and preserve any tail bits."""
     from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 
-    head_size, rotary_dim = 12, 8
+    rotary_dim = 8
 
     def program(positions, q, k, cache):
         q, k = q * 2, k * 2
@@ -187,6 +188,9 @@ def test_mrope_rotates_partial_heads_with_distinct_axis_positions(
     q = torch.randn(3, 2 * head_size, generator=rng, dtype=torch.bfloat16)
     k = torch.randn(3, head_size, generator=rng, dtype=torch.bfloat16)
     cache = torch.randn(8, rotary_dim, generator=rng, dtype=torch.bfloat16)
+    if head_size > rotary_dim:
+        q[0, rotary_dim] = -0.0
+        k[1, -1] = torch.nan
     gm = _decompose(program, positions[:, :2], q[:2], k[:2], cache)
 
     # Run at a different token count than the traced inputs. Distinct axes
@@ -204,8 +208,10 @@ def test_mrope_rotates_partial_heads_with_distinct_axis_positions(
             heads[..., :rotary_dim], cos, sin, is_neox
         )
         torch.testing.assert_close(got[..., :rotary_dim], expected, atol=0, rtol=0)
-        torch.testing.assert_close(
-            got[..., rotary_dim:], heads[..., rotary_dim:], atol=0, rtol=0
+        # Compare bits so even the sign of a tail zero and a NaN are preserved.
+        assert torch.equal(
+            got[..., rotary_dim:].view(torch.int16),
+            heads[..., rotary_dim:].view(torch.int16),
         )
 
 
