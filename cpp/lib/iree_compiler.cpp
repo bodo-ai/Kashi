@@ -325,6 +325,11 @@ struct PartitionResult {
   bool empty;
 };
 
+/// Select passes that need the original Torch IR before outlining.
+StringLiteral prePartitionPasses() {
+  return "kashi-eliminate-redundant-resize";
+}
+
 /// Outline and write driver and segment artifacts before lowering.
 PartitionResult partitionInput(Invocation &invocation, const fs::path &dir,
                                const IreeCompileOptions &options,
@@ -519,8 +524,7 @@ compile(const std::string &assembly, const IreeCompileOptions &options,
   const auto source = wrapSource(session, assembly, diagnostics);
   Invocation invocation(session, diagnostics);
   invocation.parse(source);
-  // Keep the original shape SSA and layout-producing operations visible.
-  invocation.runPasses("imported Torch", "kashi-eliminate-redundant-resize");
+  invocation.runPasses("imported Torch", prePartitionPasses());
   auto partition = partitionInput(invocation, dir, options, diagnostics);
   if (partition.empty) {
     return std::move(partition.sourceDevice);

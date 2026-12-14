@@ -1,7 +1,8 @@
 #include "redundant_resize.h"
+#include "torch_ir_utils.h"
 
+#include <cassert>
 #include <cstdint>
-#include <optional>
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -11,54 +12,18 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/Support/MathExtras.h"
 
 namespace {
 using namespace mlir;
 using namespace mlir::torch::Torch;
+using kashi::torch_ir::constantInt;
+using kashi::torch_ir::hasCanonicalLayout;
+using kashi::torch_ir::isResize;
+using kashi::torch_ir::isSizeOf;
+using kashi::torch_ir::mayCarryAlias;
+using kashi::torch_ir::normalizeAxis;
+using kashi::torch_ir::staticElementCount;
 namespace TorchTraits = mlir::torch::Torch::OpTrait;
-
-/// Read a constant Torch integer without evaluating arbitrary IR.
-std::optional<int64_t> constantInt(Value value) {
-  if (auto constant = value.getDefiningOp<ConstantIntOp>()) {
-    return constant.getValueAttr().getInt();
-  }
-  return std::nullopt;
-}
-
-/// Normalize a constant axis and reject indices outside the rank.
-std::optional<int64_t> axis(Value value, int64_t rank) {
-  auto dim = constantInt(value);
-  if (!dim || *dim < -rank || *dim >= rank) {
-    return std::nullopt;
-  }
-  return *dim < 0 ? *dim + rank : *dim;
-}
-
-/// Check whether the size query names the same tensor and axis.
-bool isSizeOf(AtenSizeIntOp size, Value input, int64_t dim, int64_t rank) {
-  return size && size.getSelf() == input && axis(size.getDim(), rank) == dim;
-}
-
-/// Recognize reshape and view operations eligible for analysis.
-bool isResize(Operation *op) {
-  return op && isa<AtenReshapeOp, AtenViewOp>(op);
-}
-
-/// Recognize producers of standard row-major strides: the last axis has
-/// stride 1, and each preceding stride multiplies the next stride by the
-/// next axis's size (using 1 for a zero size).
-bool hasCanonicalLayout(Value input) {
-  if (input.getDefiningOp<ValueTensorLiteralOp>()) {
-    return true;
-  }
-  // clone(contiguous_format) allocates canonical strides. In contrast,
-  // contiguous() may return its input with arbitrary singleton strides.
-  constexpr int64_t contiguousFormat = 0;
-  auto clone = input.getDefiningOp<AtenCloneOp>();
-  return clone && isa<ValueTensorType>(clone.getSelf().getType()) &&
-         constantInt(clone.getMemoryFormat()) == contiguousFormat;
-}
 
 /// Require one shape operand per input axis. Each must be a constant equal
 /// to the input type's known size or an aten.size.int query of that same
@@ -75,20 +40,10 @@ bool matchesInputShape(ValueRange dims, Value input, ArrayRef<int64_t> sizes) {
          });
 }
 
-/// Compute a static element count without overflowing.
-std::optional<int64_t> staticElementCount(ArrayRef<int64_t> sizes) {
-  int64_t count = 1;
-  for (int64_t size : sizes) {
-    if (size == kUnknownSize || llvm::MulOverflow(count, size, count)) {
-      return std::nullopt;
-    }
-  }
-  return count;
-}
-
 /// Prove an explicit, nonempty reshape preserves the element count.
 bool isStaticResize(ValueRange dims, ValueTensorType source,
                     ValueTensorType target) {
+  assert(source.hasSizes() && target.hasSizes());
   const auto sizes = target.getSizes();
   if (source.getOptionalDtype() != target.getOptionalDtype() ||
       dims.size() != sizes.size()) {
@@ -101,15 +56,18 @@ bool isStaticResize(ValueRange dims, ValueTensorType source,
       return false;
     }
   }
-  const auto count = staticElementCount(sizes);
-  return count && *count != 0 && count == staticElementCount(source.getSizes());
+  const auto targetCount = staticElementCount(sizes);
+  // Equality to a known nonzero target count also proves the source is
+  // static and nonempty.
+  return targetCount && *targetCount != 0 &&
+         staticElementCount(source.getSizes()) == targetCount;
 }
 
 /// Prove that slicing neither offsets nor truncates the input.
 bool isFullSlice(AtenSliceTensorOp slice, ValueTensorType type) {
   const auto sizes = type.getSizes();
   const auto rank = static_cast<int64_t>(sizes.size());
-  auto dim = axis(slice.getDim(), rank);
+  auto dim = normalizeAxis(slice.getDim(), rank);
   if (!dim || constantInt(slice.getStep()) != 1 ||
       (!slice.getStart().getDefiningOp<ConstantNoneOp>() &&
        constantInt(slice.getStart()) != 0)) {
@@ -128,12 +86,6 @@ bool isFullSlice(AtenSliceTensorOp slice, ValueTensorType type) {
 void forwardInput(Operation *op) {
   op->getResult(0).replaceAllUsesWith(op->getOperand(0));
   op->erase();
-}
-
-/// Identify tensors and containers that can carry aliases.
-bool mayCarryAlias(Type type) {
-  return isa<BaseTensorType, AnyType, DictType, ListType, OptionalType,
-             mlir::torch::Torch::TupleType, UnionType>(type);
 }
 
 /// Find values whose aliases can reach a mutation or identity observer.
@@ -192,7 +144,7 @@ llvm::DenseSet<Value> findObservedAliases(Block &body) {
   return observed;
 }
 
-// Before: the reshape result is consumed by neg and does not escape.
+// Identity removal, before: the reshape is consumed by neg and does not escape.
 //   %x = torch.vtensor.literal(dense<1.0> : tensor<4xf32>)
 //       : !torch.vtensor<[4],f32>
 //   %four = torch.constant.int 4
@@ -205,6 +157,25 @@ llvm::DenseSet<Value> findObservedAliases(Block &body) {
 // After: the literal proves layout and the shape operand proves equality.
 // The definitions of %x, %four and %shape are unchanged.
 //   %y = torch.aten.neg %x : !torch.vtensor<[4],f32> -> !torch.vtensor<[4],f32>
+//
+// Chain collapse, before: both resizes preserve six elements on canonical
+// layout. The intermediate has a side user. Shape list definitions omitted.
+//   %x = torch.vtensor.literal(dense<1.0> : tensor<6xf32>)
+//       : !torch.vtensor<[6],f32>
+//   %r = torch.aten.reshape %x, %shape_2x3
+//       : !torch.vtensor<[6],f32>, !torch.list<int> ->
+//       !torch.vtensor<[2,3],f32>
+//   %side = torch.aten.neg %r
+//       : !torch.vtensor<[2,3],f32> -> !torch.vtensor<[2,3],f32>
+//   %v = torch.aten.view %r, %shape_3x2
+//       : !torch.vtensor<[2,3],f32>, !torch.list<int> ->
+//       !torch.vtensor<[3,2],f32>
+//
+// After: the final view uses %x and its original shape list. The reshape
+// stays because %side still uses it. Only the final view changes:
+//   %v = torch.aten.view %x, %shape_3x2
+//       : !torch.vtensor<[6],f32>, !torch.list<int> ->
+//       !torch.vtensor<[3,2],f32>
 
 struct EliminateRedundantResize final
     : PassWrapper<EliminateRedundantResize, OperationPass<ModuleOp>> {
