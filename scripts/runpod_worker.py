@@ -18,7 +18,7 @@ import tarfile
 import tempfile
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -33,7 +33,7 @@ UNAVAILABLE = "unavailable"
 
 def utc_now():
     """Return an ISO 8601 timestamp in UTC for logs and the manifest."""
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def speculative_deltas(before, after):

@@ -483,8 +483,9 @@ GDN = """
 func.func @main(%arg0: !torch.vtensor<[?,10],f16>, %arg1: !torch.vtensor<[?,2],f16>, %arg2: !torch.vtensor<[?,2],f16>, %arg3: !torch.any, %arg4: !torch.int) -> !torch.vtensor<[?,2,5],f16> {
   %int2 = torch.constant.int 2
   %int5 = torch.constant.int 5
+  %true = torch.constant.bool true
   %0 = torch.prim.ListConstruct %arg4, %int2, %int5 : (!torch.int, !torch.int, !torch.int) -> !torch.list<int>
-  %1 = torch.operator "torch.kashi.cpu_gdn_attention_core"(%arg0, %arg1, %arg2, %0, %arg3) : (!torch.vtensor<[?,10],f16>, !torch.vtensor<[?,2],f16>, !torch.vtensor<[?,2],f16>, !torch.list<int>, !torch.any) -> !torch.vtensor<[?,2,5],f16>
+  %1 = torch.operator "torch.kashi.cpu_gdn_attention_core"(%arg0, %arg1, %arg2, %0, %true, %arg3) : (!torch.vtensor<[?,10],f16>, !torch.vtensor<[?,2],f16>, !torch.vtensor<[?,2],f16>, !torch.list<int>, !torch.bool, !torch.any) -> !torch.vtensor<[?,2,5],f16>
   return %1 : !torch.vtensor<[?,2,5],f16>
 }
 """
@@ -508,6 +509,35 @@ def test_rebuild_expands_gdn_attention(op_name):
     )
     (output,) = gm.graph.find_nodes(op="output")
     assert output.args[0] is zeros
+
+
+@pytest.mark.parametrize("op_name", GDN_OPS)
+def test_rebuild_expands_gdn_attention_into_empty_buffer(op_name):
+    """A call that wrote an uninitialized buffer (vLLM's CUDA path) gets one
+    again."""
+    src = GDN.replace("cpu_gdn_attention_core", op_name)
+    src = src.replace("torch.constant.bool true", "torch.constant.bool false")
+    gm = rebuild_fx(_parse(src))
+
+    qkv, b, a, layer_name, rows = gm.graph.find_nodes(op="placeholder")
+    empty, gdn = _call_nodes(gm)
+    assert (empty.target, empty.args, empty.kwargs) == (
+        torch.ops.aten.new_empty.default,
+        (qkv, [rows, 2, 5]),
+        {},
+    )
+    assert gdn.args == (qkv, b, a, empty, layer_name)
+    (output,) = gm.graph.find_nodes(op="output")
+    assert output.args[0] is empty
+
+
+def test_rebuild_gdn_attention_requires_constant_bool_zeroed():
+    src = GDN.replace("%0, %true, %arg3)", "%0, %int2, %arg3)").replace(
+        "!torch.list<int>, !torch.bool, !torch.any)",
+        "!torch.list<int>, !torch.int, !torch.any)",
+    )
+    with pytest.raises(NotImplementedError, match="zeroed must be a constant bool"):
+        rebuild_fx(_parse(src))
 
 
 def test_rebuilt_cpu_gdn_attention_returns_zeros_when_kernel_skips_write():
