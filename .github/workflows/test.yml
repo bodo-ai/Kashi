@@ -153,8 +153,27 @@ jobs:
       - name: Native tests
         run: pixi run --locked --no-install test-cpp --reuse-build "$KASHI_CI_BUILD_DIR"
 
+  pantheonsim-jobs:
+    name: Select PantheonSim jobs
+    runs-on: ubuntu-24.04
+    outputs:
+      cuda: ${{ steps.select.outputs.cuda }}
+      rocm: ${{ steps.select.outputs.rocm }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: select
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 .github/scripts/pantheonsim_jobs.py "$BASE" "$HEAD" >> "$GITHUB_OUTPUT"
+
   pantheonsim-cuda:
     name: PantheonSim CUDA (H100)
+    needs: pantheonsim-jobs
+    if: needs.pantheonsim-jobs.outputs.cuda == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     container:
@@ -230,6 +249,8 @@ jobs:
 
   pantheonsim-rocm:
     name: PantheonSim ROCm (MI300X)
+    needs: pantheonsim-jobs
+    if: needs.pantheonsim-jobs.outputs.rocm == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     container:
@@ -289,6 +310,7 @@ jobs:
   coverage:
     name: Changed-line coverage
     needs: [test-linux, pantheonsim-cuda, pantheonsim-rocm]
+    if: ${{ !cancelled() && !failure() && needs.test-linux.result == 'success' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
@@ -306,30 +328,35 @@ jobs:
           name: linux-coverage-data
           path: build/coverage
       - uses: actions/download-artifact@v4
+        if: needs.pantheonsim-cuda.result == 'success'
         with:
           name: cuda-coverage-data
           path: build/coverage
       - uses: actions/download-artifact@v4
+        if: needs.pantheonsim-rocm.result == 'success'
         with:
           name: rocm-coverage-data
           path: build/coverage
       - name: Combine Python coverage and summarize
         run: |
-          pixi run --locked --no-install python - <<'PY'
+          files=(build/coverage/python.cpu)
+          if [[ '${{ needs.pantheonsim-cuda.result }}' == success ]]; then files+=(build/coverage/python.cuda); fi
+          if [[ '${{ needs.pantheonsim-rocm.result }}' == success ]]; then files+=(build/coverage/python.rocm); fi
+          pixi run --locked --no-install python - "${files[@]}" <<'PY'
+          import sys
           from coverage import CoverageData
 
-          for name in ('cpu', 'cuda', 'rocm'):
-              path = f'build/coverage/python.{name}'
+          for path in sys.argv[1:]:
               data = CoverageData(basename=path)
               data.read()
               if not data.has_arcs() or not data.measured_files():
                   raise SystemExit(f'{path} has no branch coverage data')
           PY
-          pixi run --locked --no-install coverage combine build/coverage/python.cpu build/coverage/python.cuda build/coverage/python.rocm
+          pixi run --locked --no-install coverage combine "${files[@]}"
           pixi run --locked --no-install coverage xml -o build/coverage/python.xml
           pixi run --locked --no-install coverage report --format=markdown > build/coverage/python.md
           {
-            printf '## Python coverage (CPU + CUDA + ROCm)\n\n'
+            printf '## Python coverage\n\n'
             cat build/coverage/python.md
             printf '\n## C++ coverage (CUDA + CPU build)\n\n```text\n'
             cat build/coverage/cpp.txt

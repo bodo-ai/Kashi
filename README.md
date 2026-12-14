@@ -258,7 +258,9 @@ pixi run --locked test-python -v python/tests/test_iree_execution.py
 ### GPU and simulator tests
 
 The main pull-request workflow runs CPU tests on GitHub-hosted Linux and macOS
-runners and selected CUDA and ROCm tests in separate Linux PantheonSim jobs.
+runners. Each Linux PantheonSim job runs its full backend suite only when
+the PR adds a pytest test or parameter case marked for that backend (`cuda`
+or `rocm`). Editing a test body alone does not trigger simulation.
 Run hardware tests with a matching PyTorch build and `pytest -m cuda` or
 `pytest -m rocm`. The vLLM GPU fixtures select a visible device for either
 backend; individual tests may require a specific backend.
@@ -360,7 +362,7 @@ leave room for the separate native build.
 
 Reports are written to `build/coverage/`: `python.xml` and `python.md` for
 Python, `cpp.txt` and (when coverage is available) `cpp.json` and `cpp.lcov` for C++. GitHub
-Actions combines Linux CPU and PantheonSim CUDA/ROCm Python line and branch coverage,
+Actions combines Linux CPU Python line and branch coverage with coverage from any PantheonSim jobs that ran,
 then uploads the merged Python XML and native reports as `coverage-reports`.
 On pull requests, more than 90% of added or modified executable lines must be
 covered across `python/src/kashi/`, `cpp/lib/`, and `cpp/include/`, including
