@@ -1,4 +1,5 @@
 #include "../lib/iree_dtype_cast.h"
+#include "fold_inverse_views.h"
 #include "redundant_resize.h"
 
 #include "iree/compiler/Dialect/Flow/IR/FlowOps.h"
@@ -232,6 +233,7 @@ struct KashiSession : PluginSession<KashiSession> {
   /// Register the production passes and the implementation-owned test passes.
   static void registerPasses() {
     PassRegistration<VerifySegments>();
+    registerPass(kashi::createFoldInverseViewsPass);
     registerPass(kashi::createRedundantResizePass);
     PassRegistration<FoldIdentityDtypeCasts>();
     PassRegistration<ProbeTorch>();

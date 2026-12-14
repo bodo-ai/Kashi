@@ -180,6 +180,48 @@ FailureOr<bool> isDriverBoundary(
   return boundary;
 }
 
+/// Recognize supported views with a stride proof from the FX importer.
+bool isDenseView(Operation &op) {
+  return isa<Torch::AtenViewOp, Torch::AtenReshapeOp, Torch::AtenSelectIntOp,
+             Torch::AtenUnsqueezeOp>(op) &&
+         op.hasAttrOfType<UnitAttr>("kashi.dense_view") &&
+         isa<Torch::ValueTensorType>(op.getOperand(0).getType()) &&
+         isa<Torch::ValueTensorType>(op.getResult(0).getType());
+}
+
+/// Keep runtime shape lists and indices out of IREE's view lowering.
+bool hasConstantViewParameters(Operation &op, const PartitionPlan &plan) {
+  return llvm::all_of(op.getOperands().drop_front(), [&](Value operand) {
+    return plan.constants.contains(operand.getDefiningOp());
+  });
+}
+
+// Before: neg(x); driver view; add(view, bias).
+// After: one segment, if the dense view only feeds value operations in it.
+// A return, mutation, or other driver boundary leaves the view in PyTorch.
+/// Admit views whose aliases are entirely internal to one compiled run.
+void keepInternalViews(Block &body, PartitionPlan &plan) {
+  llvm::DenseSet<Operation *> readers;
+  // Walk backwards so each view's consumers are already classified. Clearing
+  // at a cut also prevents a later read from skipping a write to the base.
+  for (Operation &op : llvm::reverse(body.without_terminator())) {
+    if (plan.boundaries.contains(&op)) {
+      if (!isDenseView(op) || !hasConstantViewParameters(op, plan) ||
+          op.getResult(0).use_empty() ||
+          !llvm::all_of(op.getResult(0).getUsers(), [&](Operation *user) {
+            return readers.contains(user);
+          })) {
+        readers.clear();
+        continue;
+      }
+      plan.boundaries.erase(&op);
+      readers.insert(&op);
+    } else if (op.hasTrait<Torch::OpTrait::HasValueSemantics>()) {
+      readers.insert(&op);
+    }
+  }
+}
+
 /// Resolve values in order; a missing mapping is a partition construction bug.
 SmallVector<Value> mapped(ValueRange values, const IRMapping &mapping) {
   return llvm::map_to_vector(
@@ -191,7 +233,7 @@ LogicalResult classifySourceOps(
     Block &body, PartitionPlan &plan,
     const std::function<std::optional<bool>(std::string_view)> &schema) {
   llvm::StringMap<std::optional<bool>> schemaCache;
-  plan.segments.emplace_back();
+  bool hasDenseView = false;
   for (Operation &op : body.without_terminator()) {
     StringRef name = op.getName().getStringRef();
     if (op.getNumRegions()) {
@@ -208,7 +250,7 @@ LogicalResult classifySourceOps(
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
     if (*boundary) {
       plan.boundaries.insert(&op);
-      plan.segments.emplace_back();
+      hasDenseView |= isDenseView(op);
       continue;
     }
 
@@ -220,8 +262,6 @@ LogicalResult classifySourceOps(
           return plan.constants.contains(value.getDefiningOp());
         });
     if (!constant && !constantList) {
-      plan.membership.try_emplace(&op, plan.segments.size() - 1);
-      plan.segments.back().ops.push_back(&op);
       continue;
     }
 
@@ -239,6 +279,18 @@ LogicalResult classifySourceOps(
       }
     }
     plan.constants.insert(&op);
+  }
+  if (hasDenseView) {
+    keepInternalViews(body, plan);
+  }
+  plan.segments.emplace_back();
+  for (Operation &op : body.without_terminator()) {
+    if (plan.boundaries.contains(&op)) {
+      plan.segments.emplace_back();
+    } else if (!plan.constants.contains(&op)) {
+      plan.membership.try_emplace(&op, plan.segments.size() - 1);
+      plan.segments.back().ops.push_back(&op);
+    }
   }
   return success();
 }

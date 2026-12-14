@@ -341,7 +341,8 @@ struct PartitionResult {
 
 /// Select passes that need the original Torch IR before outlining.
 StringLiteral prePartitionPasses() {
-  return "kashi-eliminate-redundant-resize,kashi-fold-identity-dtype-casts";
+  return "kashi-fold-inverse-views,kashi-eliminate-redundant-resize,"
+         "kashi-fold-identity-dtype-casts";
 }
 
 /// Outline and write driver and segment artifacts before lowering.

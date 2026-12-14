@@ -181,6 +181,11 @@ custom operations and alias-sensitive PyTorch operations. The reconstructed
 graph executes on CPU, CUDA, or ROCm. The existing `kashi.backend.compile_fx`
 continues to provide the direct FX-to-MLIR-to-FX round trip.
 
+Dense `view`, `reshape`, `select`, and `unsqueeze` operations with constant
+parameters can stay in a segment when their results are only read inside it.
+Views that escape to the caller, feed a mutation, or cross a segment boundary
+still run in PyTorch to preserve aliases.
+
 Set `KASHI_IREE_EXECUTION` before compilation to select the execution mode.
 CPU graphs use LLVM CPU code for the host and require a system linker.
 

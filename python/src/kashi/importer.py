@@ -6,7 +6,12 @@ from dataclasses import dataclass
 
 import torch
 from iree.compiler import ir
-from iree.compiler.extras.fx_importer import ContextCache, FxImporter, IrType
+from iree.compiler.extras.fx_importer import (
+    ContextCache,
+    FxImporter,
+    GraphNodeImporter,
+    IrType,
+)
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import get_opaque_type_name, register_opaque_type
 from torch._opaque_base import OpaqueBase
@@ -130,10 +135,39 @@ def _import_fx(
     # IREE's graph importer flattens only the outermost container. Flatten all
     # output pytrees here so reconstruction can restore nested structures.
     output.args = (tuple(leaves),)
-    importer = FxImporter()
+    importer = FxImporter(graph_node_importer_cls=_LayoutNodeImporter)
     _use_opaque_types(importer)
     importer.import_graph_module(normalized)
     return ImportedModule(importer.module, out_spec)
+
+
+class _LayoutNodeImporter(GraphNodeImporter):
+    """Record dense view layouts before Torch IR drops FX stride information."""
+
+    _VIEWS = frozenset(
+        {
+            torch.ops.aten.view.default,
+            torch.ops.aten.reshape.default,
+            torch.ops.aten.select.int,
+            torch.ops.aten.unsqueeze.default,
+        }
+    )
+
+    def bind_node_value(self, node, value, result_index=0):
+        """Annotate layout only; the native partitioner checks alias uses."""
+        super().bind_node_value(node, value, result_index)
+        if node.op != "call_function" or node.target not in self._VIEWS:
+            return
+        source = node.args[0] if node.args else node.kwargs["self"]
+        if all(
+            isinstance(tensor, torch.Tensor)
+            and tensor.layout == torch.strided
+            and tensor.is_contiguous()
+            for tensor in (source.meta.get("val"), node.meta.get("val"))
+        ):
+            value.owner.attributes["kashi.dense_view"] = ir.UnitAttr.get(
+                context=value.type.context
+            )
 
 
 class _OpaqueContextCache(ContextCache):

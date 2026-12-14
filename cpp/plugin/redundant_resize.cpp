@@ -6,7 +6,6 @@
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
-#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 #include "llvm/ADT/DenseSet.h"
@@ -17,13 +16,14 @@ namespace {
 using namespace mlir;
 using namespace mlir::torch::Torch;
 using kashi::torch_ir::constantInt;
+using kashi::torch_ir::findEscapes;
+using kashi::torch_ir::findObservedAliases;
+using kashi::torch_ir::getStraightLineBody;
 using kashi::torch_ir::hasCanonicalLayout;
 using kashi::torch_ir::isResize;
 using kashi::torch_ir::isSizeOf;
-using kashi::torch_ir::mayCarryAlias;
 using kashi::torch_ir::normalizeAxis;
 using kashi::torch_ir::staticElementCount;
-namespace TorchTraits = mlir::torch::Torch::OpTrait;
 
 /// Require one shape operand per input axis. Each must be a constant equal
 /// to the input type's known size or an aten.size.int query of that same
@@ -88,62 +88,6 @@ void forwardInput(Operation *op) {
   op->erase();
 }
 
-/// Find values whose aliases can reach a mutation or identity observer.
-llvm::DenseSet<Value> findObservedAliases(Block &body) {
-  llvm::DenseSet<Value> observed;
-  llvm::DenseSet<Operation *> visited;
-  llvm::SmallVector<Value> pending;
-  auto mark = [&](Value value) {
-    if (mayCarryAlias(value.getType()) && observed.insert(value).second) {
-      pending.push_back(value);
-    }
-  };
-
-  auto visit = [&](Operation *op) {
-    if (!op || op->hasTrait<TorchTraits::HasValueSemantics>() ||
-        isa<func::ReturnOp>(op) || !visited.insert(op).second) {
-      return;
-    }
-    // Read-only views may share storage, while shape lists are not aliases
-    // of the tensors they describe. For other ops without value semantics,
-    // conservatively connect all alias-capable operands and results.
-    if (isResize(op) || isa<AtenSliceTensorOp>(op)) {
-      mark(op->getOperand(0));
-    } else {
-      llvm::for_each(op->getOperands(), mark);
-    }
-    llvm::for_each(op->getResults(), mark);
-  };
-
-  for (Operation &op : body.without_terminator()) {
-    // The FX importer can use vtensor types at mutating driver boundaries.
-    if (isa<Aten__Is__Op, Aten__Isnot__Op>(op) ||
-        (!op.hasTrait<TorchTraits::ReadOnly>() && !isMemoryEffectFree(&op))) {
-      llvm::for_each(op.getOperands(), mark);
-      llvm::for_each(op.getResults(), mark);
-    }
-  }
-
-  bool markedArguments = false;
-  while (!pending.empty()) {
-    Value value = pending.pop_back_val();
-    if (isa<BlockArgument>(value) && !markedArguments) {
-      // Different Python arguments can refer to the same tensor or storage.
-      markedArguments = true;
-      llvm::for_each(body.getArguments(), mark);
-    }
-    visit(value.getDefiningOp());
-    for (OpOperand &use : value.getUses()) {
-      Operation *user = use.getOwner();
-      if (use.getOperandNumber() == 0 ||
-          !(isResize(user) || isa<AtenSliceTensorOp>(user))) {
-        visit(user);
-      }
-    }
-  }
-  return observed;
-}
-
 // Identity removal, before: the reshape is consumed by neg and does not escape.
 //   %x = torch.vtensor.literal(dense<1.0> : tensor<4xf32>)
 //       : !torch.vtensor<[4],f32>
@@ -193,34 +137,10 @@ struct EliminateRedundantResize final
   /// Analyze straight-line functions without nested regions.
   void runOnOperation() override {
     for (auto function : getOperation().getOps<func::FuncOp>()) {
-      if (!function.getBody().hasOneBlock()) {
-        continue;
-      }
-      Block &body = function.front();
-      if (llvm::any_of(body.without_terminator(),
-                       [](Operation &op) { return op.getNumRegions() != 0; })) {
-        continue;
-      }
-      rewriteResizes(body);
-    }
-  }
-
-  /// Find values that can expose tensor metadata to callers.
-  static llvm::DenseSet<Value> findEscapes(Block &body) {
-    // Python can observe separate metadata on returned views, even when
-    // the view and its input have identical strides and share storage.
-    llvm::DenseSet<Value> escaped;
-    auto outputs = body.getTerminator()->getOperands();
-    escaped.insert(outputs.begin(), outputs.end());
-    for (Operation &op : llvm::reverse(body.without_terminator())) {
-      if (!op.hasTrait<TorchTraits::HasValueSemantics>() &&
-          llvm::any_of(op.getResults(),
-                       [&](Value v) { return escaped.contains(v); })) {
-        auto operands = op.getOperands();
-        escaped.insert(operands.begin(), operands.end());
+      if (auto *body = getStraightLineBody(function)) {
+        rewriteResizes(*body);
       }
     }
-    return escaped;
   }
 
   /// Fold identities and collapse chains while keeping live intermediates.

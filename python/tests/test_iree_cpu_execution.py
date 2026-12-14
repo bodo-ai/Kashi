@@ -96,6 +96,98 @@ def test_cpu_custom_op_boundary_preserves_mutation(tmp_path, monkeypatch, mode):
 
 
 @pytest.mark.parametrize("mode", ["native", "iree"])
+def test_cpu_dense_internal_views_fuse_across_shape_changes(
+    tmp_path, monkeypatch, mode
+):
+    """Dense views compose with arithmetic in one segment at changing shapes."""
+    from kashi.iree_backend import compile_iree_fx
+
+    monkeypatch.setenv("KASHI_IREE_EXECUTION", mode)
+    compilations = []
+
+    def backend(gm, example_inputs):
+        compiled = compile_iree_fx(gm, output_dir=tmp_path)
+        compilations.append(compiled)
+        return compiled.graph.forward
+
+    def model(x, rows):
+        columns = torch.ops.aten.select.int(rows, 0, 0)
+        columns = torch.ops.aten.unsqueeze.default(columns, -1)
+        features = torch.ops.aten.neg.default(x).view(-1, 2, 4).reshape(-1, 8)
+        return columns + features
+
+    compiled = torch.compile(model, backend=backend, dynamic=False, fullgraph=True)
+    for n in (5, 9):
+        x = torch.arange(n * 8, dtype=torch.float32).view(n, 8)
+        rows = torch.arange(n * 3, dtype=torch.float32).view(3, n)
+        torch._dynamo.mark_dynamic(x, 0)
+        torch._dynamo.mark_dynamic(rows, 1)
+        torch.testing.assert_close(compiled(x, rows), model(x, rows))
+    [compilation] = compilations
+    driver = (compilation.artifact_dir / "driver.mlir").read_text()
+    assert driver.count("call @segment_") == 1
+    assert not any(
+        f"torch.aten.{op}" in driver
+        for op in ("view", "reshape", "select", "unsqueeze")
+    )
+
+
+@pytest.mark.parametrize("mode", ["native", "iree"])
+@pytest.mark.parametrize("returns_view", [False, True], ids=["internal", "escaping"])
+def test_cpu_view_keeps_alias_across_driver_write(
+    tmp_path, monkeypatch, mode, returns_view
+):
+    """The view must still see writes to its base and alias the returned base."""
+    from kashi.iree_backend import compile_iree_fx
+
+    monkeypatch.setenv("KASHI_IREE_EXECUTION", mode)
+
+    def backend(gm, example_inputs):
+        return compile_iree_fx(gm, output_dir=tmp_path).graph.forward
+
+    def model(x, replacement):
+        base = torch.ops.aten.neg.default(x)
+        view = base.view(2, 4)
+        torch.ops.kashi_iree_cpu_execution.write.default(base, replacement)
+        result = view + 1
+        return (result, base, view) if returns_view else result
+
+    x = torch.arange(8, dtype=torch.float32)
+    replacement = x + 20
+    actual = torch.compile(model, backend=backend, fullgraph=True)(x, replacement)
+    expected = replacement.view(2, 4) + 1
+    if returns_view:
+        actual, base, view = actual
+        base[3] = 123
+        assert view[0, 3].item() == 123
+    torch.testing.assert_close(actual, expected)
+
+
+def test_cpu_strided_select_stays_in_driver(tmp_path, monkeypatch):
+    """Selecting an inner axis leaves a strided alias, not a dense row."""
+    from kashi.iree_backend import compile_iree_fx
+
+    monkeypatch.setenv("KASHI_IREE_EXECUTION", "iree")
+    compilations = []
+
+    def backend(gm, example_inputs):
+        compiled = compile_iree_fx(gm, output_dir=tmp_path)
+        compilations.append(compiled)
+        return compiled.graph.forward
+
+    def model(x):
+        return torch.ops.aten.neg.default(torch.ops.aten.select.int(x, 1, 1))
+
+    x = torch.arange(24, dtype=torch.float32).view(4, 6)
+    torch.testing.assert_close(
+        torch.compile(model, backend=backend, fullgraph=True)(x), model(x)
+    )
+    [compilation] = compilations
+    driver = (compilation.artifact_dir / "driver.mlir").read_text()
+    assert "torch.aten.select.int" in driver
+
+
+@pytest.mark.parametrize("mode", ["native", "iree"])
 @pytest.mark.parametrize("strided", [False, True], ids=["dense", "strided"])
 def test_cpu_dtype_changes_preserve_rounding(tmp_path, monkeypatch, mode, strided):
     """Compiling through casts must preserve rounding and accept strided inputs."""

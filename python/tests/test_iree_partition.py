@@ -276,6 +276,64 @@ module {
     assert ops[-1].operands[0] == view.results[0]
 
 
+@pytest.mark.parametrize("kind", ["inverse", "escaping", "wrong_extent", "unproven"])
+def test_inverse_views_across_driver_boundary(tmp_path, kind):
+    """Only a proven, nonescaping round trip forwards the original rank-3 value."""
+    tensor = "!torch.vtensor<[?,2,4],f32>"
+    flat = "!torch.vtensor<[?,8],f32>"
+    batch = "%one" if kind == "wrong_extent" else "%infer"
+    layout = "" if kind == "unproven" else " {kashi.dense_view}"
+    returned = "%restored" if kind == "escaping" else "%out"
+    source = _parse(f"""
+module {{
+  func.func @main(%x: {tensor}) -> {tensor} {{
+    %base = torch.aten.neg %x : {tensor} -> {tensor}
+    %infer = torch.constant.int -1
+    %one = torch.constant.int 1
+    %two = torch.constant.int 2
+    %four = torch.constant.int 4
+    %eight = torch.constant.int 8
+    %flat_shape = torch.prim.ListConstruct %infer, %eight : (!torch.int, !torch.int) -> !torch.list<int>
+    %flat = torch.aten.view %base, %flat_shape{layout} : {tensor}, !torch.list<int> -> {flat}
+    torch.operator "torch.test.barrier"() : () -> ()
+    %shape = torch.prim.ListConstruct {batch}, %two, %four : (!torch.int, !torch.int, !torch.int) -> !torch.list<int>
+    %restored = torch.aten.view %flat, %shape{layout} : {flat}, !torch.list<int> -> {tensor}
+    %out = torch.aten.neg %restored : {tensor} -> {tensor}
+    return {returned} : {tensor}
+  }}
+}}
+""")
+    result = _partition(source, tmp_path, partition_only=True)
+    ops = _ops(_main(result.driver))
+    first, second = [op for op in ops if op.name == "func.call"]
+    if kind == "inverse":
+        assert second.operands[0] == first.results[0]
+    else:
+        assert second.operands[0] != first.results[0]
+        if kind == "escaping":
+            assert ops[-1].operands[0].owner.name == "torch.aten.view"
+
+
+def test_dense_view_with_runtime_shape_stays_in_driver(tmp_path):
+    """Layout proof does not make an arbitrary runtime shape list lowerable."""
+    source = _parse("""
+module {
+  func.func @main(%x: !torch.vtensor<[4],f32>, %shape: !torch.list<int>) -> !torch.vtensor<[?,?],f32> {
+    %base = torch.aten.neg %x : !torch.vtensor<[4],f32> -> !torch.vtensor<[4],f32>
+    %view = torch.aten.view %base, %shape {kashi.dense_view} : !torch.vtensor<[4],f32>, !torch.list<int> -> !torch.vtensor<[?,?],f32>
+    %out = torch.aten.neg %view : !torch.vtensor<[?,?],f32> -> !torch.vtensor<[?,?],f32>
+    return %out : !torch.vtensor<[?,?],f32>
+  }
+}
+""")
+    result = _partition(source, tmp_path)
+    first, view, second, returned = _ops(_main(result.driver))
+    assert view.name == "torch.aten.view"
+    assert view.operands[0] == first.results[0]
+    assert second.operands[0] == view.results[0]
+    assert returned.operands[0] == second.results[0]
+
+
 def test_unsupported_crossing_is_reported_without_invalid_driver(tmp_path):
     """An unsupported float live-out cannot silently disappear from the driver."""
     source = _parse("""
