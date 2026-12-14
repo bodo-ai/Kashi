@@ -1,94 +1,123 @@
 """
-Profile vLLM in offline mode using settings comparable to compiler tests and writes 
-profiles in profiles/qwen3.8-27b_<PLATFORM>_gpugraphs-<GPU_GRAPHS>_bs-<BATCH_SIZE>_in-<INPUT_LEN>_out-<OUTPUT_LEN>
+Profile vLLM in offline mode on a single batch of prompts using settings comparable to compiler tests.
 
-Environment variables:
-    PLATFORM: Target platform/architecture (e.g., MI350x), just for naming the output directory.
-    GPU_GRAPHS: Enable GPU graphs (0 or 1), 1 corresponds to the default in vLLM but 0 matches tests.
-    USE_KASHI: Enable Kashi IREE backend (0 or 1), 1 to use Kashi IREE, 0 to use vLLM.
-    KASHI_IREE_EXECUTION: Specify the IREE backend execution mode.
+Profiles are written to:
+    profiles/<PLATFORM>_<BACKEND>_<MODEL>_cudagraphs-<GPU_GRAPHS>_bs-<BATCH_SIZE>_in-<INPUT_LEN>_out-<OUTPUT_LEN>
 
 Example usage:
-    PLATFORM=$(python -c 'import torch; print(torch.cuda.get_device_name(0))' | awk '{print $NF}') \
-        USE_KASHI=1 python profile_qwen38.py
+    python profile_qwen38.py --platform MI350x --use-kashi
 """
 
+import argparse
 import os
 import random
 from pathlib import Path
 
 MODEL = "Qwen/Qwen3.8-27B-FP8"
-GPU_GRAPHS = os.environ.get("GPU_GRAPHS", "0") == "1"
-PLATFORM = os.environ.get("PLATFORM")
-USE_KASHI = os.environ.get("USE_KASHI", "0") == "1"
-IREE_BACKEND = os.environ.get("KASHI_IREE_EXECUTION", "default")
-
-BATCH_SIZE = 2
-INPUT_LEN = 128
-OUTPUT_LEN = 32
-WARMUP_ITERS = 5
-
-prefix = f"{PLATFORM}_" if PLATFORM else ""
-backend_prefix = f"kashi-iree-backend-{IREE_BACKEND}_" if USE_KASHI else "vllm_"
-OUT = Path(
-    f"profiles/{prefix}{backend_prefix}{MODEL.split('/')[-1]}"
-    f"_cudagraphs-{int(GPU_GRAPHS)}"
-    f"_bs-{BATCH_SIZE}"
-    f"_in-{INPUT_LEN}"
-    f"_out-{OUTPUT_LEN}"
-).resolve()
-
-os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] = (
-    "0"  # Disable vLLM eager mode, which bypasses compilation.
-)
-os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
-
-# Compiler traces and cache configuration.
-# These need to be set before importing torch/vllm.
-os.environ["TORCH_TRACE"] = str(OUT / "torch_trace")
-os.environ["VLLM_DISABLE_COMPILE_CACHE"] = "1"
-os.environ["TORCHINDUCTOR_FORCE_DISABLE_CACHES"] = "1"
-
-# Track relationships between FX nodes and generated kernels.
-os.environ["INDUCTOR_PROVENANCE"] = "1"
-os.environ["TORCHINDUCTOR_UNIQUE_KERNEL_NAMES"] = "1"
-os.environ["TORCHINDUCTOR_PROVENANCE_PROFILER_MARKERS"] = "1"
-
-from vllm import LLM, SamplingParams
-from vllm.config.compilation import (
-    CompilationConfig,
-    CompilationMode,
-    CUDAGraphMode,
-)
 
 
-def iree_backend(gm, example_inputs):
-    from kashi.iree_backend import compile_iree_fx
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
 
-    result = compile_iree_fx(
-        gm,
-        output_dir=OUT / "iree_artifacts",
+    parser.add_argument(
+        "--platform",
+        type=str,
+        default=None,
+        help="Target platform/architecture, used for output directory naming.",
     )
+    parser.add_argument(
+        "--gpu-graphs",
+        action="store_true",
+        help="Enable GPU graphs i.e. `cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY` (disabled by default). "
+        "--gpu-graphs matches vLLM defaults, while omitting it matches what is currently supported by the Iree/Kashi backend.",
+    )
+    parser.add_argument(
+        "--use-kashi",
+        action="store_true",
+        help="Use the Kashi IREE backend instead of Inductor.",
+    )
+    parser.add_argument(
+        "--iree-backend",
+        type=str,
+        default="default",
+        help="IREE backend execution mode. If not supplied, it will use the environment variable KASHI_IREE_EXECUTION",
+    )
+    parser.add_argument("--batch-size", type=int, default=2)
+    parser.add_argument("--input-len", type=int, default=128)
+    parser.add_argument("--output-len", type=int, default=32)
+    parser.add_argument("--warmup-iters", type=int, default=5)
 
-    return result.graph.forward
-
-
-if USE_KASHI:
-    from torch._dynamo import register_backend
-
-    register_backend(iree_backend, name="kashi_iree")
+    return parser.parse_args()
 
 
 def main():
-    OUT.mkdir(parents=True, exist_ok=True)
+    args = parse_args()
+
+    prefix = f"{args.platform}_" if args.platform else ""
+    iree_backend_str = (
+        args.iree_backend
+        if args.iree_backend != "default"
+        else os.environ.get("KASHI_IREE_EXECUTION", "default")
+    )
+    backend_prefix = (
+        f"kashi-iree-backend-{iree_backend_str}_" if args.use_kashi else "vllm_"
+    )
+
+    out = Path(
+        f"profiles/{prefix}{backend_prefix}{MODEL.split('/')[-1]}"
+        f"_cudagraphs-{int(args.gpu_graphs)}"
+        f"_bs-{args.batch_size}"
+        f"_in-{args.input_len}"
+        f"_out-{args.output_len}"
+    ).resolve()
+
+    out.mkdir(parents=True, exist_ok=True)
+
+    # These environment variables must be set before importing torch/vllm.
+    os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] = "0"
+    os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+
+    # Compiler traces and cache configuration.
+    os.environ["TORCH_TRACE"] = str(out / "torch_trace")
+    os.environ["VLLM_DISABLE_COMPILE_CACHE"] = "1"
+    os.environ["TORCHINDUCTOR_FORCE_DISABLE_CACHES"] = "1"
+
+    # Track relationships between FX nodes and generated kernels.
+    os.environ["INDUCTOR_PROVENANCE"] = "1"
+    os.environ["TORCHINDUCTOR_UNIQUE_KERNEL_NAMES"] = "1"
+    os.environ["TORCHINDUCTOR_PROVENANCE_PROFILER_MARKERS"] = "1"
+
+    # Configure Kashi IREE execution mode.
+    if args.use_kashi:
+        os.environ["KASHI_IREE_EXECUTION"] = args.iree_backend
+
+    from vllm import LLM, SamplingParams
+    from vllm.config.compilation import (
+        CompilationConfig,
+        CompilationMode,
+        CUDAGraphMode,
+    )
+
+    if args.use_kashi:
+        from torch._dynamo import register_backend
+
+        def iree_backend(gm, example_inputs):
+            from kashi.iree_backend import compile_iree_fx
+
+            result = compile_iree_fx(
+                gm,
+                output_dir=out / "iree_artifacts",
+            )
+
+            return result.graph.forward
+
+        register_backend(iree_backend, name="kashi_iree")
 
     compilation_config = CompilationConfig(
         mode=CompilationMode.DYNAMO_TRACE_ONCE,
-        backend="kashi_iree" if USE_KASHI else "inductor",
+        backend="kashi_iree" if args.use_kashi else "inductor",
         cudagraph_mode=(
-            CUDAGraphMode.FULL_DECODE_ONLY  # default for this mode
-            if GPU_GRAPHS
-            else CUDAGraphMode.NONE
+            CUDAGraphMode.FULL_DECODE_ONLY if args.gpu_graphs else CUDAGraphMode.NONE
         ),
     )
 
@@ -106,24 +135,24 @@ def main():
         },
         profiler_config={
             "profiler": "torch",
-            "torch_profiler_dir": str(OUT / "profile"),
+            "torch_profiler_dir": str(out / "profile"),
             "torch_profiler_use_gzip": True,
             "torch_profiler_dump_cuda_time_total": False,
         },
         max_model_len=4096,
         kv_cache_memory_bytes=2 * 1024**3,
-        max_num_seqs=BATCH_SIZE,
+        max_num_seqs=args.batch_size,
     )
 
     rng = random.Random(0)
     prompts = [
-        {"prompt_token_ids": [rng.randint(1000, 10000) for _ in range(INPUT_LEN)]}
-        for _ in range(BATCH_SIZE)
+        {"prompt_token_ids": [rng.randint(1000, 10000) for _ in range(args.input_len)]}
+        for _ in range(args.batch_size)
     ]
 
     sampling_params = SamplingParams(
         temperature=0.0,
-        max_tokens=OUTPUT_LEN,
+        max_tokens=args.output_len,
         ignore_eos=True,
         detokenize=False,
     )
@@ -136,7 +165,7 @@ def main():
         )
 
     # Warmup
-    for _ in range(WARMUP_ITERS):
+    for _ in range(args.warmup_iters):
         generate()
 
     # Profile single batch
