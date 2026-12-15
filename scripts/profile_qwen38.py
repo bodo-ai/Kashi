@@ -28,19 +28,26 @@ def parse_args():
     parser.add_argument(
         "--disable-graphs",
         action="store_true",
-        help="Disable GPU graphs i.e. `CUDAGraphMode.NONE`. "
-        "When not set, `CUDAGraphMode.FULL_DECODE_ONLY` is used, which is the default.",
+        help="Disable GPU graphs. Otherwise, use FULL_DECODE_ONLY "
+        "for Inductor/Kashi or the native vLLM default.",
     )
-    parser.add_argument(
+    backend_group = parser.add_mutually_exclusive_group()
+    backend_group.add_argument(
         "--use-kashi",
         action="store_true",
         help="Use the Kashi IREE backend instead of Inductor.",
     )
+    backend_group.add_argument(
+        "--use-eager-vllm",
+        action="store_true",
+        help="Use vLLM's native model implementation with breakable CUDA graphs.",
+    )
     parser.add_argument(
         "--iree-backend",
         type=str,
-        default="default",
-        help="IREE backend execution mode. If not supplied, it will use the environment variable KASHI_IREE_EXECUTION",
+        default=None,
+        help="IREE execution mode. Defaults to KASHI_IREE_EXECUTION "
+        "if set, otherwise lets Kashi select its default.",
     )
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--input-len", type=int, default=128)
@@ -54,14 +61,16 @@ def main():
     args = parse_args()
 
     prefix = f"{args.platform}_" if args.platform else ""
-    iree_backend_str = (
-        args.iree_backend
-        if args.iree_backend != "default"
-        else os.environ.get("KASHI_IREE_EXECUTION", "default")
-    )
-    backend_prefix = (
-        f"kashi-iree-backend-{iree_backend_str}_" if args.use_kashi else "vllm_"
-    )
+    if args.use_kashi:
+        iree_backend_str = (
+            args.iree_backend or os.environ.get("KASHI_IREE_EXECUTION") or "default"
+        )
+        backend_prefix = f"kashi-iree-backend-{iree_backend_str}_"
+    elif args.use_eager_vllm:
+        backend_prefix = "vllm-eager_"
+    else:
+        backend_prefix = "vllm-inductor_"
+
     gpu_graphs = not args.disable_graphs
 
     out = Path(
@@ -75,7 +84,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
 
     # These environment variables must be set before importing torch/vllm.
-    os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] = "0"
+    os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] = "1" if args.use_eager_vllm else "0"
     os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
 
     # Compiler traces and cache configuration.
@@ -89,7 +98,7 @@ def main():
     os.environ["TORCHINDUCTOR_PROVENANCE_PROFILER_MARKERS"] = "1"
 
     # Configure Kashi IREE execution mode.
-    if args.use_kashi:
+    if args.use_kashi and args.iree_backend is not None:
         os.environ["KASHI_IREE_EXECUTION"] = args.iree_backend
 
     from vllm import LLM, SamplingParams
@@ -114,13 +123,26 @@ def main():
 
         register_backend(iree_backend, name="kashi_iree")
 
-    compilation_config = CompilationConfig(
-        mode=CompilationMode.DYNAMO_TRACE_ONCE,
-        backend="kashi_iree" if args.use_kashi else "inductor",
-        cudagraph_mode=(
-            CUDAGraphMode.FULL_DECODE_ONLY if gpu_graphs else CUDAGraphMode.NONE
-        ),
-    )
+    if args.use_eager_vllm:
+        compilation_config = CompilationConfig(
+            cudagraph_mode=None if gpu_graphs else CUDAGraphMode.NONE,
+        )
+        model_class_overrides = None
+
+    else:
+        compilation_config = CompilationConfig(
+            mode=CompilationMode.DYNAMO_TRACE_ONCE,
+            backend="kashi_iree" if args.use_kashi else "inductor",
+            cudagraph_mode=(
+                CUDAGraphMode.FULL_DECODE_ONLY if gpu_graphs else CUDAGraphMode.NONE
+            ),
+        )
+
+        model_class_overrides = {
+            "Qwen3_5ForConditionalGeneration": (
+                "vllm.model_executor.models.qwen3_5:Qwen3_5ForConditionalGeneration"
+            ),
+        }
 
     llm = LLM(
         model=MODEL,
@@ -129,11 +151,7 @@ def main():
         tensor_parallel_size=1,
         enable_prefix_caching=False,
         compilation_config=compilation_config,
-        model_class_overrides={
-            "Qwen3_5ForConditionalGeneration": (
-                "vllm.model_executor.models.qwen3_5:Qwen3_5ForConditionalGeneration"
-            ),
-        },
+        model_class_overrides=model_class_overrides,
         profiler_config={
             "profiler": "torch",
             "torch_profiler_dir": str(out / "profile"),
@@ -141,7 +159,6 @@ def main():
             "torch_profiler_dump_cuda_time_total": False,
         },
         max_model_len=4096,
-        kv_cache_memory_bytes=2 * 1024**3,
         max_num_seqs=args.batch_size,
     )
 
