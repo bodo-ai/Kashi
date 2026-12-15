@@ -2,7 +2,7 @@
 Profile vLLM in offline mode on a single batch of prompts using settings comparable to compiler tests.
 
 Profiles are written to:
-    profiles/<PLATFORM>_<BACKEND>_<MODEL>_cudagraphs-<GPU_GRAPHS>_bs-<BATCH_SIZE>_in-<INPUT_LEN>_out-<OUTPUT_LEN>
+    profiles/<PLATFORM>_<BACKEND>_<MODEL>_cudagraphs-<CUDA_GRAPH_MODE>_bs-<BATCH_SIZE>_in-<INPUT_LEN>_out-<OUTPUT_LEN>
 
 Example usage:
     python profile_qwen38.py --platform MI350x --use-kashi
