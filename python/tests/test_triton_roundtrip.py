@@ -272,7 +272,7 @@ def test_triton_launch_with_alias_read_after_call_is_rejected(monkeypatch):
 
 @(pytest.mark.rocm if torch.version.hip else pytest.mark.cuda)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU device required")
-@pytest.mark.parametrize("mode", ["fx", "hip" if torch.version.hip else "cuda", "iree"])
+@pytest.mark.parametrize("mode", ["fx", "hip" if torch.version.hip else "cuda"])
 def test_triton_launch_preserves_mutation_and_dynamic_grid(tmp_path, monkeypatch, mode):
     """A later compiled operation must consume the values written by Triton."""
     from kashi.backend import compile_fx

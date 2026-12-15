@@ -204,15 +204,19 @@ def _compare(model_dir, compilation_config, *, expect_fp8, rtol=1e-4, gpu_device
     [
         pytest.param("fx", marks=[pytest.mark.cuda, pytest.mark.rocm]),
         pytest.param("cuda", marks=pytest.mark.cuda),
-        pytest.param("iree", marks=[pytest.mark.cuda, pytest.mark.rocm]),
+        pytest.param("hip", marks=pytest.mark.rocm),
     ],
 )
 def test_qwen38_fp8_gpu_matches_uncompiled(
     request, monkeypatch, tmp_path, mode, vllm_device
 ):
-    """Check FP8 parity for FX, direct CUDA, and IREE VMFB execution."""
-    if mode == "cuda" and not torch.version.cuda:
-        pytest.skip("direct CUDA execution requires NVIDIA CUDA")
+    """Check FP8 parity for FX and direct CUDA or HIP kernel launches."""
+    if (mode == "cuda" and not torch.version.cuda) or (
+        mode == "hip" and not torch.version.hip
+    ):
+        pytest.skip(
+            f"direct {mode.upper()} execution requires a matching PyTorch build"
+        )
     gpu_test_utils.require_gpu(
         vllm_device,
         min_free_bytes=_MIN_GPU_BYTES,
@@ -233,33 +237,28 @@ def test_qwen38_fp8_gpu_matches_uncompiled(
         from kashi.iree_backend import compile_iree_fx
 
         monkeypatch.setenv("KASHI_IREE_EXECUTION", mode)
-        if mode == "cuda":
-            from kashi import iree_cuda
+        if mode == "hip":
+            from kashi import iree_hip as launcher
 
-            check = iree_cuda._check
-
-            def record_launch(lib, name, status):
-                check(lib, name, status)
-                if name == "cuLaunchKernel":
-                    executions.append(name)
-
-            monkeypatch.setattr(iree_cuda, "_check", record_launch)
+            launch_api = "hipModuleLaunchKernel"
         else:
-            from kashi.iree_runtime import _SegmentTarget
+            from kashi import iree_cuda as launcher
 
-            invoke = _SegmentTarget.__call__
+            launch_api = "cuLaunchKernel"
+        check = launcher._check
 
-            def record_segment(target, *args):
-                result = invoke(target, *args)
-                executions.append(target.name)
-                return result
+        def record_launch(lib, name, status):
+            """Count only successful direct launches, not context or device queries."""
+            check(lib, name, status)
+            if name == launch_api:
+                executions.append(name)
 
-            monkeypatch.setattr(_SegmentTarget, "__call__", record_segment)
+        monkeypatch.setattr(launcher, "_check", record_launch)
 
         def compile_iree(gm, inputs):
             result = compile_iree_fx(gm, output_dir=tmp_path)
             assert result.execution_mode == mode
-            assert result.hsaco_files if torch.version.hip else result.ptx_files
+            assert result.hsaco_files if mode == "hip" else result.ptx_files
             assert result.vmfb_path is not None and result.vmfb_path.is_file()
 
             def run(*args):
@@ -363,27 +362,26 @@ def test_qwen38_cpu_matches_uncompiled(qwen38_model_dir, request):
     bool(torch.version.cuda or torch.version.hip), reason="CPU vLLM wheel required"
 )
 def test_qwen38_iree_cpu_matches_uncompiled(qwen38_model_dir, monkeypatch, tmp_path):
-    """Run BF16 Qwen3.8 generation with LLVM CPU kernels and check vLLM parity."""
+    """Run BF16 Qwen3.8 generation with direct LLVM CPU workgroups."""
     import backend_spy
+    from kashi import iree_cpu
     from kashi.iree_backend import compile_iree_fx
-    from kashi.iree_runtime import _SegmentTarget
     from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
 
     _require_qwen38_cpu_memory()
-    monkeypatch.setenv("KASHI_IREE_EXECUTION", "iree")
-    invoke = _SegmentTarget.__call__
-    cpu = torch.device("cpu")
+    monkeypatch.setenv("KASHI_IREE_EXECUTION", "native")
+    launch = iree_cpu._launch_cpu
     executions = 0
 
-    def record_segment(target, *args):
+    def record_launch(*args):
+        """Count actual native CPU dispatches during each graph invocation."""
         nonlocal executions
-        assert target.runtime.device == cpu
-        result = invoke(target, *args)
+        launch(*args)
         executions += 1
-        return result
 
     def compile_iree(gm, _inputs):
         compilation = compile_iree_fx(gm, output_dir=tmp_path)
+        assert compilation.execution_mode == "native"
         assert compilation.vmfb_path is not None and compilation.vmfb_path.is_file()
 
         def run(*args):
@@ -395,7 +393,7 @@ def test_qwen38_iree_cpu_matches_uncompiled(qwen38_model_dir, monkeypatch, tmp_p
 
         return run
 
-    monkeypatch.setattr(_SegmentTarget, "__call__", record_segment)
+    monkeypatch.setattr(iree_cpu, "_launch_cpu", record_launch)
     monkeypatch.setattr(backend_spy, "compile_fx", compile_iree)
     _compare(
         qwen38_model_dir,
