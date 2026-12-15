@@ -127,3 +127,38 @@ def test_cpu_output_survives_compilation_teardown(tmp_path):
     torch._dynamo.reset()
     gc.collect()
     torch.testing.assert_close(actual, model(x))
+
+
+def test_cpu_executes_constant_masks_without_vm_initialization(tmp_path):
+    """Direct dispatch must rebuild shared constant expressions without a VM."""
+    from kashi.iree_backend import compile_iree_fx
+
+    class Model(torch.nn.Module):
+        def forward(self, x, y):
+            lanes = torch.arange(32, device=x.device)
+            q = torch.bitwise_and(lanes % 3 == 1, lanes < 33)
+            k = torch.bitwise_and(lanes % 3 == 2, lanes < 30)
+            return torch.where(q, x, y), torch.where(k, x, y), q, k
+
+    model = Model()
+    x = torch.arange(32, dtype=torch.bfloat16).unsqueeze(0)
+    y = -x
+    graph = torch.export.export(model, (x, y)).graph_module
+    compiled = compile_iree_fx(graph, output_dir=tmp_path)
+    torch.testing.assert_close(compiled.graph(x, y), model(x, y))
+
+
+def test_cpu_segment_consumes_a_strided_slice(tmp_path):
+    """A split projection slice is strided until it crosses the dense ABI."""
+    from kashi.iree_backend import compile_iree_fx
+
+    class Model(torch.nn.Module):
+        def forward(self, x):
+            return torch.nn.functional.silu(x[:, :32]) * x[:, 32:]
+
+    model = Model()
+    x = torch.linspace(-1, 1, 192, dtype=torch.bfloat16).reshape(3, 64)
+    rows = torch.export.Dim("rows")
+    graph = torch.export.export(model, (x,), dynamic_shapes=({0: rows},)).graph_module
+    compiled = compile_iree_fx(graph, output_dir=tmp_path)
+    torch.testing.assert_close(compiled.graph(x), (model(x),))

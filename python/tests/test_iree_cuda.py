@@ -119,7 +119,7 @@ def test_linked_manifest_joins_original_flow_and_stable_phase_exports(
             "@kashi_kernel_0()",
             "@kashi_kernel_0(%arg0: i64)",
             NotImplementedError,
-            "parameter order or constant type",
+            "stream function parameter type",
         ),
         (
             "phases/module.executable-targets.mlir",
