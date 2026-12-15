@@ -1,0 +1,590 @@
+#include "fuse_whole_head_rope.h"
+
+#include <optional>
+
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Matchers.h"
+#include "mlir/Pass/Pass.h"
+#include "mlir/Transforms/RegionUtils.h"
+#include "llvm/ADT/SetVector.h"
+
+namespace {
+using namespace mlir;
+using Iterator = utils::IteratorType;
+
+/// Rebuilt scalar instructions use default rounding and no fast-math flags.
+bool hasDefaultFloatSemantics(Operation *op) {
+  if (auto fast = dyn_cast<arith::ArithFastMathInterface>(op)) {
+    auto flags = fast.getFastMathFlagsAttr();
+    if (flags && flags.getValue() != arith::FastMathFlags::none) {
+      return false;
+    }
+  }
+  auto rounding = dyn_cast<arith::ArithRoundingModeInterface>(op);
+  return !rounding || !rounding.getRoundingModeAttr();
+}
+
+/// Match one scalar operation with exactly the specified operand indexing.
+/// The result must be fully overwritten; its destination is only for shape.
+template <typename ScalarOp>
+ScalarOp pointwise(Value value, ArrayRef<AffineMap> maps) {
+  auto op = value.getDefiningOp<linalg::GenericOp>();
+  if (!op || op.getNumDpsInits() != 1 || op->getNumResults() != 1 ||
+      op.getIndexingMapsArray() != maps || op.getNumReductionLoops() != 0 ||
+      op.getNumParallelLoops() != maps.front().getNumDims()) {
+    return {};
+  }
+  Block &body = op.getRegion().front();
+  if (!llvm::hasSingleElement(body.without_terminator())) {
+    return {};
+  }
+  auto scalar = dyn_cast<ScalarOp>(body.front());
+  auto yield = cast<linalg::YieldOp>(body.getTerminator());
+  return scalar && yield.getOperand(0) == scalar->getResult(0) &&
+                 hasDefaultFloatSemantics(scalar)
+             ? scalar
+             : ScalarOp{};
+}
+
+/// Return the tensor inputs corresponding to a matched scalar region.
+ValueRange inputs(Operation *scalar) {
+  return cast<linalg::GenericOp>(scalar->getParentOp()).getInputs();
+}
+
+/// Check scalar operand wiring as well as operation names and indexing maps.
+template <typename ScalarOp>
+ScalarOp elementwise(Value value, ArrayRef<AffineMap> maps) {
+  auto scalar = pointwise<ScalarOp>(value, maps);
+  if (!scalar || scalar->getNumOperands() != inputs(scalar).size() ||
+      !llvm::equal(scalar->getOperands(),
+                   scalar->getBlock()->getArguments().drop_back())) {
+    return {};
+  }
+  return scalar;
+}
+
+/// Test that a scalar is a region's first input, not a capture or destination.
+bool firstInput(Operation *scalar, Value value) {
+  return value == scalar->getBlock()->getArgument(0);
+}
+
+/// Read an FP literal without evaluating arbitrary producers.
+std::optional<APFloat> floatConstant(Value value) {
+  FloatAttr attr;
+  if (matchPattern(value, m_Constant(&attr))) {
+    return attr.getValue();
+  }
+  return std::nullopt;
+}
+
+/// One output lane gathers the last dimension of a source tensor using the
+/// corresponding lane of a rank-one index tensor. All other axes are identity.
+struct Gather {
+  Value source;
+  Value indices;
+};
+
+/// Recognize index_select after Torch lowering, including the expanded
+/// [tokens, 1, factors] broadcast form. Do not assume what the index table
+/// says.
+Gather matchGather(Value value) {
+  auto op = value.getDefiningOp<linalg::GenericOp>();
+  auto type = dyn_cast<RankedTensorType>(value.getType());
+  if (!op || !type || type.getRank() < 2 || op.getNumDpsInputs() != 1 ||
+      op.getNumDpsInits() != 1 || op.getNumReductionLoops() ||
+      op.getNumParallelLoops() != type.getRank()) {
+    return {};
+  }
+  unsigned rank = type.getRank();
+  auto maps = op.getIndexingMapsArray();
+  if (maps[0] != AffineMap::get(rank, 0,
+                                getAffineDimExpr(rank - 1, op.getContext())) ||
+      !maps[1].isIdentity()) {
+    return {};
+  }
+  Block &body = op.getRegion().front();
+  auto yield = cast<linalg::YieldOp>(body.getTerminator());
+  auto extract = yield.getOperand(0).getDefiningOp<tensor::ExtractOp>();
+  if (!extract || extract->getBlock() != &body ||
+      extract.getIndices().size() != rank ||
+      extract.getTensor().getParentBlock() != op->getBlock()) {
+    return {};
+  }
+  auto column = extract.getIndices().back().getDefiningOp<arith::IndexCastOp>();
+  if (!column || column.getIn() != body.getArgument(0) ||
+      !body.getArgument(0).getType().isInteger(64)) {
+    return {};
+  }
+  auto source = cast<RankedTensorType>(extract.getTensor().getType());
+  for (auto [axis, index] : llvm::enumerate(extract.getIndices().drop_back())) {
+    if (auto loop = index.getDefiningOp<linalg::IndexOp>();
+        loop && loop->getBlock() == &body && loop.getDim() == axis) {
+      continue;
+    }
+    if (source.getDimSize(axis) != 1 || type.getDimSize(axis) != 1 ||
+        !matchPattern(index, m_Zero())) {
+      return {};
+    }
+  }
+  return {extract.getTensor(), op.getInputs()[0]};
+}
+
+struct Normalization {
+  Value raw;
+  Value weight;
+  APFloat epsilon;
+  bool addOne;
+  bool roundBeforeWeight;
+};
+
+/// Index the [token, head, channel] tensor and its broadcast operands.
+struct HeadMaps {
+  AffineMap full;
+  AffineMap channel;
+  AffineMap row;
+};
+
+/// Verify that the row sum reduces squares of the tensor used by the epilogue.
+bool isSumOfSquares(linalg::GenericOp sum, Value wide, const HeadMaps &maps) {
+  if (!sum || sum.getNumDpsInputs() != 1 || sum.getNumDpsInits() != 1 ||
+      sum.getIndexingMapsArray() != ArrayRef<AffineMap>{maps.full, maps.row} ||
+      sum.getIteratorTypesArray() != ArrayRef<Iterator>{Iterator::parallel,
+                                                        Iterator::parallel,
+                                                        Iterator::reduction}) {
+    return false;
+  }
+  auto fill = sum.getOutputs()[0].getDefiningOp<linalg::FillOp>();
+  Block &body = sum.getRegion().front();
+  auto yield = cast<linalg::YieldOp>(body.getTerminator());
+  auto add = dyn_cast<arith::AddFOp>(body.front());
+  if (!fill || !matchPattern(fill.getInputs()[0], m_PosZeroFloat()) || !add ||
+      !llvm::hasSingleElement(body.without_terminator()) ||
+      yield.getOperand(0) != add.getResult() ||
+      !hasDefaultFloatSemantics(add) ||
+      !llvm::equal(add->getOperands(), body.getArguments())) {
+    return false;
+  }
+  Value squared = sum.getInputs()[0];
+  if (auto power = pointwise<math::FPowIOp>(squared, {maps.full, maps.full})) {
+    APInt exponent;
+    return firstInput(power, power.getLhs()) &&
+           matchPattern(power.getRhs(), m_ConstantInt(&exponent)) &&
+           exponent == 2 && inputs(power)[0] == wide;
+  }
+  auto square =
+      elementwise<arith::MulFOp>(squared, {maps.full, maps.full, maps.full});
+  return square && inputs(square)[0] == wide && inputs(square)[1] == wide;
+}
+
+/// Recognize the FP32-to-BF16 rounding boundary on either side of the scale.
+arith::TruncFOp matchNormCast(Value value, AffineMap full) {
+  auto trunc = elementwise<arith::TruncFOp>(value, {full, full});
+  return trunc && trunc.getIn().getType().isF32() && trunc.getType().isBF16()
+             ? trunc
+             : arith::TruncFOp{};
+}
+
+/// Find the scalar RMSNorm recipe behind a BF16 head. Q has a BF16 source;
+/// packed K can already be FP32 because the Torch driver handled its strides.
+std::optional<Normalization> matchNormalization(Value head,
+                                                const HeadMaps &maps) {
+  auto *context = head.getContext();
+  auto full = maps.full;
+  auto afterWeight = matchNormCast(head, full);
+  auto weighted = elementwise<arith::MulFOp>(
+      afterWeight ? inputs(afterWeight)[0] : head, {full, maps.channel, full});
+  if (!weighted) {
+    return {};
+  }
+  Value scaledValue = inputs(weighted)[0];
+  if (!afterWeight) {
+    auto beforeWeight = matchNormCast(scaledValue, full);
+    if (!beforeWeight) {
+      return {};
+    }
+    scaledValue = inputs(beforeWeight)[0];
+  }
+  auto scaled = elementwise<arith::MulFOp>(scaledValue, {full, maps.row, full});
+  if (!scaled) {
+    return {};
+  }
+  Value wide = inputs(scaled)[0];
+  auto rows = AffineMap::getMultiDimIdentityMap(2, context);
+  auto inv = elementwise<math::RsqrtOp>(inputs(scaled)[1], {rows, rows});
+  auto bias = inv ? pointwise<arith::AddFOp>(inputs(inv)[0], {rows, rows})
+                  : arith::AddFOp{};
+  if (!bias || !firstInput(bias, bias.getLhs())) {
+    return {};
+  }
+  auto eps = floatConstant(bias.getRhs());
+  auto mean = pointwise<arith::DivFOp>(inputs(bias)[0], {rows, rows});
+  if (!eps || !mean || !firstInput(mean, mean.getLhs())) {
+    return {};
+  }
+  auto width = floatConstant(mean.getRhs());
+  auto headType = cast<RankedTensorType>(head.getType());
+  if (!width || width->convertToDouble() !=
+                    static_cast<double>(headType.getShape().back())) {
+    return {};
+  }
+  auto sum = inputs(mean)[0].getDefiningOp<linalg::GenericOp>();
+  if (!isSumOfSquares(sum, wide, maps)) {
+    return {};
+  }
+  Value weight = inputs(weighted)[1];
+  auto weights = AffineMap::getMultiDimIdentityMap(1, context);
+  bool addOne = false;
+  // Only fold a wide gain. A BF16 (weight + 1) has already rounded and
+  // must be read as-is, not recomputed in FP32 inside the epilogue.
+  if (auto gain = pointwise<arith::AddFOp>(weight, {weights, weights});
+      gain && gain.getType().isF32() && firstInput(gain, gain.getLhs()) &&
+      matchPattern(gain.getRhs(), m_OneFloat())) {
+    weight = inputs(gain)[0];
+    addOne = true;
+  }
+  if (auto ext = elementwise<arith::ExtFOp>(wide, {full, full});
+      ext && ext.getIn().getType().isBF16()) {
+    wide = inputs(ext)[0];
+  }
+  if (auto ext = elementwise<arith::ExtFOp>(weight, {weights, weights});
+      ext && ext.getIn().getType().isBF16()) {
+    weight = inputs(ext)[0];
+  }
+  return Normalization{wide, weight, *eps, addOne, !afterWeight};
+}
+
+/// Round to BF16 precision while retaining FP32 scalar representation. IREE
+/// may drop a BF16 truncf/extf pair during scalar promotion. The integer RNE
+/// bias uses the retained bit's parity for halfway cases and preserves NaNs.
+Value roundBf16(OpBuilder &b, Location loc, Value value) {
+  auto i32 = b.getI32Type();
+  Value bits = arith::BitcastOp::create(b, loc, i32, value);
+  auto constant = [&](int32_t n) {
+    return arith::ConstantIntOp::create(b, loc, i32, n);
+  };
+  Value upper = arith::ShRUIOp::create(b, loc, bits, constant(16));
+  Value odd = arith::AndIOp::create(b, loc, upper, constant(1));
+  Value bias = arith::AddIOp::create(b, loc, odd, constant(0x7fff));
+  Value biased = arith::AddIOp::create(b, loc, bits, bias);
+  Value rounded = arith::AndIOp::create(b, loc, biased, constant(-65536));
+  Value back = arith::BitcastOp::create(b, loc, value.getType(), rounded);
+  Value nan =
+      arith::CmpFOp::create(b, loc, arith::CmpFPredicate::UNO, value, value);
+  return arith::SelectOp::create(b, loc, nan, value, back);
+}
+
+/// Widen BF16 inputs without introducing a separately materialized tensor.
+Value asF32(OpBuilder &b, Location loc, Value value) {
+  if (value.getType().isF32()) {
+    return value;
+  }
+  return arith::ExtFOp::create(b, loc, b.getF32Type(), value,
+                               arith::FastMathFlagsAttr{});
+}
+
+/// Build the FP32 sum over channels for each token/head pair. Both rotary
+/// lanes use this one sum rather than reading a materialized normalized head.
+Value buildRowSums(OpBuilder &b, Location loc, const Normalization &norm,
+                   const HeadMaps &maps, ArrayRef<int64_t> shape) {
+  auto f32 = b.getF32Type();
+  auto rowType = RankedTensorType::get(shape.drop_back(), f32);
+  SmallVector<Value, 2> dims;
+  for (auto [axis, size] : llvm::enumerate(rowType.getShape())) {
+    if (ShapedType::isDynamic(size)) {
+      dims.push_back(
+          tensor::DimOp::create(b, loc, norm.raw, static_cast<int64_t>(axis)));
+    }
+  }
+  Value init = tensor::EmptyOp::create(b, loc, rowType.getShape(), f32, dims);
+  Value zero = arith::ConstantFloatOp::create(b, loc, f32, APFloat(0.0F));
+  Value filled =
+      linalg::FillOp::create(b, loc, ValueRange{zero}, ValueRange{init})
+          .getResult(0);
+  return linalg::GenericOp::create(
+             b, loc, TypeRange{rowType}, ValueRange{norm.raw},
+             ValueRange{filled}, ArrayRef<AffineMap>{maps.full, maps.row},
+             ArrayRef<Iterator>{Iterator::parallel, Iterator::parallel,
+                                Iterator::reduction},
+             [](OpBuilder &nb, Location at, ValueRange args) {
+               Value x = asF32(nb, at, args[0]);
+               Value square = arith::MulFOp::create(nb, at, x, x);
+               Value sum = arith::AddFOp::create(nb, at, square, args[1]);
+               linalg::YieldOp::create(nb, at, sum);
+             })
+      .getResult(0);
+}
+
+struct Rotary {
+  Gather partner;
+  Gather cos;
+  Gather sin;
+  Value active;
+  Value first;
+};
+
+/// Shared FP32 invariants captured by the epilogue for every channel.
+struct NormConstants {
+  Value width;
+  Value epsilon;
+  Value one;
+};
+
+/// Emit one channel's normalized result and rotate only when it is in the
+/// rotary prefix. The tail never needs the partner or the factor tables.
+Value emitLane(OpBuilder &b, Location loc, const Normalization &norm,
+               const Rotary &rope, ValueRange args,
+               const NormConstants &constants) {
+  Value mean = arith::DivFOp::create(b, loc, args[2], constants.width);
+  Value variance = arith::AddFOp::create(b, loc, mean, constants.epsilon);
+  Value inverse = math::RsqrtOp::create(b, loc, variance);
+  auto normalize = [&](Value x, Value w) -> Value {
+    Value weight = asF32(b, loc, w);
+    if (constants.one) {
+      weight = arith::AddFOp::create(b, loc, weight, constants.one);
+    }
+    Value scaled = arith::MulFOp::create(b, loc, asF32(b, loc, x), inverse);
+    if (norm.roundBeforeWeight) {
+      scaled = roundBf16(b, loc, scaled);
+    }
+    return arith::MulFOp::create(b, loc, scaled, weight);
+  };
+  Value direct = normalize(args[0], args[1]);
+  Value token = linalg::IndexOp::create(b, loc, 0);
+  Value head = linalg::IndexOp::create(b, loc, 1);
+  auto bf16 = b.getBF16Type();
+  auto rotate = [&]() {
+    Value p = arith::IndexCastOp::create(b, loc, b.getIndexType(), args[4]);
+    Value freq = arith::IndexCastOp::create(b, loc, b.getIndexType(), args[5]);
+    Value px =
+        tensor::ExtractOp::create(b, loc, norm.raw, ValueRange{token, head, p});
+    Value pw = tensor::ExtractOp::create(b, loc, norm.weight, ValueRange{p});
+    auto loadFactor = [&](Value source) {
+      SmallVector<Value, 3> indices{token};
+      // The compact per-token table may retain a broadcast head dimension.
+      if (cast<RankedTensorType>(source.getType()).getRank() == 3) {
+        indices.push_back(arith::ConstantIndexOp::create(b, loc, 0));
+      }
+      indices.push_back(freq);
+      return asF32(b, loc, tensor::ExtractOp::create(b, loc, source, indices));
+    };
+    // Keep the BF16 boundaries even when IREE promotes the scalar math.
+    Value product = arith::MulFOp::create(b, loc, roundBf16(b, loc, direct),
+                                          loadFactor(rope.cos.source));
+    Value cross =
+        arith::MulFOp::create(b, loc, roundBf16(b, loc, normalize(px, pw)),
+                              loadFactor(rope.sin.source));
+    cross = roundBf16(b, loc, cross);
+    Value neg = arith::NegFOp::create(b, loc, cross);
+    Value signedCross = arith::SelectOp::create(b, loc, args[3], neg, cross);
+    Value rotated =
+        arith::AddFOp::create(b, loc, roundBf16(b, loc, product), signedCross);
+    return arith::TruncFOp::create(b, loc, bf16, rotated).getResult();
+  };
+  if (!rope.active) {
+    return rotate();
+  }
+  auto select = scf::IfOp::create(b, loc, TypeRange{bf16}, args[6], true);
+  OpBuilder::InsertionGuard guard(b);
+  b.setInsertionPointToStart(select.thenBlock());
+  scf::YieldOp::create(b, loc, rotate());
+  b.setInsertionPointToStart(select.elseBlock());
+  scf::YieldOp::create(
+      b, loc, arith::TruncFOp::create(b, loc, bf16, direct).getResult());
+  return select.getResult(0);
+}
+
+/// Connect the row reduction to a whole-head epilogue IREE can fuse with it.
+Value buildEpilogue(linalg::GenericOp root, const Normalization &norm,
+                    const Rotary &rope, const HeadMaps &maps) {
+  OpBuilder b(root);
+  Location loc = root.getLoc();
+  auto type = cast<RankedTensorType>(root.getResult(0).getType());
+  auto f32 = b.getF32Type();
+  Value sums = buildRowSums(b, loc, norm, maps, type.getShape());
+  Value width = arith::ConstantFloatOp::create(
+      b, loc, f32, APFloat(static_cast<float>(type.getShape().back())));
+  Value one = norm.addOne
+                  ? arith::ConstantFloatOp::create(b, loc, f32, APFloat(1.0F))
+                        .getResult()
+                  : Value{};
+  Value epsilon = arith::ConstantFloatOp::create(b, loc, f32, norm.epsilon);
+  NormConstants constants{width, epsilon, one};
+  SmallVector<Value, 7> operands{
+      norm.raw,   norm.weight,          sums,
+      rope.first, rope.partner.indices, rope.cos.indices};
+  SmallVector<AffineMap, 8> indexing{maps.full,    maps.channel, maps.row,
+                                     maps.channel, maps.channel, maps.channel};
+  if (rope.active) {
+    operands.push_back(rope.active);
+    indexing.push_back(maps.channel);
+  }
+  indexing.push_back(maps.full);
+  return linalg::GenericOp::create(
+             b, loc, TypeRange{type}, operands, root.getOutputs(), indexing,
+             ArrayRef<Iterator>{Iterator::parallel, Iterator::parallel,
+                                Iterator::parallel},
+             [&](OpBuilder &nb, Location at, ValueRange args) {
+               Value lane = emitLane(nb, at, norm, rope, args, constants);
+               linalg::YieldOp::create(nb, at, lane);
+             })
+      .getResult(0);
+}
+
+/// Match a channel's product with a factor broadcast over heads. The unit
+/// head dimension may already have been dropped by GlobalOptimization.
+arith::MulFOp matchFactorProduct(Value value, AffineMap full) {
+  auto *ctx = value.getContext();
+  auto token = getAffineDimExpr(0, ctx);
+  auto channel = getAffineDimExpr(2, ctx);
+  auto rank2 = AffineMap::get(3, 0, {token, channel}, ctx);
+  if (auto product = elementwise<arith::MulFOp>(value, {full, rank2, full})) {
+    return product;
+  }
+  auto rank3 = AffineMap::get(
+      3, 0, {token, getAffineConstantExpr(0, ctx), channel}, ctx);
+  return elementwise<arith::MulFOp>(value, {full, rank3, full});
+}
+
+/// Identify the normalized tail select so we fuse the final result, not its
+/// internal rotary add, when both are candidates.
+bool isRotaryTail(Operation *user, Value rotated, const HeadMaps &maps) {
+  if (auto generic = dyn_cast<linalg::GenericOp>(user);
+      generic && generic->getNumResults() == 1) {
+    auto select = elementwise<arith::SelectOp>(
+        generic.getResult(0), {maps.channel, maps.full, maps.full, maps.full});
+    return select && inputs(select)[1] == rotated;
+  }
+  return false;
+}
+
+/// Match the rotary dataflow, reusing its original index and mask operands so
+/// position selection, pair ordering, and the inactive tail are unchanged.
+Value fuse(linalg::GenericOp root) {
+  if (root->getNumResults() != 1 || root.getNumParallelLoops() != 3) {
+    return {};
+  }
+  auto type = dyn_cast<RankedTensorType>(root.getResult(0).getType());
+  if (!type || type.getRank() != 3 || !type.getElementType().isBF16() ||
+      type.getShape().back() <= 0 || type.getEncoding()) {
+    return {};
+  }
+  auto *ctx = root.getContext();
+  auto full = AffineMap::getMultiDimIdentityMap(3, ctx);
+  auto channel = AffineMap::get(3, 0, getAffineDimExpr(2, ctx));
+  auto row = AffineMap::get(
+      3, 0, {getAffineDimExpr(0, ctx), getAffineDimExpr(1, ctx)}, ctx);
+  auto select = elementwise<arith::SelectOp>(root.getResult(0),
+                                             {channel, full, full, full});
+  Value result = root.getResult(0);
+  Value rotated = select ? inputs(select)[1] : result;
+  auto add = elementwise<arith::AddFOp>(rotated, {full, full, full});
+  if (!add) {
+    return {};
+  }
+  auto signedCross =
+      elementwise<arith::SelectOp>(inputs(add)[1], {channel, full, full, full});
+  if (!signedCross) {
+    return {};
+  }
+  auto sign = inputs(signedCross);
+  auto negate = elementwise<arith::NegFOp>(sign[1], {full, full});
+  if (!negate || inputs(negate)[0] != sign[2]) {
+    return {};
+  }
+  auto direct = matchFactorProduct(inputs(add)[0], full);
+  auto cross = matchFactorProduct(sign[2], full);
+  if (!direct || !cross) {
+    return {};
+  }
+  Value normalized = inputs(direct)[0];
+  HeadMaps maps{full, channel, row};
+  if (select ? inputs(select)[2] != normalized
+             : llvm::any_of(result.getUsers(), [&](Operation *user) {
+                 return isRotaryTail(user, result, maps);
+               })) {
+    return {};
+  }
+  Gather partner = matchGather(inputs(cross)[0]);
+  Gather cos = matchGather(inputs(direct)[1]);
+  Gather sin = matchGather(inputs(cross)[1]);
+  if (partner.source != normalized || !cos.source || !sin.source ||
+      cos.indices != sin.indices) {
+    return {};
+  }
+  auto norm = matchNormalization(normalized, maps);
+  if (!norm) {
+    return {};
+  }
+  Value active = select ? inputs(select)[0] : Value{};
+  return buildEpilogue(root, *norm, {partner, cos, sin, active, sign[0]}, maps);
+}
+
+/// Drop the obsolete producers, including tensors captured by linalg regions.
+void eraseDeadChain(Operation *root) {
+  llvm::SmallSetVector<Operation *, 16> work;
+  work.insert(root);
+  while (!work.empty()) {
+    Operation *op = work.pop_back_val();
+    if (!isOpTriviallyDead(op)) {
+      continue;
+    }
+    auto enqueue = [&](Value value) {
+      if (Operation *def = value.getDefiningOp();
+          def && def->getBlock() == op->getBlock()) {
+        work.insert(def);
+      }
+    };
+    llvm::for_each(op->getOperands(), enqueue);
+    llvm::SetVector<Value> captured;
+    getUsedValuesDefinedAbove(op->getRegions(), captured);
+    llvm::for_each(captured, enqueue);
+    op->erase();
+  }
+}
+
+struct FuseWholeHeadRope final
+    : PassWrapper<FuseWholeHeadRope, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FuseWholeHeadRope)
+
+  /// Identify the pass run between global optimization and dispatch creation.
+  StringRef getArgument() const override {
+    return "kashi-fuse-whole-head-rope";
+  }
+  /// Describe the reduction/rotation dataflow rewrite.
+  StringRef getDescription() const override {
+    return "Fuse last-axis RMSNorm and rotary embedding by reading raw partner "
+           "lanes";
+  }
+  /// Load the operation dialects constructed by the new epilogue.
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry
+        .insert<arith::ArithDialect, linalg::LinalgDialect, math::MathDialect,
+                scf::SCFDialect, tensor::TensorDialect>();
+  }
+  /// Collect candidates before mutating; erase dead producers after matching.
+  void runOnOperation() override {
+    SmallVector<linalg::GenericOp> candidates;
+    getOperation().walk(
+        [&](linalg::GenericOp op) { candidates.push_back(op); });
+    SmallVector<Operation *> replaced;
+    for (auto op : candidates) {
+      if (Value replacement = fuse(op)) {
+        op.getResult(0).replaceAllUsesWith(replacement);
+        replaced.push_back(op);
+      }
+    }
+    for (Operation *op : llvm::reverse(replaced)) {
+      eraseDeadChain(op);
+    }
+  }
+};
+} // namespace
+
+std::unique_ptr<mlir::Pass> kashi::createFuseWholeHeadRopePass() {
+  return std::make_unique<FuseWholeHeadRope>();
+}

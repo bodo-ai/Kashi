@@ -340,7 +340,11 @@ struct PartitionResult {
 };
 
 /// Select passes that need the original Torch IR before outlining.
-StringLiteral prePartitionPasses() {
+StringLiteral prePartitionPasses(IreeBackend backend) {
+  if (backend == IreeBackend::ROCM) {
+    return "kashi-fold-inverse-views,kashi-eliminate-redundant-resize,"
+           "kashi-fold-identity-dtype-casts,kashi-sink-rotary-normalization";
+  }
   return "kashi-fold-inverse-views,kashi-eliminate-redundant-resize,"
          "kashi-fold-identity-dtype-casts";
 }
@@ -377,6 +381,11 @@ checkpointPasses(Phase phase, IreeBackend backend,
       return StringLiteral("kashi-verify-segments,kashi-probe-torch");
     }
     return StringLiteral("kashi-verify-segments");
+  case Phase::GlobalOptimization:
+    if (backend == IreeBackend::ROCM) {
+      return StringLiteral("kashi-fuse-whole-head-rope");
+    }
+    break;
   case Phase::Flow:
     if (testPipeline == IreeTestPipeline::FailAtFlow) {
       return StringLiteral("kashi-fail-flow-probe");
@@ -542,7 +551,7 @@ compile(const std::string &assembly, const IreeCompileOptions &options,
   const auto source = wrapSource(session, assembly, diagnostics);
   Invocation invocation(session, diagnostics);
   invocation.parse(source);
-  invocation.runPasses("imported Torch", prePartitionPasses());
+  invocation.runPasses("imported Torch", prePartitionPasses(backend.backend));
   auto partition = partitionInput(invocation, dir, options, diagnostics);
   if (partition.empty) {
     return std::move(partition.sourceDevice);

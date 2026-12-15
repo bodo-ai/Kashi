@@ -13,6 +13,7 @@ turns that into an MLIR ``NameLoc`` so later IREE passes can still group them.
 """
 
 import math
+import operator
 from collections import Counter
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -21,7 +22,7 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensor
 from torch.utils import _pytree as pytree
 
-from kashi.aliasing import check_aliases
+from kashi.aliasing import check_aliases, check_in_place
 
 DECOMPOSED_FROM_KEY = "kashi_decomposed_from"
 
@@ -93,87 +94,118 @@ def _silu_and_mul(emit: _Emitter, args: list) -> dict:
     return {emit.before: emit(aten.mul.Tensor, emit(aten.silu.default, gate), up)}
 
 
-def _rotate_pairs(emit: _Emitter, x1, x2, cos, sin) -> tuple:
-    """Apply the same plane rotation to each pair of input channels."""
-    first = emit(
-        aten.sub.Tensor,
-        emit(aten.mul.Tensor, x1, cos),
-        emit(aten.mul.Tensor, x2, sin),
+def _vllm_rms_norm(emit: _Emitter, args: list) -> dict:
+    """Preserve vLLM's cast to the weight dtype before the scale multiply."""
+    x, weight, epsilon, variance_size = args
+    dtype = x.meta["val"].dtype
+    wide = x if dtype == torch.float32 else emit(aten.to.dtype, x, torch.float32)
+    reduced = (
+        wide
+        if variance_size is None
+        else emit(aten.slice.Tensor, wide, -1, 0, variance_size)
     )
-    second = emit(
-        aten.add.Tensor,
-        emit(aten.mul.Tensor, x2, cos),
-        emit(aten.mul.Tensor, x1, sin),
+    squared = emit(aten.pow.Tensor_Scalar, reduced, 2)
+    mean = emit(aten.mean.dim, squared, [-1], True)
+    inverse = emit(aten.rsqrt.default, emit(aten.add.Scalar, mean, epsilon))
+    scaled = emit(aten.mul.Tensor, wide, inverse)
+    if weight is not None:
+        weight_dtype = weight.meta["val"].dtype
+        if scaled.meta["val"].dtype != weight_dtype:
+            scaled = emit(aten.to.dtype, scaled, weight_dtype)
+        scaled = emit(aten.mul.Tensor, scaled, weight)
+    if scaled.meta["val"].dtype != dtype:
+        scaled = emit(aten.to.dtype, scaled, dtype)
+    return {emit.before: scaled}
+
+
+def _columns(emit, reference, start, end):
+    """Create cache or channel indices on the captured tensor's device."""
+    return emit(
+        aten.arange.start_step,
+        start,
+        end,
+        1,
+        dtype=torch.long,
+        device=reference.meta["val"].device,
     )
-    return first, second
+
+
+def _rope_factors(emit, positions, cache, head_size, *, native=False):
+    """Split the cache row selected for each token into cosine and sine."""
+    width = cache.meta["val"].shape[-1]
+    if not 0 < width <= head_size or width % 2:
+        raise NotImplementedError(
+            f"invalid rotary width {width} for head size {head_size}"
+        )
+    table = (
+        emit(aten.index_select.default, cache, 0, positions)
+        if native
+        else emit(aten.index.Tensor, cache, [positions])
+    )
+    return width, (
+        emit(aten.slice.Tensor, table, -1, 0, width // 2),
+        emit(aten.slice.Tensor, table, -1, width // 2, width),
+    )
+
+
+def _tuple_results(op, results):
+    """Replace the live projections of a tuple-valued rotary call."""
+    for user in op.users:
+        if user.target is not operator.getitem or not isinstance(user.args[1], int):
+            raise NotImplementedError(
+                f"unsupported rotary result use: {user.format_node()}"
+            )
+    return {user: results[user.args[1]] for user in op.users}
 
 
 def _rotary_embedding(emit: _Emitter, args: list) -> dict:
-    """_C.rotary_embedding(positions, query, key, head_size, cos_sin_cache, ...)
-        replaced with an explicit NeoX rotation of query and key, in place.
-
-        Matches vLLM's native implementation:
-    https://github.com/vllm-project/vllm/blob/v0.33.0rc3/vllm/model_executor/layers/rotary_embedding/base.py#L161-L201
-
-        With h = head_size // 2, each row of cos_sin_cache is [cos | sin] (h each):
-
-            cos = cos_sin_cache[positions, :h]       # [tokens, 1, h]
-            sin = cos_sin_cache[positions, h:]       # [tokens, 1, h]
-
-        and each head of x (query or key, viewed as [tokens, heads, head_size]) is
-        split into its first and second halves, x1 = x[..., :h], x2 = x[..., h:]:
-
-            x = cat(x1 * cos - x2 * sin,  x2 * cos + x1 * sin)
-
-        Only full-head NeoX rotation with a key (what Qwen3 uses) is supported.
-    """
+    """Rotate legacy in-place Q and K with ordinary RoPE factors."""
     positions, query, key, head_size, cache, is_neox, rope_dim_offset, inverse = args
-    problems = [
-        message
-        for failed, message in (
-            (not is_neox, "is_neox=False"),
-            (rope_dim_offset != 0, f"rope_dim_offset={rope_dim_offset}"),
-            (inverse, "inverse=True"),
-            (key is None, "key=None"),
-            (
-                cache.meta["val"].shape[-1] != head_size,
-                "partial rotary (cos_sin_cache width != head_size)",
-            ),
-        )
-        if failed
-    ]
-    if problems:
-        raise NotImplementedError(
-            f"unsupported _C.rotary_embedding: {', '.join(problems)}"
-        )
+    if not is_neox or rope_dim_offset != 0 or inverse or key is None:
+        raise NotImplementedError("unsupported _C.rotary_embedding variant")
+    width, factors = _rope_factors(emit, positions, cache, head_size)
+    q, k = _rotate_heads(emit, (query, key), factors, head_size, width, is_neox)
+    return {query: q, key: k}
 
-    # cos, sin = cos_sin_cache[positions] split into [:h] and [h:], with a heads
-    # dimension added so they broadcast over every head.
-    half = head_size // 2
-    cos_sin = emit(aten.index.Tensor, cache, [positions])
-    cos = emit(
-        aten.unsqueeze.default, emit(aten.slice.Tensor, cos_sin, -1, 0, half), -2
+
+def _token_count(emit, query):
+    """Use Dynamo's runtime size input instead of reading the normalized Q."""
+    count = query.meta["val"].shape[0]
+    if isinstance(count, torch.SymInt):
+        for node in emit.graph.find_nodes(op="placeholder"):
+            size = node.meta["val"]
+            # Compare expressions without adding a shape guard. The positions
+            # buffer can have a different size and still must be truncated.
+            if isinstance(size, torch.SymInt) and size.node.expr == count.node.expr:
+                return node
+    return emit(aten.sym_size.int, query, 0)
+
+
+def _vllm_rotary_embedding(emit: _Emitter, args: list) -> dict:
+    """Lower vLLM IR's ordinary rotary op without depending on its provider."""
+    positions, query, key, head_size, cache, is_neox = args
+    op = emit.before
+    if op.target._schema.is_mutable:
+        # maybe_inplace donates Q and K. The functional rewrite must not hide
+        # writes observable through either input or an alias of it.
+        check_in_place(emit.graph, op, (query, key), "vllm_ir.rotary_embedding")
+    batched_positions = positions.meta["val"].ndim != 1
+    if not batched_positions:
+        positions = emit(aten.slice.Tensor, positions, 0, 0, _token_count(emit, query))
+    else:
+        positions = emit(aten.reshape.default, positions, [-1])
+    width, factors = _rope_factors(emit, positions, cache, head_size, native=True)
+    results = _rotate_heads(
+        emit,
+        (query, key),
+        factors,
+        head_size,
+        width,
+        is_neox,
+        cast_factors=True,
+        batched_positions=batched_positions,
     )
-    sin = emit(
-        aten.unsqueeze.default,
-        emit(aten.slice.Tensor, cos_sin, -1, half, head_size),
-        -2,
-    )
-
-    def rotate(x):
-        # The token dimension stays -1 so a symbolic token count is never baked in.
-        shape = list(x.meta["val"].shape[1:])
-        heads = math.prod(shape) // head_size
-        # x as [tokens, heads, head_size], then x1 = x[..., :h], x2 = x[..., h:].
-        heads_view = emit(aten.view.default, x, [-1, heads, head_size])
-        x1 = emit(aten.slice.Tensor, heads_view, -1, 0, half)
-        x2 = emit(aten.slice.Tensor, heads_view, -1, half, head_size)
-        first, second = _rotate_pairs(emit, x1, x2, cos, sin)
-        # x = cat(first, second), back in x's original shape.
-        rotated = emit(aten.cat.default, [first, second], -1)
-        return emit(aten.view.default, rotated, [-1, *shape])
-
-    return {query: rotate(query), key: rotate(key)}
+    return _tuple_results(op, results)
 
 
 def _mrope(emit: _Emitter, args: list) -> dict:
@@ -188,17 +220,7 @@ def _mrope(emit: _Emitter, args: list) -> dict:
     )
     half = rotary_dim // 2
 
-    def column_indices(start, end):
-        return emit(
-            aten.arange.start_step,
-            start,
-            end,
-            1,
-            dtype=torch.long,
-            device=positions.meta["val"].device,
-        )
-
-    freq = column_indices(0, half)
+    freq = _columns(emit, positions, 0, half)
     if interleaved:
         # Select the position axis before the cache lookup, so the other
         # axes' factors never need to be gathered and assembled with copies.
@@ -217,10 +239,43 @@ def _mrope(emit: _Emitter, args: list) -> dict:
         use_height = emit(aten.ge.Scalar, freq, t)
         use_width = emit(aten.ge.Scalar, freq, t + h)
 
+    time, height, width = (
+        emit(aten.unsqueeze.default, emit(aten.select.int, positions, 0, axis), -1)
+        for axis in range(3)
+    )
+    row = emit(aten.where.self, use_height, height, time)
+    row = emit(aten.where.self, use_width, width, row)
+    cos = emit(aten.index.Tensor, cache, [row, freq])
+    sin = emit(
+        aten.index.Tensor, cache, [row, _columns(emit, positions, half, rotary_dim)]
+    )
+    return _tuple_results(
+        emit.before,
+        _rotate_heads(emit, (query, key), (cos, sin), head_size, rotary_dim, neox),
+    )
+
+
+def _rotate_heads(
+    emit,
+    values,
+    factors,
+    head_size,
+    rotary_dim,
+    neox,
+    *,
+    cast_factors=False,
+    batched_positions=False,
+):
+    """Emit identical indexed rotation for single- and multi-axis factors."""
+    cos, sin = (emit(aten.unsqueeze.default, factor, -2) for factor in factors)
+    # In a batched ordinary call, the position rows count all sequence tokens
+    # (batch × sequence), not just the first activation dimension.
+    tokens = emit(aten.sym_size.int, cos, 0) if batched_positions else None
+    half = rotary_dim // 2
     # Every output lane uses its own value and its partner's. Tail lanes
     # select the input unchanged; clamp their unused gathers to valid pairs
     # even when an odd head size leaves the final lane without a partner.
-    lanes = column_indices(0, head_size)
+    lanes = _columns(emit, cos, 0, head_size)
     partial = rotary_dim < head_size
     active = emit(aten.lt.Scalar, lanes, rotary_dim) if partial else None
     rotated_lane = (
@@ -238,26 +293,32 @@ def _mrope(emit: _Emitter, args: list) -> dict:
         pair_index = emit(aten.floor_divide.Scalar, rotated_lane, 2)
     partner_index = emit(aten.where.self, first, upper, lower)
 
-    time, height, width = (
-        emit(aten.unsqueeze.default, emit(aten.select.int, positions, 0, axis), -1)
-        for axis in range(3)
-    )
-    row = emit(aten.where.self, use_height, height, time)
-    row = emit(aten.where.self, use_width, width, row)
-    cos = emit(aten.index.Tensor, cache, [row, freq])
-    sin = emit(aten.index.Tensor, cache, [row, column_indices(half, rotary_dim)])
-    cos = emit(aten.unsqueeze.default, cos, -2)
-    sin = emit(aten.unsqueeze.default, sin, -2)
-
     def rotate(value):
-        shape = value.meta["val"].shape[1:]
-        heads = emit(
-            aten.view.default, value, [-1, math.prod(shape) // head_size, head_size]
+        if tokens is None:
+            tail = value.meta["val"].shape[1:]
+            shape = [-1, *tail]
+            heads_shape = [-1, math.prod(tail) // head_size, head_size]
+        else:
+            shape = [
+                emit(aten.sym_size.int, value, dim)
+                for dim in range(value.meta["val"].ndim)
+            ]
+            heads_shape = [tokens, -1, head_size]
+        heads = emit(aten.view.default, value, heads_shape)
+        # Keep the factor reads after the head view. The view can split the
+        # graph, and its segment needs the compact tables, not expanded lanes.
+        dtype = value.meta["val"].dtype
+        lane_cos, lane_sin = (
+            emit(
+                aten.index_select.default,
+                emit(aten.to.dtype, factor, dtype)
+                if cast_factors and factor.meta["val"].dtype != dtype
+                else factor,
+                -1,
+                pair_index,
+            )
+            for factor in (cos, sin)
         )
-        # Keep the lookup and arithmetic together after the head view, so
-        # IREE can inline them instead of writing separate rotated slices.
-        lane_cos = emit(aten.index_select.default, cos, -1, pair_index)
-        lane_sin = emit(aten.index_select.default, sin, -1, pair_index)
         partner = emit(aten.index_select.default, heads, -1, partner_index)
         cross = emit(aten.mul.Tensor, partner, lane_sin)
         signed_cross = emit(
@@ -268,10 +329,9 @@ def _mrope(emit: _Emitter, args: list) -> dict:
         )
         if active is not None:
             result = emit(aten.where.self, active, result, heads)
-        return emit(aten.view.default, result, [-1, *shape])
+        return emit(aten.view.default, result, shape)
 
-    results = (rotate(query), rotate(key))
-    return {user: results[user.args[1]] for user in emit.before.users}
+    return tuple(rotate(value) for value in values)
 
 
 _DECOMPOSITIONS: dict[str, _Rule] = {
@@ -280,6 +340,9 @@ _DECOMPOSITIONS: dict[str, _Rule] = {
     "kashi::silu_and_mul": _silu_and_mul,
     "kashi::mrope": _mrope,
     "_C::rotary_embedding": _rotary_embedding,
+    "vllm_ir::rotary_embedding": _vllm_rotary_embedding,
+    "vllm_ir::rotary_embedding.maybe_inplace": _vllm_rotary_embedding,
+    "vllm_ir::rms_norm": _vllm_rms_norm,
 }
 
 # Tags name the vLLM operator, not the functional version that replaced it.
@@ -328,9 +391,12 @@ def decompose_custom_ops(graph: torch.fx.Graph) -> None:
                     f"{tag} result {tuple(new.shape)}/{new.dtype} does not match "
                     f"{mutated.name} {tuple(old.shape)}/{old.dtype}"
                 )
+            if mutated is op:
+                op.replace_all_uses_with(value)
+                continue
             if mutated in op.users:
-                # The importer already checked the in-place writes. This is
-                # a projection of the functional op, not a mutated operand.
+                # This is a projection of a tuple-valued op. Its rule has
+                # already checked any writes to the original operands.
                 mutated.replace_all_uses_with(value)
                 graph.erase_node(mutated)
                 continue
