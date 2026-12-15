@@ -237,7 +237,7 @@ module {
 
 @pytest.mark.parametrize(
     ("mode", "rocm"),
-    [("cuda", False), ("iree", False), ("hip", True), ("iree", True)],
+    [("cuda", False), ("hip", True)],
 )
 def test_alias_only_graph_executes_without_iree_segments(
     tmp_path, monkeypatch, mode, rocm
@@ -331,24 +331,6 @@ def test_backend_cleans_workspace_when_compilation_fails(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="KASHI_IREE_EXECUTION"):
         iree_backend.compile_iree_backend(_alias_only_graph(), ())
     assert not list(tmp_path.iterdir())
-
-
-@cuda_codegen_only
-def test_iree_runtime_mode_builds_real_segment_calls_without_a_gpu(
-    tmp_path, monkeypatch
-):
-    """The runtime mode emits a VMFB and connects real segment targets."""
-    from kashi.iree_backend import compile_iree_fx
-    from kashi.iree_runtime import _SegmentTarget
-
-    monkeypatch.setenv("KASHI_IREE_EXECUTION", "iree")
-    compiled = compile_iree_fx(
-        _graph_with_mutating_boundary(), output_dir=tmp_path, cuda_target="sm_80"
-    )
-    assert compiled.execution_mode == "iree"
-    assert compiled.vmfb_path.is_file() and compiled.ptx_files
-    targets = [n.target for n in compiled.graph.graph.nodes if n.op == "call_function"]
-    assert any(isinstance(target, _SegmentTarget) for target in targets)
 
 
 def test_rebuilt_segment_keeps_distinct_outputs_and_unsigned_bits():

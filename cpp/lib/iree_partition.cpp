@@ -126,6 +126,26 @@ bool isExplicitBoundary(StringRef name) {
          name.starts_with("torch.aten.new_empty_");
 }
 
+// Before (abridged driver IR, treating `to.dtype` as a potential alias):
+//   %x = func.call @segment_0(%input)              // e.g. neg, BF16 out
+//   %wide = torch.aten.to.dtype %x, %f32, %false, %false, %none
+//   %out = func.call @segment_1(%wide)             // e.g. relu, FP32 out
+//
+// After (driver):
+//   %out = func.call @segment_0(%input)
+// After (outlined @segment_0 body):
+//   %x = torch.aten.neg %input                     // BF16
+//   %wide = torch.aten.to.dtype %x, %f32, %false, %false, %none
+//   %out = torch.aten.relu %wide                   // FP32
+//   return %out
+//
+// The cast still executes: a proven numeric dtype change produces fresh
+// storage, so its schema's possible alias does not require a cut. This is
+// not a stride proof. The FX importer rewrites conversions of non-contiguous
+// inputs to `aten._to_copy`, which stays in the driver for the dense ABI.
+// Same-dtype, unknown-dtype, and layout-changing `to.dtype` ops do not qualify
+// for this exception to the usual boundary rules.
+//
 /// A real dtype change cannot return the input, unlike a same-dtype `to`.
 bool isValueDtypeConversion(Operation &op) {
   auto cast = dyn_cast<Torch::AtenToDtypeOp>(&op);
@@ -196,9 +216,26 @@ bool hasConstantViewParameters(Operation &op, const PartitionPlan &plan) {
   });
 }
 
-// Before: neg(x); driver view; add(view, bias).
-// After: one segment, if the dense view only feeds value operations in it.
-// A return, mutation, or other driver boundary leaves the view in PyTorch.
+// Before (abridged driver IR, treating every view as a boundary):
+//   %x = func.call @segment_0(%input)          // neg, [T,8]
+//   %v = torch.aten.view %x, %shape {kashi.dense_view} // [-1,2,4]
+//   %out = func.call @segment_1(%v)            // relu, [T,2,4]
+//
+// After (driver):
+//   %out = func.call @segment_0(%input)
+// After (outlined @segment_0 body):
+//   %x = torch.aten.neg %input
+//   %v = torch.aten.view %x, %shape {kashi.dense_view}
+//   %out = torch.aten.relu %v
+//   return %out
+//
+// The view isn't removed: its alias is local to the segment, and only the
+// fresh relu result crosses the ABI. `kashi.dense_view` records contiguous
+// input and output layouts from FX; `%shape` must be a constant list here.
+// Returning %v, feeding it to a mutation, or reading it past another cut
+// keeps it in the driver. This also applies to marked reshape, select, and
+// unsqueeze with constant parameters.
+//
 /// Admit views whose aliases are entirely internal to one compiled run.
 void keepInternalViews(Block &body, PartitionPlan &plan) {
   llvm::DenseSet<Operation *> readers;

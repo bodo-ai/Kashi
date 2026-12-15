@@ -28,11 +28,16 @@ _ELEMENT_TYPE_TO_DTYPE = {
 
 
 def _view_root(value):
-    """Find the storage-producing FX value beneath reconstructed views."""
+    """Find the FX value beneath operations that can preserve tensor storage."""
     while (
         isinstance(value, torch.fx.Node)
         and value.op == "call_function"
-        and value.target in (torch.ops.aten.view.default, torch.ops.aten.view.dtype)
+        and value.target
+        in (
+            torch.ops.aten.view.default,
+            torch.ops.aten.view.dtype,
+            torch.ops.aten.contiguous.default,
+        )
     ):
         value = value.args[0]
     return value
@@ -155,8 +160,19 @@ class _SegmentConverter:
             getattr(self, method)(operation)
         raise ValueError(f"{self.name}: function has no util.return")
 
+    def _tensor_import(self, op):
+        """Present dense storage before applying any Flow views or dispatches."""
+        source = self.values[op.operands[0]]
+        if self.kernel_factory is not None:
+            # Driver slices may be strided. Contiguous is a no-op on dense
+            # tensors and copies only when the import cannot alias its input.
+            source = self.graph.call_function(
+                torch.ops.aten.contiguous.default, (source,)
+            )
+        self.values[op.results[0]] = source
+
     def _alias_first_operand(self, op):
-        """Erase tensor import/export and integer-to-index representation changes."""
+        """Erase tensor export and integer-to-index representation changes."""
         self.values[op.results[0]] = self.values[op.operands[0]]
 
     def _barrier(self, op):
@@ -329,7 +345,7 @@ class _SegmentConverter:
 
 
 _CONVERTERS = {
-    "hal.tensor.import": "_alias_first_operand",
+    "hal.tensor.import": "_tensor_import",
     "hal.tensor.export": "_alias_first_operand",
     "arith.index_cast": "_alias_first_operand",
     "hal.tensor.barrier": "_barrier",

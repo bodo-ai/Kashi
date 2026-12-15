@@ -15,46 +15,31 @@ pytestmark = pytest.mark.integration
 
 
 @gpu_test_utils.cuda_gpu_required
-@pytest.mark.parametrize("mode", ["cuda", "iree"])
 def test_iree_qwen3_matches_uncompiled_generation(
-    request, tmp_path, monkeypatch, mode, vllm_device
+    request, tmp_path, monkeypatch, vllm_device
 ):
-    """Both modes preserve prefill, decode, token IDs and selected log-probabilities."""
+    """Direct CUDA preserves prefill, decode, token IDs and log-probabilities."""
     gpu_test_utils.require_gpu(vllm_device, min_free_bytes=1024**3)
 
+    from kashi import iree_cuda
     from kashi.iree_backend import compile_iree_fx
     from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
 
     qwen_model_dir = request.getfixturevalue("qwen_model_dir")
 
-    monkeypatch.setenv("KASHI_IREE_EXECUTION", mode)
+    monkeypatch.setenv("KASHI_IREE_EXECUTION", "cuda")
     compiled_graphs = []
     executions = []
 
-    if mode == "cuda":
-        from kashi import iree_cuda
+    check = iree_cuda._check
 
-        check = iree_cuda._check
+    def record_launch(lib, name, status):
+        """Record successful driver launches without replacing the launch."""
+        check(lib, name, status)
+        if name == "cuLaunchKernel":
+            executions.append(name)
 
-        def record_launch(lib, name, status):
-            """Record successful driver launches without replacing the launch."""
-            check(lib, name, status)
-            if name == "cuLaunchKernel":
-                executions.append(name)
-
-        monkeypatch.setattr(iree_cuda, "_check", record_launch)
-    else:
-        from kashi.iree_runtime import _SegmentTarget
-
-        invoke = _SegmentTarget.__call__
-
-        def record_segment(target, *args):
-            """Record successful VMFB calls while executing the real segment."""
-            result = invoke(target, *args)
-            executions.append(target.name)
-            return result
-
-        monkeypatch.setattr(_SegmentTarget, "__call__", record_segment)
+    monkeypatch.setattr(iree_cuda, "_check", record_launch)
 
     def compile_iree(gm, example_inputs):
         """Compile with IREE and require real execution on every graph invocation."""
@@ -65,7 +50,7 @@ def test_iree_qwen3_matches_uncompiled_generation(
             before = len(executions)
             outputs = result.graph(*args)
             # vLLM_SPY separately records actual request invocations after warmup.
-            assert len(executions) > before, f"no {mode} execution during graph call"
+            assert len(executions) > before, "no CUDA kernel launch during graph call"
             return outputs
 
         return run
@@ -87,7 +72,7 @@ def test_iree_qwen3_matches_uncompiled_generation(
         gpu_device=vllm_device,
     )
 
-    assert len(compiled_graphs) == 1 and compiled_graphs[0].execution_mode == mode
+    assert len(compiled_graphs) == 1 and compiled_graphs[0].execution_mode == "cuda"
     assert compiled_graphs[0].ptx_files and compiled_graphs[0].vmfb_path.is_file()
     assert {14, 2} <= set(VLLM_SPY.token_counts)
     assert_outputs_match(

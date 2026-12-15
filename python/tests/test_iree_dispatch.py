@@ -37,31 +37,33 @@ def test_stream_assumptions_preserve_offset_and_payload_roles(
       %workload = iree_tensor_ext.dispatch.workload.ordinal {payload}, 0 : index
       return
     """
-    assert _offset_constants(body, 1, 2, "test") == {0}
+    binding_args, constant_indices = {0}, {1: 0, 2: 1}
+    assert _offset_constants(body, binding_args, constant_indices, "test") == {0}
 
     invalid = body.replace(f"ordinal {payload}", f"ordinal {offset}")
     with pytest.raises(
         NotImplementedError, match="stream offset also used in computation"
     ):
-        _offset_constants(invalid, 1, 2, "test")
+        _offset_constants(invalid, binding_args, constant_indices, "test")
 
 
 @pytest.mark.parametrize(
-    ("op", "lhs", "rhs", "expected"),
+    ("op", "lhs", "rhs", "flags", "expected"),
     [
-        ("addi", 7, 0, 7),
-        ("subi", 7, 3, 4),
-        ("muli", 7, 3, 21),
-        ("divui", 7, 3, 2),
-        ("ceildivui", 7, 3, 3),
-        ("minui", 7, 3, 3),
-        ("maxui", 7, 3, 7),
+        ("addi", 7, 0, "", 7),
+        ("subi", 7, 3, "", 4),
+        ("muli", 7, 3, "", 21),
+        ("muli", 7, 3, " overflow<nsw, nuw>", 21),
+        ("divui", 7, 3, "", 2),
+        ("ceildivui", 7, 3, "", 3),
+        ("minui", 7, 3, "", 3),
+        ("maxui", 7, 3, "", 7),
     ],
 )
-def test_workgroup_grid_arithmetic(op, lhs, rhs, expected):
+def test_workgroup_grid_arithmetic(op, lhs, rhs, flags, expected):
     """Interpret IREE grid arithmetic without evaluating unrelated divisions."""
     body = f"""
-      %result = arith.{op} %lhs, %rhs : index
+      %result = arith.{op} %lhs, %rhs{flags} : index
       %one = arith.constant 1 : index
       hal.return %result, %one, %one : index, index, index
     """
@@ -173,3 +175,38 @@ def test_workgroup_grid_rejects_incomplete_count_region(body, maps, error):
     args = ["%device: !hal.device", "%size: index"]
     with pytest.raises(NotImplementedError, match=error):
         _grid(args, body, maps, [1], "test")
+
+
+@pytest.mark.parametrize(
+    ("assume", "offset", "workload"),
+    [
+        ("%2 = util.assume.int %0[<umin = 0>, <udiv = 64>] : index", "%2", "%1"),
+        (
+            """%2:3 = util.assume.int
+              %1[],
+              %0[<umin = 0>, <udiv = 64>],
+              %1<umin = 1, umax = 64>
+            : index, index, index""",
+            "%2#1",
+            "%2#2",
+        ),
+    ],
+    ids=["single-result", "grouped-results"],
+)
+def test_stream_assumptions_preserve_offset_and_workload(assume, offset, workload):
+    """Zero only the allocation offset even when IREE attaches assumptions."""
+    body = f"""
+      %0 = arith.index_castui %arg0 : i32 to index
+      %1 = arith.index_castui %arg2 : i32 to index
+      {assume}
+      %3 = iree_tensor_ext.dispatch.workload.ordinal {workload}, 0 : index
+      %4 = stream.binding.subspan %arg1[{offset}] : !stream.binding -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<?xbf16>>{{%3}}
+      return
+    """
+    binding_args, constant_indices = {1, 3}, {0: 0, 2: 1}
+    assert _offset_constants(body, binding_args, constant_indices, "entry") == {0}
+
+    # If the same constant also drives the launch workload, it cannot be zeroed.
+    shared = body.replace(f"workload.ordinal {workload}", f"workload.ordinal {offset}")
+    with pytest.raises(NotImplementedError, match="stream offset also used"):
+        _offset_constants(shared, binding_args, constant_indices, "entry")

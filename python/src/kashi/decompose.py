@@ -215,6 +215,40 @@ def _mrope(emit: _Emitter, args: list) -> dict:
     each token. Only the leading ``rotary_dim`` channels of each head rotate.
     Return replacements for the two FX tuple projections made by the importer.
     """
+    # Example (abridged normalized FX IR): Q has shape [T,16] (two 8-channel
+    # heads), K is [T,8], and %pos is [3,T]. The first 6 channels of each
+    # head rotate. The [P,6] cache stores 3 cosines then 3 sines per row.
+    #
+    # Before: the importer has already functionalized the in-place vLLM call.
+    #   %qk = kashi.mrope(%pos, %q, %k, %cache, 8, 6, 1, 1, 1, True, True)
+    #   %q_out = getitem(%qk, 0)
+    #   %k_out = getitem(%qk, 1)
+    #
+    # After: select a position axis per frequency, then gather the two factor
+    # tables once for both Q and K. For these interleaved sections, frequencies
+    # 0, 1, 2 use the time, height, and width positions, respectively.
+    #   %th = aten.where.self(%use_height, %height, %time)
+    #   %rows = aten.where.self(%use_width, %width, %th)  # [T,3]
+    #   %cos = aten.index.Tensor(%cache, [%rows, %cols_0_to_2])  # [T,3]
+    #   %sin = aten.index.Tensor(%cache, [%rows, %cols_3_to_5])  # [T,3]
+    #   %cos_b = aten.unsqueeze(%cos, -2)  # [T,1,3], broadcasts over heads
+    #   %sin_b = aten.unsqueeze(%sin, -2)
+    #   %heads = aten.view(%q, [-1, 2, 8])
+    #   %c = aten.index_select(%cos_b, -1, %pair)
+    #   %s = aten.index_select(%sin_b, -1, %pair)
+    #   %other = aten.index_select(%heads, -1, %partner)
+    #   %cross = aten.mul.Tensor(%other, %s)
+    #   %neg = aten.neg(%cross)
+    #   %signed = aten.where.self(%first, %neg, %cross)
+    #   %direct = aten.mul.Tensor(%heads, %c)
+    #   %rot = aten.add.Tensor(%direct, %signed)
+    #   %out = aten.where.self(%active, %rot, %heads)
+    #   %q_out = aten.view(%out, [-1, 16])
+    # K uses the same factors with one head. The derived NeoX indices are
+    # %pair = [0,1,2,0,1,2,2,2] and %partner = [3,4,5,0,1,2,2,2].
+    # %first negates the cross term for lanes 0–2. The last two index entries
+    # are clamped to valid reads; %active selects the unchanged input there.
+    # This produces a full-head value without concatenating rotated slices.
     positions, query, key, cache, head_size, rotary_dim, t, h, w, interleaved, neox = (
         args
     )
