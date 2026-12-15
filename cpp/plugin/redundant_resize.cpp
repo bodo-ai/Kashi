@@ -9,6 +9,7 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -40,27 +41,153 @@ bool matchesInputShape(ValueRange dims, Value input, ArrayRef<int64_t> sizes) {
          });
 }
 
-/// Prove an explicit, nonempty reshape preserves the element count.
-bool isStaticResize(ValueRange dims, ValueTensorType source,
-                    ValueTensorType target) {
-  assert(source.hasSizes() && target.hasSizes());
-  const auto sizes = target.getSizes();
-  if (source.getOptionalDtype() != target.getOptionalDtype() ||
-      dims.size() != sizes.size()) {
-    return false;
+struct ShapePattern {
+  std::optional<int64_t> dynamicAxis;
+  int64_t staticProduct;
+};
+
+/// All but one extent must be positive literals matching the declared shape.
+std::optional<ShapePattern> matchShape(ValueRange dims,
+                                       ArrayRef<int64_t> sizes) {
+  if (dims.size() != sizes.size()) {
+    return std::nullopt;
   }
-  // Do not bypass inferred dimensions, empty layouts, or a resize whose
-  // requested dimensions disagree with its result type.
-  for (auto [extent, size] : llvm::zip_equal(dims, sizes)) {
-    if (constantInt(extent) != size) {
-      return false;
+  std::optional<int64_t> axis;
+  llvm::SmallVector<int64_t> factors;
+  for (auto [i, size] : llvm::enumerate(sizes)) {
+    if (size == kUnknownSize && !axis) {
+      axis = static_cast<int64_t>(i);
+    } else if (size > 0 && constantInt(dims[i]) == size) {
+      factors.push_back(size);
+    } else {
+      return std::nullopt;
     }
   }
-  const auto targetCount = staticElementCount(sizes);
-  // Equality to a known nonzero target count also proves the source is
-  // static and nonempty.
-  return targetCount && *targetCount != 0 &&
-         staticElementCount(source.getSizes()) == targetCount;
+  auto product = staticElementCount(factors);
+  if (!product) {
+    return std::nullopt;
+  }
+  return ShapePattern{axis, *product};
+}
+
+struct SymbolicShape {
+  Value origin;
+  int64_t dynamicAxis;
+  // For [2*N, 64], extentScale is 2 and elementScale is 128 (128*N elements).
+  int64_t extentScale;
+  int64_t elementScale;
+};
+using SymbolicShapes = llvm::DenseMap<Value, SymbolicShape>;
+
+/// Only executable shape lists establish static extents at the FX boundary.
+PrimListConstructOp shapeList(Operation *op) {
+  Value list;
+  if (isResize(op) || isa<AtenNewEmptyOp, AtenNewZerosOp>(op)) {
+    list = op->getOperand(1);
+  } else if (isa<AtenEmptyMemoryFormatOp, AtenZerosOp>(op)) {
+    list = op->getOperand(0);
+  } else {
+    return {};
+  }
+  return list.getDefiningOp<PrimListConstructOp>();
+}
+
+/// A clone preserves extents, but does not validate a caller's tensor type.
+void propagateClone(AtenCloneOp clone, SymbolicShapes &shapes,
+                    const llvm::DenseSet<Value> &observed) {
+  Value source = clone.getSelf();
+  Value result = clone.getResult();
+  if (observed.contains(source) || observed.contains(result) ||
+      !hasCanonicalLayout(result) || source.getType() != result.getType()) {
+    return;
+  }
+  if (auto known = shapes.find(source); known != shapes.end()) {
+    auto fact = known->second;
+    shapes.try_emplace(result, fact);
+    return;
+  }
+  auto *producer = source.getDefiningOp();
+  if (!producer) {
+    return;
+  }
+  auto list = shapeList(producer);
+  auto type = cast<ValueTensorType>(source.getType());
+  if (!list || observed.contains(list.getResult()) ||
+      isListPotentiallyMutated(list.getResult()) || !type.hasSizes()) {
+    return;
+  }
+  auto pattern = matchShape(list->getOperands(), type.getSizes());
+  if (pattern && pattern->dynamicAxis) {
+    SymbolicShape fact{source, *pattern->dynamicAxis, 1,
+                       pattern->staticProduct};
+    shapes.try_emplace(source, fact);
+    shapes.try_emplace(result, fact);
+  }
+}
+
+/// The inferred coefficient must be exact even when the symbolic extent is
+/// zero.
+std::optional<SymbolicShape>
+symbolicResize(ValueRange dims, int64_t axis, Value input,
+               int64_t staticProduct, const SymbolicShapes &shapes,
+               const llvm::DenseSet<Value> &observed) {
+  auto fact = shapes.find(input);
+  if (fact == shapes.end() || fact->second.elementScale % staticProduct != 0) {
+    return std::nullopt;
+  }
+  const int64_t scale = fact->second.elementScale / staticProduct;
+  Value extent = dims[axis];
+  if (constantInt(extent) != -1) {
+    auto query = extent.getDefiningOp<AtenSizeIntOp>();
+    if (!query || observed.contains(query.getSelf())) {
+      return std::nullopt;
+    }
+    auto queried = shapes.find(query.getSelf());
+    if (queried == shapes.end()) {
+      return std::nullopt;
+    }
+    auto queriedType = cast<ValueTensorType>(query.getSelf().getType());
+    const auto rank = static_cast<int64_t>(queriedType.getSizes().size());
+    if (normalizeAxis(query.getDim(), rank) != queried->second.dynamicAxis ||
+        queried->second.origin != fact->second.origin ||
+        queried->second.extentScale != scale) {
+      return std::nullopt;
+    }
+  }
+  return SymbolicShape{fact->second.origin, axis, scale,
+                       fact->second.elementScale};
+}
+
+/// Record a derived extent only after proving the reshape cannot fail.
+bool proveResize(ValueRange dims, Value input, Value result,
+                 SymbolicShapes &shapes,
+                 const llvm::DenseSet<Value> &observed) {
+  auto source = cast<ValueTensorType>(input.getType());
+  auto target = cast<ValueTensorType>(result.getType());
+  auto pattern = matchShape(dims, target.getSizes());
+  if (!pattern || source.getOptionalDtype() != target.getOptionalDtype()) {
+    return false;
+  }
+  if (!pattern->dynamicAxis) {
+    return pattern->staticProduct == staticElementCount(source.getSizes());
+  }
+  auto fact = symbolicResize(dims, *pattern->dynamicAxis, input,
+                             pattern->staticProduct, shapes, observed);
+  if (!fact) {
+    return false;
+  }
+  shapes.insert_or_assign(result, *fact);
+  return true;
+}
+
+/// Rewire to the base while preserving the final op's shape operand.
+void bypassResize(Operation *op, Value input,
+                  llvm::SmallVectorImpl<Operation *> &dead) {
+  Operation *previous = input.getDefiningOp();
+  op->setOperand(0, previous->getOperand(0));
+  if (input.use_empty()) {
+    dead.push_back(previous);
+  }
 }
 
 /// Prove that slicing neither offsets nor truncates the input.
@@ -225,6 +352,7 @@ struct EliminateRedundantResize final
 
   /// Fold identities and collapse chains while keeping live intermediates.
   static void rewriteResizes(Block &body) {
+    SymbolicShapes shapes;
     const auto observed = findObservedAliases(body);
     const auto escaped = findEscapes(body);
     llvm::DenseSet<Value> canonicalResizes;
@@ -232,6 +360,10 @@ struct EliminateRedundantResize final
     for (Operation &operation :
          llvm::make_early_inc_range(body.without_terminator())) {
       Operation *op = &operation;
+      if (auto clone = dyn_cast<AtenCloneOp>(op)) {
+        propagateClone(clone, shapes, observed);
+        continue;
+      }
       auto slice = dyn_cast<AtenSliceTensorOp>(op);
       if (!slice && !isResize(op)) {
         continue;
@@ -260,7 +392,7 @@ struct EliminateRedundantResize final
       if (!inputIsResize && !hasCanonicalLayout(input)) {
         continue;
       }
-      auto shape = op->getOperand(1).getDefiningOp<PrimListConstructOp>();
+      auto shape = shapeList(op);
       if (!shape || observed.contains(shape.getResult()) ||
           isListPotentiallyMutated(shape.getResult())) {
         continue;
@@ -271,24 +403,15 @@ struct EliminateRedundantResize final
         forwardInput(op);
         continue;
       }
-      if (!isStaticResize(dims, source, target)) {
+      if (!proveResize(dims, input, result, shapes, observed)) {
         continue;
       }
       canonicalResizes.insert(result);
       if (inputIsResize) {
-        // Both resizes are valid views of a canonical, nonempty input.
-        // The direct resize has the same element count and strides and
-        // uses the final op's original shape operand.
-        Operation *previous = input.getDefiningOp();
-        op->setOperand(0, previous->getOperand(0));
-        if (input.use_empty()) {
-          dead.push_back(previous);
-        }
+        bypassResize(op, input, dead);
       }
     }
-    for (Operation *op : dead) {
-      op->erase();
-    }
+    llvm::for_each(dead, [](Operation *op) { op->erase(); });
   }
 };
 } // namespace
