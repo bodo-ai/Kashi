@@ -1,4 +1,4 @@
-"""Exercise IREE-compiled CPU segments through both execution modes."""
+"""Exercise IREE-compiled CPU segments through the native workgroup ABI."""
 
 import gc
 
@@ -22,9 +22,7 @@ def _fake_write(out, value):
     """Describe the mutation boundary without touching fake tensor storage."""
 
 
-@pytest.mark.parametrize(
-    "mode", [None, "native", "iree"], ids=["default", "native", "iree"]
-)
+@pytest.mark.parametrize("mode", [None, "native"], ids=["default", "native"])
 def test_cpu_dynamic_graph_executes_compiled_segments(tmp_path, monkeypatch, mode):
     """Dynamic CPU tensors must execute IREE code rather than the FX driver alone."""
     from kashi.iree_backend import compile_iree_fx
@@ -51,13 +49,11 @@ def test_cpu_dynamic_graph_executes_compiled_segments(tmp_path, monkeypatch, mod
     assert compilations and compilations[0].vmfb_path is not None
 
 
-@pytest.mark.parametrize("mode", ["native", "iree"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_cpu_matmul_matches_torch(tmp_path, monkeypatch, mode, dtype):
+def test_cpu_matmul_matches_torch(tmp_path, dtype):
     """A tiled CPU dispatch must compute all of a matrix product."""
     from kashi.iree_backend import compile_iree_fx
 
-    monkeypatch.setenv("KASHI_IREE_EXECUTION", mode)
     torch._dynamo.reset()
 
     def backend(gm, example_inputs):
@@ -72,12 +68,10 @@ def test_cpu_matmul_matches_torch(tmp_path, monkeypatch, mode, dtype):
     torch.testing.assert_close(actual, model(a, b))
 
 
-@pytest.mark.parametrize("mode", ["native", "iree"])
-def test_cpu_custom_op_boundary_preserves_mutation(tmp_path, monkeypatch, mode):
+def test_cpu_custom_op_boundary_preserves_mutation(tmp_path):
     """A custom CPU mutation observes the preceding compiled segment's output."""
     from kashi.iree_backend import compile_iree_fx
 
-    monkeypatch.setenv("KASHI_IREE_EXECUTION", mode)
     torch._dynamo.reset()
 
     def backend(gm, example_inputs):
@@ -95,29 +89,10 @@ def test_cpu_custom_op_boundary_preserves_mutation(tmp_path, monkeypatch, mode):
     torch.testing.assert_close(actual, -torch.relu(x))
 
 
-def test_cpu_runtime_accepts_noncontiguous_input(tmp_path, monkeypatch):
-    """The IREE bridge packs strided CPU input without changing its values."""
-    from kashi.iree_backend import compile_iree_fx
-
-    monkeypatch.setenv("KASHI_IREE_EXECUTION", "iree")
-    torch._dynamo.reset()
-
-    def backend(gm, example_inputs):
-        return compile_iree_fx(gm, output_dir=tmp_path).graph.forward
-
-    def model(x):
-        return torch.ops.aten.relu.default(x)
-
-    x = torch.linspace(-2, 2, 80).reshape(10, 8).t()
-    actual = torch.compile(model, backend=backend, fullgraph=True)(x)
-    torch.testing.assert_close(actual, model(x))
-
-
-def test_cpu_runtime_runs_aligned_slice(tmp_path, monkeypatch):
+def test_cpu_runs_aligned_slice(tmp_path):
     """A view that starts mid-allocation still runs when its address is aligned."""
     from kashi.iree_backend import compile_iree_fx
 
-    monkeypatch.setenv("KASHI_IREE_EXECUTION", "iree")
     torch._dynamo.reset()
 
     def backend(gm, example_inputs):
@@ -133,11 +108,10 @@ def test_cpu_runtime_runs_aligned_slice(tmp_path, monkeypatch):
     torch.testing.assert_close(actual, model(x))
 
 
-def test_cpu_runtime_output_survives_compilation_teardown(tmp_path, monkeypatch):
-    """Copied results remain usable after the VM and its device are released."""
+def test_cpu_output_survives_compilation_teardown(tmp_path):
+    """Results remain usable after the compiled callable is released."""
     from kashi.iree_backend import compile_iree_fx
 
-    monkeypatch.setenv("KASHI_IREE_EXECUTION", "iree")
     torch._dynamo.reset()
 
     def backend(gm, example_inputs):

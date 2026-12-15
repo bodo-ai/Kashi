@@ -181,7 +181,8 @@ custom operations and alias-sensitive PyTorch operations. The reconstructed
 graph executes on CPU, CUDA, or ROCm. The existing `kashi.backend.compile_fx`
 continues to provide the direct FX-to-MLIR-to-FX round trip.
 
-Set `KASHI_IREE_EXECUTION` before compilation to select the execution mode.
+The execution mode follows the target device. If set, `KASHI_IREE_EXECUTION`
+must match the selected mode.
 CPU graphs use LLVM CPU code for the host and require a system linker.
 
 - `cuda` (default on NVIDIA): launch individual IREE-generated PTX kernels.
@@ -189,15 +190,10 @@ CPU graphs use LLVM CPU code for the host and require a system linker.
   through HIP. PyTorch exposes ROCm devices through its `cuda` namespace.
 - `native` (default on CPU): call CPU library workgroups synchronously on the
   calling thread.
-- `iree`: execute each compiled segment through the IREE VM runtime and copy
-  fresh results into PyTorch-owned buffers. CPU uses `local-task`; on GPU this
-  mode synchronizes the calling stream and copies results device-to-device.
 
-GPU native launches run asynchronously on PyTorch's current stream and can
-participate in external graph capture. IREE runtime execution cannot support
-GPU graph capture; for vLLM, set `cudagraph_mode=CUDAGraphMode.NONE`.
-Native-mode kernel inputs must be contiguous and satisfy generated binding
-alignment requirements on all platforms.
+GPU launches run asynchronously on PyTorch's current stream and can
+participate in external graph capture. Kernel inputs must be contiguous and
+meet the generated binding alignment requirements on all platforms.
 
 For FP16 and BF16 sigmoid, the IREE backend computes in FP32 and casts back
 before consumers, matching PyTorch's intermediate precision and rounding.
@@ -216,9 +212,9 @@ artifacts for the lifetime of the compiled callable. To inspect persistent
 artifacts and the reconstructed graph, call `compile_iree_fx(gm, output_dir=...)`
 directly. `IREE_CUDA_TARGET` and `IREE_ROCM_TARGET` override automatic CUDA
 and ROCm architecture selection, respectively. Unknown execution modes,
-unsupported operations, and compiler failures raise errors; neither mode
-silently falls back to the ordinary backend. A ROCm-enabled embedded compiler
-is required: ROCm is selected automatically when `/dev/kfd` exists, or set
+unsupported operations, and compiler failures raise errors without falling
+back to the ordinary backend. A ROCm-enabled embedded compiler is required:
+ROCm is selected automatically when `/dev/kfd` exists, or set
 `KASHI_ENABLE_ROCM=1` when building without an AMD device. An SDK built with
 ROCm codegen can also compile ROCm graphs.
 Direct HIP launches use `pyelftools` to validate linked HSACO exports; it is a
@@ -236,13 +232,11 @@ To check Qwen3 inference against uncompiled vLLM on a CUDA GPU, run:
 pixi run --locked test-python -v python/tests/test_iree_qwen3_integration.py
 ```
 
-The two cases exercise direct CUDA launches (`cuda`) and IREE VMFB execution
-(`iree`). They use the same seeded, offline, one-layer dummy Qwen3 model and
-prompts as the uncompiled reference, and check that IREE executes during each
-compiled graph call, including request prefill and decode. The assertions in
-`python/tests/test_iree_qwen3_integration.py` and `assert_outputs_match` in
-`python/tests/vllm_test_utils.py` compare generated token IDs exactly and the
-selected-token log-probabilities with `rtol=1e-4`, `atol=1e-5`. Pytest reports
+The test exercises direct CUDA launches using the same seeded, offline,
+one-layer dummy Qwen3 model and prompts as the uncompiled reference. It checks
+that IREE-generated kernels launch during each compiled graph call, including
+request prefill and decode. The assertions compare generated token IDs exactly
+and selected-token log-probabilities with `rtol=1e-4`, `atol=1e-5`. Pytest reports
 pass or failure; it does not print the compared values. The vLLM tests run in
 the pytest process and share one session-selected GPU within
 `CUDA_VISIBLE_DEVICES`; vLLM receives its visible ordinal via `device_ids`.
@@ -316,10 +310,10 @@ layer. The original model repeats three Gated DeltaNet layers and one
 full-attention layer; the reduced model fits on smaller test GPUs and does not
 load pretrained weights.
 
-Qwen3.8 FP8 parity tests cover the FX round trip and IREE VMFB execution on
-supported CUDA and ROCm devices, plus direct kernel launches on CUDA. The
-ROCm VMFB test requires a ROCm-enabled embedded IREE build. The MI300X
-simulator job includes ROCm-marked integration cases in its Python coverage run.
+Qwen3.8 FP8 parity tests cover the FX round trip and direct IREE-generated
+kernel launches on supported CUDA and ROCm devices. Direct HIP requires a
+ROCm-enabled embedded IREE build. The MI300X simulator job includes ROCm-marked
+integration cases in its Python coverage run.
 
 On CPU, the test initializes attention output only when vLLM skips attention
 during its dummy profiling pass. Real prefill and decode use vLLM's normal

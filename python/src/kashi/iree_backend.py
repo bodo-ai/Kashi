@@ -66,7 +66,7 @@ class IreeCompilation:
     """An IREE-reassembled FX graph and the artifacts from its compilation.
 
     ``graph`` preserves the original graph's inputs and output pytree.
-    ``execution_mode`` identifies the native kernel or IREE segment executor.
+    ``execution_mode`` identifies the direct CPU, CUDA, or HIP kernel launcher.
     ``artifact_dir`` contains partitioned and driver MLIR and, when there are
     compiled segments, the VMFB module, compiler log, phase dumps and raw
     kernel files. ``flow_ir`` and ``vmfb_path`` are None when no segments
@@ -243,7 +243,8 @@ def compile_iree_fx(
 
     Returns:
         The executable graph and paths to the flow IR, VMFB and kernel artifacts.
-        ``KASHI_IREE_EXECUTION`` selects ``native`` (CPU), ``cuda``, ``hip``, or ``iree``.
+        If set, ``KASHI_IREE_EXECUTION`` must match the selected device: ``native``
+        (CPU), ``cuda``, or ``hip``.
 
     Raises:
         NotImplementedError: If a segment cannot be represented or rebuilt.
@@ -252,7 +253,7 @@ def compile_iree_fx(
     if cuda_target is not None and rocm_target is not None:
         raise ValueError("cuda_target and rocm_target cannot both be set")
     mode = os.environ.get("KASHI_IREE_EXECUTION")
-    if mode is not None and mode not in ("native", "cuda", "hip", "iree"):
+    if mode is not None and mode not in ("native", "cuda", "hip"):
         raise ValueError(f"Invalid KASHI_IREE_EXECUTION: {mode!r}")
     imported = _import_fx(
         gm, decompose_custom_ops=decompose_custom_ops, promote_iree_sigmoid=True
@@ -289,13 +290,8 @@ def compile_iree_fx(
         native_mode = "native"
     cpu = native_mode == "native"
     rocm = native_mode == "hip"
-    # Only the spelling was validated earlier: which modes are valid depends on
-    # the backend chosen above.
-    mode = mode or native_mode
-    if mode not in (native_mode, "iree"):
-        raise ValueError(
-            f"KASHI_IREE_EXECUTION must be {native_mode!r} or 'iree', got {mode!r}"
-        )
+    if mode is not None and mode != native_mode:
+        raise ValueError(f"KASHI_IREE_EXECUTION must be {native_mode!r}, got {mode!r}")
     if not cpu and target_error is None:
         try:
             target = (_rocm_target if rocm else _cuda_target)(
@@ -336,7 +332,9 @@ def compile_iree_fx(
     functions = _segment_functions(partitioned)
     if not functions:
         graph = rebuild_fx(driver, imported.out_spec, segment_handlers={})
-        return IreeCompilation(graph, artifact_dir, None, (), None, None, mode, None)
+        return IreeCompilation(
+            graph, artifact_dir, None, (), None, None, native_mode, None
+        )
 
     # Scalar-only segments have no tensor to reveal their device, so CPU graphs
     # need an explicit "cpu" hint.
@@ -354,34 +352,28 @@ def compile_iree_fx(
             "\n".join(f"// {path.name}\n{path.read_text()}" for path in ptx_files)
         )
 
-    if mode == native_mode:
-        if cpu:
-            from kashi.iree_cpu import create_cpu_kernel as create_kernel
-        elif rocm:
-            from kashi.iree_hip import create_hip_kernel as create_kernel
-        else:
-            from kashi.iree_cuda import create_cuda_kernel as create_kernel
-
-        def kernel_factory(executable, export):
-            """Bind a flow dispatch to its linked launch metadata."""
-            return create_kernel(executable, export, artifact_dir=artifact_dir)
-
-        handlers = flow_segment_handlers(
-            flow_ir.read_text(), device=device, kernel_factory=kernel_factory
-        )
-        handlers = _preserve_segment_results(handlers, functions)
+    if cpu:
+        from kashi.iree_cpu import create_cpu_kernel as create_kernel
+    elif rocm:
+        from kashi.iree_hip import create_hip_kernel as create_kernel
     else:
-        from kashi.iree_runtime import runtime_segment_handlers
+        from kashi.iree_cuda import create_cuda_kernel as create_kernel
 
-        handlers = runtime_segment_handlers(vmfb_path, partitioned, device=device)
+    def kernel_factory(executable, export):
+        """Bind a flow dispatch to its linked launch metadata."""
+        return create_kernel(executable, export, artifact_dir=artifact_dir)
+
+    handlers = flow_segment_handlers(
+        flow_ir.read_text(), device=device, kernel_factory=kernel_factory
+    )
+    handlers = _preserve_segment_results(handlers, functions)
     graph = rebuild_fx(driver, imported.out_spec, segment_handlers=handlers)
-    if mode == native_mode:
-        _annotate_kernel_metadata(
-            graph,
-            artifact_dir,
-            manifest,
-            kind="cpu" if cpu else "hsaco" if rocm else "ptx",
-        )
+    _annotate_kernel_metadata(
+        graph,
+        artifact_dir,
+        manifest,
+        kind="cpu" if cpu else "hsaco" if rocm else "ptx",
+    )
     return IreeCompilation(
         graph,
         artifact_dir,
@@ -389,7 +381,7 @@ def compile_iree_fx(
         ptx_files,
         kernels_ptx,
         vmfb_path,
-        mode,
+        native_mode,
         kernel_manifest,
         hsaco_files,
     )
@@ -411,9 +403,9 @@ class _IreeBackendCallable:
 def compile_iree_backend(gm: torch.fx.GraphModule, example_inputs):
     """Compile an FX graph for ``torch.compile`` or a vLLM backend setting.
 
-    ``KASHI_IREE_EXECUTION`` selects direct CPU, CUDA, or HIP kernels by
-    default, or ``iree`` for VMFB segment calls. Artifacts remain available for
-    the lifetime of the returned callable and are removed when it is released.
+    Execute IREE-generated kernels directly on CPU, CUDA, or HIP. Artifacts remain
+    available for the lifetime of the returned callable and are removed when it
+    is released.
     ``example_inputs`` is provided by Dynamo; input metadata is read from ``gm``.
     """
     workspace = tempfile.TemporaryDirectory(prefix="kashi-iree-backend-")
