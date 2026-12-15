@@ -1,22 +1,31 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
+#include <optional>
+#include <type_traits>
 
 #include "mlir/IR/Matchers.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 #include "torch-mlir/Dialect/Torch/Utils/Utils.h"
+#include "llvm/Support/MathExtras.h"
 
 namespace kashi {
 
 /// Test the literal dtype and layout operands against the cast's result type.
-inline bool isLayoutPreservingDtypeCast(mlir::torch::Torch::AtenToDtypeOp cast,
-                                        mlir::Type elementType) {
+static inline bool
+isLayoutPreservingDtypeCast(mlir::torch::Torch::AtenToDtypeOp cast,
+                            mlir::Type elementType) {
   namespace Torch = mlir::torch::Torch;
   using mlir::torch::torch_upstream::MemoryFormat;
   using mlir::torch::torch_upstream::ScalarType;
+  constexpr auto scalarTypeBits =
+      std::numeric_limits<std::underlying_type_t<ScalarType>>::digits;
+  // ScalarType is narrower than a Torch integer literal. Reject anything that
+  // could wrap onto a valid dtype before the switch checks the supported IDs.
   std::int64_t dtype;
   if (!mlir::matchPattern(cast.getDtype(), Torch::m_TorchConstantInt(&dtype)) ||
-      dtype < 0 || dtype >= static_cast<std::int64_t>(ScalarType::NumOptions)) {
+      !llvm::isUInt<scalarTypeBits>(static_cast<std::uint64_t>(dtype))) {
     return false;
   }
   auto format = cast.getMemoryFormat();
@@ -53,9 +62,11 @@ inline bool isLayoutPreservingDtypeCast(mlir::torch::Torch::AtenToDtypeOp cast,
   case ScalarType::Float8_e5m2fnuz:
   case ScalarType::Float8_e4m3fnuz:
   case ScalarType::Float8_e8m0fnu:
-  case ScalarType::Float4_e2m1fn_x2:
-    return Torch::getTypeForScalarType(elementType.getContext(), scalarType)
-               .value() == elementType;
+  case ScalarType::Float4_e2m1fn_x2: {
+    const std::optional<mlir::Type> converted =
+        Torch::getTypeForScalarType(elementType.getContext(), scalarType);
+    return converted && *converted == elementType;
+  }
   default:
     return false;
   }

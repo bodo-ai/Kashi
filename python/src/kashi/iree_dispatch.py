@@ -181,15 +181,22 @@ def _offset_constants(body, binding_count, constant_count, export):
             continue
         name, count, rhs = match.groups()
         op = rhs.split(None, 1)[0]
-        if count:
-            if op != "util.assume.int":
-                _unsupported(export, f"multi-result stream operation {op}")
-            refs = re.findall(rf"({_SSA})\s*<[^>]*>", rhs)
-            if len(refs) != int(count):
+        if op == "util.assume.int":
+            # Each result forwards its matching operand. Assumptions can be
+            # a single <...> or a bracketed list whose commas are not operands.
+            operands, separator, _ = rhs[len(op) :].partition(" : ")
+            parts = _split(operands)
+            if not separator or len(parts) != int(count or 1):
                 _unsupported(export, "util.assume.int operands")
-            for index, ref in enumerate(refs):
-                definitions[f"{name}#{index}"] = [ref]
-                expressions[f"{name}#{index}"] = ref
+            for index, operand in enumerate(parts):
+                ref = re.match(rf"({_SSA})\s*(?:<|\[)", operand)
+                if ref is None:
+                    _unsupported(export, "util.assume.int operands")
+                result = f"{name}#{index}" if count else name
+                definitions[result] = [ref[1]]
+                expressions[result] = ref[1]
+        elif count:
+            _unsupported(export, f"multi-result stream operation {op}")
         elif op == "stream.binding.subspan":
             # The resulting dispatch tensor represents the whole binding, not
             # a use of the allocator offset by the payload computation.
@@ -199,7 +206,7 @@ def _offset_constants(body, binding_count, constant_count, export):
             definitions[name] = [binding.group(1)]
         else:
             definitions[name] = re.findall(_SSA, rhs)
-        if not count:
+        if op != "util.assume.int":
             expressions[name] = rhs
         operations.append((op, rhs))
 
@@ -411,8 +418,10 @@ def _grid(count_args, body, maps, workload, export):
         if match:
             values[match.group(1)] = int(match.group(2))
             continue
+        # No-wrap flags describe valid arithmetic; they don't change its value.
         match = re.fullmatch(
-            rf"({_SSA})\s*=\s*arith\.(addi|subi|muli|divui|divsi|ceildivui|minui|maxui)\s+({_SSA})\s*,\s*({_SSA})\s*:\s*index",
+            rf"({_SSA})\s*=\s*arith\.(addi|subi|muli|divui|divsi|ceildivui|minui|maxui)\s+"
+            rf"({_SSA})\s*,\s*({_SSA})(?:\s+overflow<(?:nsw|nuw)(?:,\s*(?:nsw|nuw))?>)?\s*:\s*index",
             line,
         )
         if match:

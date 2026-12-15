@@ -271,6 +271,45 @@ TEST_CASE("Nonempty CUDA partitions require a target after partitioning") {
   REQUIRE_FALSE(fs::exists(artifacts.directory / "module.vmfb"));
 }
 
+TEST_CASE("Only proven dtype conversions stay in an IREE segment",
+          "[dtype-casts]") {
+  struct Case {
+    std::string_view dtype;
+    std::string_view format;
+    bool compiled;
+  };
+  // Large and negative IDs must not narrow to the valid int32 ID (3).
+  for (const auto &test :
+       {Case{"3", "1", true}, Case{"3", "2", false}, Case{"4", "1", false},
+        Case{"259", "1", false}, Case{"-253", "1", false}}) {
+    CAPTURE(test.dtype, test.format);
+    Artifacts artifacts;
+    const auto source = std::string(R"mlir(
+module {
+  func.func @main(%x: !torch.vtensor<[1,2,2,2],f32>) -> !torch.vtensor<[1,2,2,2],si32> {
+    %dtype = torch.constant.int )mlir") +
+                        std::string(test.dtype) + R"mlir(
+    %format = torch.constant.int )mlir" +
+                        std::string(test.format) + R"mlir(
+    %false = torch.constant.bool false
+    %before = torch.aten.relu %x : !torch.vtensor<[1,2,2,2],f32> -> !torch.vtensor<[1,2,2,2],f32>
+    %cast = torch.aten.to.dtype %before, %dtype, %false, %false, %format
+        : !torch.vtensor<[1,2,2,2],f32>, !torch.int, !torch.bool, !torch.bool, !torch.int -> !torch.vtensor<[1,2,2,2],si32>
+    %after = torch.aten.neg %cast : !torch.vtensor<[1,2,2,2],si32> -> !torch.vtensor<[1,2,2,2],si32>
+    return %after : !torch.vtensor<[1,2,2,2],si32>
+  }
+}
+)mlir";
+    kashi::compileIree(source, {artifacts.directory, IreeBackend::VMVX, {}});
+    const auto driver = artifacts.read("driver.mlir");
+    const auto partitioned = artifacts.read("partitioned.mlir");
+    CHECK((driver.find("torch.aten.to.dtype") != std::string::npos) ==
+          !test.compiled);
+    CHECK((partitioned.find("torch.aten.to.dtype") != std::string::npos) ==
+          test.compiled);
+  }
+}
+
 TEST_CASE("ROCm partitions defer target configuration until code is needed") {
   Artifacts empty;
   kashi::IreeCompileOptions options{empty.directory, IreeBackend::ROCM, {}};
