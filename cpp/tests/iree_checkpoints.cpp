@@ -246,6 +246,44 @@ TEST_CASE("VMVX checkpoints produce a Flow snapshot without CUDA artifacts") {
   REQUIRE(!artifacts.read("phases/module.executable-targets.mlir").empty());
 }
 
+TEST_CASE("Only VMVX hoists computed constants out of segments") {
+  // This mask has no runtime inputs, but unlike a splat it takes a computation
+  // to produce. A direct launch must compute it without a VM initializer.
+  constexpr auto constantMask = R"mlir(
+module {
+  func.func @main() -> !torch.vtensor<[32],i1> {
+    %size = torch.constant.int 32
+    %none = torch.constant.none
+    %no = torch.constant.bool false
+    %cpu = torch.constant.device "cpu"
+    %three = torch.constant.int 3
+    %one = torch.constant.int 1
+    %lanes = torch.aten.arange %size, %none, %none, %cpu, %no : !torch.int, !torch.none, !torch.none, !torch.Device, !torch.bool -> !torch.vtensor<[32],si64>
+    %rem = torch.aten.remainder.Scalar %lanes, %three : !torch.vtensor<[32],si64>, !torch.int -> !torch.vtensor<[32],si64>
+    %mask = torch.aten.eq.Scalar %rem, %one : !torch.vtensor<[32],si64>, !torch.int -> !torch.vtensor<[32],i1>
+    return %mask : !torch.vtensor<[32],i1>
+  }
+}
+)mlir";
+  Artifacts artifacts;
+  using Catch::Matchers::ContainsSubstring;
+  SECTION("VMVX can read the hoisted mask from a module global") {
+    kashi::compileIree(constantMask,
+                       {artifacts.directory, IreeBackend::VMVX, {}});
+    CHECK_THAT(artifacts.read("flow.mlir"),
+               ContainsSubstring("util.global.load"));
+  }
+#ifdef KASHI_TEST_CUDA_CODEGEN
+  SECTION("direct CUDA computes the mask inside the segment") {
+    kashi::compileIree(constantMask,
+                       {artifacts.directory, IreeBackend::CUDA, "sm_80"});
+    const auto flow = artifacts.read("flow.mlir");
+    CHECK_THAT(flow, ContainsSubstring("flow.dispatch"));
+    CHECK_THAT(flow, !ContainsSubstring("util.global.load"));
+  }
+#endif
+}
+
 TEST_CASE("Empty CUDA partitions skip target discovery and lowering") {
   Artifacts artifacts;
   std::optional<std::string> target;
