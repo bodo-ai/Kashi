@@ -73,6 +73,7 @@ std::optional<ShapePattern> matchShape(ValueRange dims,
 struct SymbolicShape {
   Value origin;
   int64_t dynamicAxis;
+  // For [2*N, 64], extentScale is 2 and elementScale is 128 (128*N elements).
   int64_t extentScale;
   int64_t elementScale;
 };
