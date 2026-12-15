@@ -111,6 +111,33 @@ def test_import_fx_preserves_aten_view(op, target, shape):
     assert "torch.aten.view" in str(result.module)
 
 
+def test_import_fx_rewrites_tensor_t():
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    y = graph.call_method("t", (x,))
+    graph.output(y)
+    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+    with FakeTensorMode():
+        x.meta["val"] = torch.randn(2, 3)
+        y.meta["val"] = x.meta["val"].t()
+
+    result = import_fx(gm)
+
+    assert result.module.operation.verify()
+    assert "torch.aten.t " in str(result.module)
+
+
+def test_import_fx_rejects_tensor_t_with_extra_arguments():
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    graph.output(graph.call_method("t", (x, 0)))
+    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+    with pytest.raises(NotImplementedError, match="Unsupported Tensor.t"):
+        import_fx(gm)
+
+
 @pytest.mark.parametrize(
     "op, target",
     [

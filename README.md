@@ -398,6 +398,36 @@ plugin; see `.github/workflows/mutation.yml` for the pinned Linux installation.
 Use the manually dispatched Linux workflow when the toolchain is unavailable locally.
 
 
+## Profile Qwen3.8-27B
+
+`scripts/profile_qwen38.py` runs the vLLM profiler on a single batch of randomly generated
+prompts in offline mode. It has options for running vLLM (with `torch.compile`) using inductor or one of Kashi's backends.
+It also has options for configuring batch size, input lengths, output lengths, and CUDA Graphs.
+
+For example, to run the legacy vLLM model with inductor backend on an B200 GPU (CUDA Graphs ON), use:
+
+``` shell
+python scripts/profile_qwen38.py --platform B200
+```
+
+To run vLLM in eager mode with the latest model definition (CUDA Graphs ON), use:
+
+``` shell
+python scripts/profile_qwen38.py --platform B200 --use-eager-vllm
+```
+
+To run kashi's Iree-cuda backend (CUDA Graphs ON), use:
+
+``` shell
+IREE_CUDA_TARGET=sm_89 python scripts/profile_qwen38.py --platform B200 --use-kashi
+```
+
+Setting `IREE_CUDA_TARGET` is required on Hopper or newer since IREE does not support those architectures yet.
+Profles are written to
+ `profiles/<PLATFORM>_<BACKEND>_Qwen3.8-27B-FP8_cudagraphs-<GPU_GRAPHS>_bs-<BATCH_SIZE>_in-<INPUT_LEN>_out-<OUTPUT_LEN>`.
+The profile dir contains PyTorch Dynamo and Inductor outputs, timings, and Kashi IREE artifacts.
+
+
 ## Layout
 
 - `python/src/kashi/`: Python package and future FX integration.
