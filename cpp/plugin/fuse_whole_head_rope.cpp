@@ -399,6 +399,109 @@ Value emitLane(OpBuilder &b, Location loc, const Normalization &norm,
 }
 
 /// Connect the row reduction to a whole-head epilogue IREE can fuse with it.
+//
+// This rewrite changes where normalization happens, not which channels RoPE
+// pairs. Before it, the partner gather captures a materialized normalized head
+// in tensor.extract. That read is not a linalg input with an affine indexing
+// map, so ordinary producer/consumer fusion cannot inline normalization into
+// both the current-channel and partner-channel reads. After it, the epilogue
+// normalizes both raw channels using the same explicit row-sum input. IREE can
+// then fuse the channel reduction with this whole-head epilogue; this pass does
+// not itself create a GPU dispatch or guarantee a particular launch count.
+//
+// Keep the example's IR indentation and SSA names verbatim.
+// clang-format off
+// Example (abridged Linalg IR; `...` omits maps, destinations, and scalar math).
+// T = tokens, H = heads, D = 128 channels per head, F = compact factor width.
+// #full maps (t,h,c) -> (t,h,c), #row -> (t,h), #channel -> (c).
+// %raw is [T,H,D] BF16, %gain is [D] FP32, and %sum is [T,H] FP32.
+// %partner_idx and %factor_idx are [D] i64 tables; %first and %active are
+// [D] i1 masks. Their existing values encode pairing, factor selection, the
+// sign of the cross term, and whether a channel belongs to the rotary prefix.
+// This example rounds after multiplying by gain; the matcher also supports
+// normalization rounded to BF16 before the weight multiplication.
+//
+// Before:
+//   %wide = linalg.generic ... ins(%raw : tensor<?x?x128xbf16>) {
+//     ^bb0(%x: bf16, %dst: f32):
+//       %xf = arith.extf %x : bf16 to f32
+//       linalg.yield %xf : f32
+//   } -> tensor<?x?x128xf32>
+//   %squares = linalg.generic ... ins(%wide, %wide : ...) {
+//     ... // arith.mulf: square each FP32 channel.
+//   } -> tensor<?x?x128xf32>
+//   %sum = linalg.generic ... ins(%squares : tensor<?x?x128xf32>) {
+//     ... // Sum over c, with a zero-initialized [T,H] destination.
+//   } -> tensor<?x?xf32>
+//   %inverse = linalg.generic ... ins(%sum : tensor<?x?xf32>) {
+//     ... // math.rsqrt(sum / 128.0 + epsilon).
+//   } -> tensor<?x?xf32>
+//   %norm = linalg.generic ... ins(%wide, %inverse, %gain : ...) {
+//     ... // Multiply x * inverse * gain, then arith.truncf to BF16.
+//   } -> tensor<?x?x128xbf16>
+//   %partner = linalg.generic ...
+//       ins(%partner_idx : tensor<128xi64>) outs(%head_tmp : ...) {
+//     ^bb0(%pi: i64, %dst: bf16):
+//       %t = linalg.index 0 : index
+//       %h = linalg.index 1 : index
+//       %p = arith.index_cast %pi : i64 to index
+//       %v = tensor.extract %norm[%t, %h, %p] : tensor<?x?x128xbf16>
+//       linalg.yield %v : bf16
+//   } -> tensor<?x?x128xbf16>
+//   %cos_full = linalg.generic ... ins(%factor_idx : tensor<128xi64>) {
+//     ... // Gather compact %cos[T,F] factors for each output channel.
+//   } -> tensor<?x128xf32>
+//   %sin_full = linalg.generic ... ins(%factor_idx : tensor<128xi64>) {
+//     ... // Gather compact %sin[T,F] factors with the same indices.
+//   } -> tensor<?x128xf32>
+//   %out = linalg.generic ... ins(%norm, %partner, %cos_full, %sin_full,
+//                                 %first, %active : ...) {
+//     ... // Rotate the prefix; select %norm for inactive tail channels.
+//   } -> tensor<?x?x128xbf16>
+//
+// After:
+//   %sum = linalg.generic {indexing_maps = [#full, #row],
+//       iterator_types = ["parallel", "parallel", "reduction"]}
+//       ins(%raw : tensor<?x?x128xbf16>) outs(%zero_rows : tensor<?x?xf32>) {
+//     ^bb0(%x: bf16, %acc: f32):
+//       %xf = arith.extf %x : bf16 to f32
+//       %square = arith.mulf %xf, %xf : f32
+//       %next = arith.addf %square, %acc : f32
+//       linalg.yield %next : f32
+//   } -> tensor<?x?xf32>
+//   %out = linalg.generic {indexing_maps = [#full, #channel, #row,
+//       #channel, #channel, #channel, #channel, #full],
+//       iterator_types = ["parallel", "parallel", "parallel"]}
+//       ins(%raw, %gain, %sum, %first, %partner_idx, %factor_idx, %active : ...)
+//       outs(%head_tmp : tensor<?x?x128xbf16>) {
+//     ^bb0(%x: bf16, %w: f32, %s: f32, %first_lane: i1,
+//          %pi: i64, %fi: i64, %active_lane: i1, %dst: bf16):
+//       ... // Normalize current x using rsqrt(s / 128.0 + epsilon) and w.
+//       %lane = scf.if %active_lane -> (bf16) {
+//         %t = linalg.index 0 : index
+//         %h = linalg.index 1 : index
+//         %p = arith.index_cast %pi : i64 to index
+//         %f = arith.index_cast %fi : i64 to index
+//         %px = tensor.extract %raw[%t, %h, %p] : tensor<?x?x128xbf16>
+//         %pw = tensor.extract %gain[%p] : tensor<128xf32>
+//         %cos_lane = tensor.extract %cos[%t, %f] : tensor<?x?xf32>
+//         %sin_lane = tensor.extract %sin[%t, %f] : tensor<?x?xf32>
+//         ... // Normalize px with the SAME row sum, then rotate both lanes.
+//         scf.yield %rotated : bf16
+//       } else {
+//         scf.yield %normalized_current : bf16
+//       }
+//       linalg.yield %lane : bf16
+//   } -> tensor<?x?x128xbf16>
+// clang-format on
+//
+// The tail remains normalized, not copied from raw, and it performs no partner
+// or factor-table reads. emitLane preserves the original BF16 rounding points
+// in normalization and rotary products; roundBf16 uses explicit integer RNE
+// arithmetic so later scalar promotion cannot erase those rounding boundaries.
+// Compact factor tables may also have shape [T,1,F]; their broadcast head axis
+// is indexed at zero. Raw heads may already be FP32 after a driver-side copy.
+// Obsolete full-head intermediates are erased only if they have no other users.
 Value buildEpilogue(linalg::GenericOp root, const Normalization &norm,
                     const Rotary &rope, const HeadMaps &maps) {
   OpBuilder b(root);
