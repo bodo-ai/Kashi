@@ -397,6 +397,31 @@ Mutation testing requires Clang 19 and Mull 0.36.0 with its LLVM 19 frontend
 plugin; see `.github/workflows/mutation.yml` for the pinned Linux installation.
 Use the manually dispatched Linux workflow when the toolchain is unavailable locally.
 
+
+## Profile Qwen3.8-27B
+
+`scripts/profile_qwen38.py` runs the vLLM profiler on a single batch of randomly generated
+prompts in offline mode. It has options for running vLLM (with `torch.compile`) using inductor or one of Kashi's backends.
+It also has options for configuring number of prompts, input lengths, output length, and CUDA graphs.
+
+For example, to run stock vLLM on an B200 GPU (CUDA graphs ON), use:
+
+``` shell
+python profile_qwen38.py --platform B200
+```
+
+To run kashi's Iree-cuda backend (CUDA graphs ON), use:
+
+``` shell
+IREE_CUDA_TARGET=sm_89 python profile_qwen38.py --platform B200 --use-kashi
+```
+
+Setting `IREE_CUDA_TARGET` is required on Hopper or newer since IREE does not support those architectures yet.
+Profles are written to
+ `profiles/<PLATFORM>_<BACKEND>_Qwen3.8-27B-FP8_cudagraphs-<GPU_GRAPHS>_bs-<BATCH_SIZE>_in-<INPUT_LEN>_out-<OUTPUT_LEN>`.
+The profile dir contains PyTorch Dynamo and Inductor outputs, timings, and Kashi IREE artifacts.
+
+
 ## Runpod MI300X benchmark
 
 `scripts/runpod_benchmark.py` runs the workload described in
