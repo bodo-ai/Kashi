@@ -95,6 +95,22 @@ struct FoldInverseViews final
     }
   }
 
+  // Before (Torch MLIR, with constant lists and types abbreviated):
+  //   %flat = torch.aten.view %heads, %flat_shape {kashi.dense_view}
+  //       // [-1,1024], [T,4,256] -> [T,1024]
+  //   %round_trip = torch.aten.view %flat, %head_shape {kashi.dense_view}
+  //       // [-1,4,256], [T,1024] -> [T,4,256]
+  //   %out = torch.aten.relu %round_trip
+  //
+  // After:
+  //   %out = torch.aten.relu %heads
+  //
+  // Both views are dense and infer T from the same number of elements
+  // divided by 1024 (= 4 * 256), so forwarding %heads preserves its shape
+  // and element order. Two matching `?` dimensions would not be a proof.
+  // Keep the round trip if its result escapes or an alias is observed. If
+  // %flat has other users, only remove the second view and keep %flat.
+  //
   /// Keep live intermediate views and any round trip with observable aliases.
   static void rewriteViews(Block &body) {
     const auto observed = findObservedAliases(body);

@@ -22,8 +22,21 @@ using namespace mlir::iree_compiler;
 
 // ATen marks even a no-op `to.dtype` as potentially aliasing. Fold it before
 // outlining so it does not split adjacent math into separate segments.
-// Before: %y = aten.to.dtype(%x, f32, copy=false, memory_format=None)
-// After: use %x directly if it is already f32.
+//
+// Before (Torch MLIR, types and scalar definitions abbreviated):
+//   %x = torch.aten.neg %input                    // tensor<[?,256],f32>
+//   %cast = torch.aten.to.dtype %x, %f32, %false, %false, %none
+//       // %f32 is the dtype literal 6; non_blocking=false, copy=false.
+//   %out = torch.aten.mul.Tensor %cast, %weight   // tensor<[?,256],f32>
+//
+// After:
+//   %x = torch.aten.neg %input
+//   %out = torch.aten.mul.Tensor %x, %weight
+//
+// The input and result Torch tensor types must match, the dtype operand must
+// name that same element type, and the memory format must be unspecified or
+// Preserve. In that case copy=false makes the result the input tensor itself.
+// Matching result types alone do not prove this: copy=true must allocate.
 struct FoldIdentityDtypeCasts final
     : PassWrapper<FoldIdentityDtypeCasts, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FoldIdentityDtypeCasts)
