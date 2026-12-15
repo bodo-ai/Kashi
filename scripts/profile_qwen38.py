@@ -26,10 +26,12 @@ def parse_args():
         help="Target platform/architecture, used for output directory naming.",
     )
     parser.add_argument(
-        "--disable-graphs",
-        action="store_true",
-        help="Disable GPU graphs. Otherwise, use FULL_DECODE_ONLY "
-        "for Inductor/Kashi or the native vLLM default.",
+        "--cuda-graph-mode",
+        type=str,
+        choices=["default", "decode_only", "none"],
+        default="default",
+        help="GPU graph mode: default lets vLLM choose, "
+        "decode_only uses FULL_DECODE_ONLY, and none disables GPU graphs.",
     )
     backend_group = parser.add_mutually_exclusive_group()
     backend_group.add_argument(
@@ -71,11 +73,9 @@ def main():
     else:
         backend_prefix = "vllm-inductor_"
 
-    gpu_graphs = not args.disable_graphs
-
     out = Path(
         f"profiles/{prefix}{backend_prefix}{MODEL.split('/')[-1]}"
-        f"_cudagraphs-{int(gpu_graphs)}"
+        f"_cudagraphs-{args.cuda_graph_mode}"
         f"_bs-{args.batch_size}"
         f"_in-{args.input_len}"
         f"_out-{args.output_len}"
@@ -123,19 +123,23 @@ def main():
 
         register_backend(iree_backend, name="kashi_iree")
 
+    cudagraph_mode = {
+        "default": None,
+        "decode_only": CUDAGraphMode.FULL_DECODE_ONLY,
+        "none": CUDAGraphMode.NONE,
+    }[args.cuda_graph_mode]
+
     if args.use_eager_vllm:
         compilation_config = CompilationConfig(
-            cudagraph_mode=None if gpu_graphs else CUDAGraphMode.NONE,
+            cudagraph_mode=cudagraph_mode,
         )
-        model_class_overrides = None
+        model_class_overrides = {}
 
     else:
         compilation_config = CompilationConfig(
             mode=CompilationMode.DYNAMO_TRACE_ONCE,
             backend="kashi_iree" if args.use_kashi else "inductor",
-            cudagraph_mode=(
-                CUDAGraphMode.FULL_DECODE_ONLY if gpu_graphs else CUDAGraphMode.NONE
-            ),
+            cudagraph_mode=(cudagraph_mode),
         )
 
         model_class_overrides = {

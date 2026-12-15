@@ -407,19 +407,19 @@ It also has options for configuring batch size, input lengths, output lengths, a
 For example, to run the legacy vLLM model with inductor backend on an B200 GPU (CUDA Graphs ON), use:
 
 ``` shell
-python profile_qwen38.py --platform B200
+python scripts/profile_qwen38.py --platform B200
 ```
 
 To run vLLM in eager mode with the latest model definition (CUDA Graphs ON), use:
 
 ``` shell
-python profile_qwen38.py --platform B200 --use-eager-vllm
+python scripts/profile_qwen38.py --platform B200 --use-eager-vllm
 ```
 
 To run kashi's Iree-cuda backend (CUDA Graphs ON), use:
 
 ``` shell
-IREE_CUDA_TARGET=sm_89 python profile_qwen38.py --platform B200 --use-kashi
+IREE_CUDA_TARGET=sm_89 python scripts/profile_qwen38.py --platform B200 --use-kashi
 ```
 
 Setting `IREE_CUDA_TARGET` is required on Hopper or newer since IREE does not support those architectures yet.
