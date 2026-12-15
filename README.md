@@ -402,15 +402,15 @@ Use the manually dispatched Linux workflow when the toolchain is unavailable loc
 
 `scripts/profile_qwen38.py` runs the vLLM profiler on a single batch of randomly generated
 prompts in offline mode. It has options for running vLLM (with `torch.compile`) using inductor or one of Kashi's backends.
-It also has options for configuring number of prompts, input lengths, output length, and CUDA graphs.
+It also has options for configuring batch size, input lengths, output lengths, and CUDA Graphs.
 
-For example, to run stock vLLM on an B200 GPU (CUDA graphs ON), use:
+For example, to run stock vLLM on an B200 GPU (CUDA Graphs ON), use:
 
 ``` shell
 python profile_qwen38.py --platform B200
 ```
 
-To run kashi's Iree-cuda backend (CUDA graphs ON), use:
+To run kashi's Iree-cuda backend (CUDA Graphs ON), use:
 
 ``` shell
 IREE_CUDA_TARGET=sm_89 python profile_qwen38.py --platform B200 --use-kashi
