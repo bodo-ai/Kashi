@@ -10,6 +10,8 @@ import ctypes
 import json
 import operator
 import re
+from itertools import islice
+from math import prod
 
 import torch
 
@@ -148,7 +150,7 @@ def _flow_function(flow, export):
     raise RuntimeError(f"Missing Flow export {export}")
 
 
-def _offset_constants(body, binding_count, constant_count, export):
+def _offset_constants(body, binding_args, constant_indices, export):
     """Identify stream allocation offsets that become zero for separate buffers.
 
     Stream may coalesce independent results in one allocation and pass their
@@ -182,22 +184,25 @@ def _offset_constants(body, binding_count, constant_count, export):
         name, count, rhs = match.groups()
         op = rhs.split(None, 1)[0]
         if op == "util.assume.int":
-            # Each result forwards its matching operand. Assumptions can be
-            # a single <...> or a bracketed list whose commas are not operands.
-            operands, separator, _ = rhs[len(op) :].partition(" : ")
-            parts = _split(operands)
-            if not separator or len(parts) != int(count or 1):
+            # Each result is its corresponding input unchanged. The printer
+            # attaches either <facts> or [<facts>, ...] to that input, so
+            # split only at top-level commas to preserve result ordinals.
+            operands, separator, _ = rhs[len(op) :].partition(":")
+            refs = [
+                re.fullmatch(rf"({_SSA})\s*(?:<[^>]*>|\[[^\]]*\])", operand)
+                for operand in _split(operands)
+            ]
+            if not separator or len(refs) != int(count or 1) or not all(refs):
                 _unsupported(export, "util.assume.int operands")
-            for index, operand in enumerate(parts):
-                ref = re.match(rf"({_SSA})\s*(?:<|\[)", operand)
-                if ref is None:
-                    _unsupported(export, "util.assume.int operands")
+            for index, ref in enumerate(refs):
                 result = f"{name}#{index}" if count else name
-                definitions[result] = [ref[1]]
-                expressions[result] = ref[1]
-        elif count:
+                source = ref.group(1)
+                definitions[result] = [source]
+                expressions[result] = source
+            continue
+        if count:
             _unsupported(export, f"multi-result stream operation {op}")
-        elif op == "stream.binding.subspan":
+        if op == "stream.binding.subspan":
             # The resulting dispatch tensor represents the whole binding, not
             # a use of the allocator offset by the payload computation.
             binding = re.match(r"stream\.binding\.subspan\s+(%arg\d+)\[", rhs)
@@ -206,8 +211,7 @@ def _offset_constants(body, binding_count, constant_count, export):
             definitions[name] = [binding.group(1)]
         else:
             definitions[name] = re.findall(_SSA, rhs)
-        if op != "util.assume.int":
-            expressions[name] = rhs
+        expressions[name] = rhs
         operations.append((op, rhs))
 
     def deps(name, seen=None):
@@ -261,7 +265,7 @@ def _offset_constants(body, binding_count, constant_count, export):
         rf"stream\.binding\.subspan\s+(%arg\d+)\[({_SSA})\]", body
     ):
         binding = int(match.group(1)[4:])
-        if binding >= binding_count:
+        if binding not in binding_args:
             _unsupported(export, f"binding ordinal {binding}")
         if zero_value(match.group(2)) != 0:
             _unsupported(export, "nonzero fixed stream binding offset")
@@ -277,7 +281,6 @@ def _offset_constants(body, binding_count, constant_count, export):
         "arith.index_cast",
         "arith.index_castui",
         "arith.trunci",
-        "util.assume.int",
         "stream.binding.subspan",
     }
     used = set()
@@ -291,9 +294,9 @@ def _offset_constants(body, binding_count, constant_count, export):
                 used.update(deps(ref))
     if offsets & used:
         _unsupported(export, "stream offset also used in computation")
-    if any(n < binding_count or n >= binding_count + constant_count for n in offsets):
+    if not offsets <= constant_indices.keys():
         _unsupported(export, "non-constant stream binding offset")
-    return {n - binding_count for n in offsets}
+    return {constant_indices[n] for n in offsets}
 
 
 def _scalar_type(arg, export):
@@ -540,13 +543,18 @@ def _metadata(directory, executable, export, *, image_loader, backend):
     target = _executable(targets, "hal", executable)
     flow_args, _ = _function(flow, _flow_function(flow, export))
     stream_args, stream_body = _function(stream, stable)
-    binding_count = sum("!stream.binding" in arg for arg in stream_args)
-    if any("!stream.binding" not in arg for arg in stream_args[:binding_count]) or any(
-        not re.fullmatch(r"%[^:]+:\s*i32", arg) for arg in stream_args[binding_count:]
-    ):
-        _unsupported(export, "stream function parameter order or constant type")
-    constant_count = len(stream_args) - binding_count
-    offsets = _offset_constants(stream_body, binding_count, constant_count, export)
+    # HAL assigns buffer bindings and packed constants separate ordinal spaces.
+    # Stream may list the constants first (or interleave them with bindings).
+    binding_args, constant_indices = {}, {}
+    for index, arg in enumerate(stream_args):
+        if re.match(r"%[^:]+:\s*!stream\.binding\b", arg):
+            binding_args[index] = arg
+        elif re.fullmatch(r"%[^:]+:\s*i32", arg):
+            constant_indices[index] = len(constant_indices)
+        else:
+            _unsupported(export, f"stream function parameter type: {arg}")
+    binding_count, constant_count = len(binding_args), len(constant_indices)
+    offsets = _offset_constants(stream_body, binding_args, constant_indices, export)
 
     match = re.search(
         rf"\bhal\.executable\.export\s+(?:public|private)\s+@{re.escape(stable)}\b.*?\bcount\s*\(",
@@ -596,7 +604,7 @@ def _metadata(directory, executable, export, *, image_loader, backend):
         image_path,
         target,
         stable,
-        stream_args,
+        list(binding_args.values()),
         binding_count,
         constant_count,
         export,
@@ -631,6 +639,18 @@ def _pack_scalar(value, kind, export):
         _unsupported(export, f"{kind} scalar outside {bits}-bit range")
     number &= (1 << bits) - 1
     return [number & 0xFFFFFFFF, number >> 32] if bits == 64 else [number]
+
+
+def _empty_aligned(shape, dtype, device, alignment):
+    """Allocate a dense result with room for extra alignment if needed."""
+    if alignment <= 64 or not (count := prod(shape)):
+        return torch.empty(shape, dtype=dtype, device=device)
+    # PyTorch's normal allocator need not match alignment inferred from an
+    # IREE suballocation. Slice into one padded allocation rather than copy.
+    itemsize = dtype.itemsize
+    storage = torch.empty(count + alignment // itemsize - 1, dtype=dtype, device=device)
+    start = (-storage.data_ptr() % alignment) // itemsize
+    return storage.narrow(0, start, count).view(shape)
 
 
 def _create_kernel(executable, export, metadata, launch, backend, module):
@@ -699,6 +719,7 @@ def _create_kernel(executable, export, metadata, launch, backend, module):
             contextlib.nullcontext() if backend == "cpu" else torch.cuda.device(device)
         )
         with device_context:
+            output_alignments = islice(aligns, len(inputs), None)
             for shape, dtype, tied in zip(result_shapes, result_dtypes, tied_operands):
                 shape = tuple(operator.index(dim) for dim in shape)
                 if any(dim < 0 for dim in shape):
@@ -706,7 +727,10 @@ def _create_kernel(executable, export, metadata, launch, backend, module):
                         f"IREE {device_label} export {export}: negative output shape {shape}"
                     )
                 if tied == -1:
-                    out = torch.empty(shape, dtype=dtype, device=device)
+                    # Check for malformed result/binding counts below before
+                    # launching, even if an extra result has no alignment entry.
+                    alignment = next(output_alignments, 1)
+                    out = _empty_aligned(shape, dtype, device, alignment)
                     new_outputs.append(out)
                 else:
                     if (

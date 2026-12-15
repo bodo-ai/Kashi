@@ -186,7 +186,8 @@ parameters can stay in a segment when their results are only read inside it.
 Views that escape to the caller, feed a mutation, or cross a segment boundary
 still run in PyTorch to preserve aliases.
 
-Set `KASHI_IREE_EXECUTION` before compilation to select the execution mode.
+The execution mode follows the target device. If set, `KASHI_IREE_EXECUTION`
+must match the selected mode.
 CPU graphs use LLVM CPU code for the host and require a system linker.
 
 - `cuda` (default on NVIDIA): launch individual IREE-generated PTX kernels.
@@ -194,15 +195,10 @@ CPU graphs use LLVM CPU code for the host and require a system linker.
   through HIP. PyTorch exposes ROCm devices through its `cuda` namespace.
 - `native` (default on CPU): call CPU library workgroups synchronously on the
   calling thread.
-- `iree`: execute each compiled segment through the IREE VM runtime and copy
-  fresh results into PyTorch-owned buffers. CPU uses `local-task`; on GPU this
-  mode synchronizes the calling stream and copies results device-to-device.
 
-GPU native launches run asynchronously on PyTorch's current stream and can
-participate in external graph capture. IREE runtime execution cannot support
-GPU graph capture; for vLLM, set `cudagraph_mode=CUDAGraphMode.NONE`.
-Native-mode kernel inputs must be contiguous and satisfy generated binding
-alignment requirements on all platforms.
+GPU launches run asynchronously on PyTorch's current stream and can
+participate in external graph capture. Kernel inputs must be contiguous and
+meet the generated binding alignment requirements on all platforms.
 
 For FP16 and BF16 sigmoid, the IREE backend computes in FP32 and casts back
 before consumers, matching PyTorch's intermediate precision and rounding.
@@ -221,9 +217,9 @@ artifacts for the lifetime of the compiled callable. To inspect persistent
 artifacts and the reconstructed graph, call `compile_iree_fx(gm, output_dir=...)`
 directly. `IREE_CUDA_TARGET` and `IREE_ROCM_TARGET` override automatic CUDA
 and ROCm architecture selection, respectively. Unknown execution modes,
-unsupported operations, and compiler failures raise errors; neither mode
-silently falls back to the ordinary backend. A ROCm-enabled embedded compiler
-is required: ROCm is selected automatically when `/dev/kfd` exists, or set
+unsupported operations, and compiler failures raise errors without falling
+back to the ordinary backend. A ROCm-enabled embedded compiler is required:
+ROCm is selected automatically when `/dev/kfd` exists, or set
 `KASHI_ENABLE_ROCM=1` when building without an AMD device. An SDK built with
 ROCm codegen can also compile ROCm graphs.
 Direct HIP launches use `pyelftools` to validate linked HSACO exports; it is a
@@ -241,13 +237,11 @@ To check Qwen3 inference against uncompiled vLLM on a CUDA GPU, run:
 pixi run --locked test-python -v python/tests/test_iree_qwen3_integration.py
 ```
 
-The two cases exercise direct CUDA launches (`cuda`) and IREE VMFB execution
-(`iree`). They use the same seeded, offline, one-layer dummy Qwen3 model and
-prompts as the uncompiled reference, and check that IREE executes during each
-compiled graph call, including request prefill and decode. The assertions in
-`python/tests/test_iree_qwen3_integration.py` and `assert_outputs_match` in
-`python/tests/vllm_test_utils.py` compare generated token IDs exactly and the
-selected-token log-probabilities with `rtol=1e-4`, `atol=1e-5`. Pytest reports
+The test exercises direct CUDA launches using the same seeded, offline,
+one-layer dummy Qwen3 model and prompts as the uncompiled reference. It checks
+that IREE-generated kernels launch during each compiled graph call, including
+request prefill and decode. The assertions compare generated token IDs exactly
+and selected-token log-probabilities with `rtol=1e-4`, `atol=1e-5`. Pytest reports
 pass or failure; it does not print the compared values. The vLLM tests run in
 the pytest process and share one session-selected GPU within
 `CUDA_VISIBLE_DEVICES`; vLLM receives its visible ordinal via `device_ids`.
@@ -321,10 +315,10 @@ layer. The original model repeats three Gated DeltaNet layers and one
 full-attention layer; the reduced model fits on smaller test GPUs and does not
 load pretrained weights.
 
-Qwen3.8 FP8 parity tests cover the FX round trip and IREE VMFB execution on
-supported CUDA and ROCm devices, plus direct kernel launches on CUDA. The
-ROCm VMFB test requires a ROCm-enabled embedded IREE build. The MI300X
-simulator job includes ROCm-marked integration cases in its Python coverage run.
+Qwen3.8 FP8 parity tests cover the FX round trip and direct IREE-generated
+kernel launches on supported CUDA and ROCm devices. Direct HIP requires a
+ROCm-enabled embedded IREE build. The MI300X simulator job includes ROCm-marked
+integration cases in its Python coverage run.
 
 On CPU, the test initializes attention output only when vLLM skips attention
 during its dummy profiling pass. Real prefill and decode use vLLM's normal
@@ -402,51 +396,36 @@ Mutation testing requires Clang 19 and Mull 0.36.0 with its LLVM 19 frontend
 plugin; see `.github/workflows/mutation.yml` for the pinned Linux installation.
 Use the manually dispatched Linux workflow when the toolchain is unavailable locally.
 
-## Runpod MI300X benchmark
 
-`scripts/runpod_benchmark.py` runs the workload described in
-[`specs/runpod-mi300x-vllm-benchmark.md`](specs/runpod-mi300x-vllm-benchmark.md).
-It uses Python 3.10 or newer and does not require a local GPU or Docker.
-It creates billable Pods; neither the deadline nor the cost estimate is a
-hard spending cap. Consider a dedicated prepaid account with auto-pay disabled
-and limited credits. The optional `HF_TOKEN` is sent in the Pod environment,
-which is visible to users with account or API access.
+## Profile Qwen3.8-27B
 
-```sh
-export RUNPOD_API_KEY=...
-python scripts/runpod_benchmark.py run --output-dir ./results
-python scripts/runpod_benchmark.py run --profile --output-dir ./results
+`scripts/profile_qwen38.py` runs the vLLM profiler on a single batch of randomly generated
+prompts in offline mode. It has options for running vLLM (with `torch.compile`) using inductor or one of Kashi's backends.
+It also has options for configuring batch size, input lengths, output lengths, and CUDA Graphs.
+
+For example, to run the legacy vLLM model with inductor backend on an B200 GPU (CUDA Graphs ON), use:
+
+``` shell
+python scripts/profile_qwen38.py --platform B200
 ```
 
+To run vLLM in eager mode with the latest model definition (CUDA Graphs ON), use:
 
-To wait for availability locally, add `--wait-for-capacity MINUTES` to
-`run`. The wait is bounded and occurs before Pod creation;
-the benchmark's own deadline starts afterward. The catalog does not reserve
-capacity, so placement can still fail. No Runpod queued deployment is created.
-
-The command defaults to MI300X, then MI350X when the first
-is unavailable. Override the order with, for example:
-
-```sh
-python scripts/runpod_benchmark.py run --gpu 'AMD Instinct MI350 OAM' 'AMD Instinct MI300X OAM'
+``` shell
+python scripts/profile_qwen38.py --platform B200 --use-eager-vllm
 ```
 
-Selection uses a catalog snapshot and does not reserve a GPU. A rejected or
-ambiguous create is not retried on another GPU. Prices may differ by GPU.
+To run kashi's Iree-cuda backend (CUDA Graphs ON), use:
 
-On interruption or host loss, run `python scripts/runpod_benchmark.py recover`
-before another paid run. The controller also reconciles its durable local
-journal automatically at startup. If cleanup cannot be confirmed, inspect
-and terminate the exact Pod in the [Runpod console](https://www.runpod.io/console/pods).
-After independently verifying termination, clear an unresolved entry with
-`python scripts/runpod_benchmark.py attest RUN_ID --name EXACT_POD_NAME`.
-The watchdog cannot stop a Pod whose container never starts or whose API is
-unreachable; such a Pod may continue billing until manually terminated.
+``` shell
+IREE_CUDA_TARGET=sm_89 python scripts/profile_qwen38.py --platform B200 --use-kashi
+```
 
-The output directory contains a `.tar.gz` artifact and a JSON cleanup sidecar.
-Inspect the manifest and benchmark JSON with `tar -xzf FILE.tar.gz` and a JSON
-viewer. Open compressed profiling traces directly in [Perfetto](https://ui.perfetto.dev/).
-Files marked `partial` are diagnostics, not successful benchmark results.
+Setting `IREE_CUDA_TARGET` is required on Hopper or newer since IREE does not support those architectures yet.
+Profles are written to
+ `profiles/<PLATFORM>_<BACKEND>_Qwen3.8-27B-FP8_cudagraphs-<GPU_GRAPHS>_bs-<BATCH_SIZE>_in-<INPUT_LEN>_out-<OUTPUT_LEN>`.
+The profile dir contains PyTorch Dynamo and Inductor outputs, timings, and Kashi IREE artifacts.
+
 
 ## Layout
 

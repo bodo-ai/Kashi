@@ -578,6 +578,11 @@ def _rewrite(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
                 dims = list(dims[0])
             _replace(graph, node, torch.ops.aten.permute.default, (source, dims), {})
             return
+        if target == "t":
+            if len(node.args) != 1 or node.kwargs:
+                raise NotImplementedError(f"Unsupported Tensor.t: {node.format_node()}")
+            _replace(graph, node, torch.ops.aten.t.default, node.args, {})
+            return
         if target == "contiguous":
             if (
                 len(node.args) != 1

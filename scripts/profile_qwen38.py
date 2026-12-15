@@ -1,0 +1,202 @@
+"""
+Profile vLLM in offline mode on a single batch of prompts using settings comparable to compiler tests.
+
+Profiles are written to:
+    profiles/<PLATFORM>_<BACKEND>_<MODEL>_cudagraphs-<CUDA_GRAPH_MODE>_bs-<BATCH_SIZE>_in-<INPUT_LEN>_out-<OUTPUT_LEN>
+
+Example usage:
+    python profile_qwen38.py --platform MI350x --use-kashi
+"""
+
+import argparse
+import os
+import random
+from pathlib import Path
+
+MODEL = "Qwen/Qwen3.8-27B-FP8"
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+
+    parser.add_argument(
+        "--platform",
+        type=str,
+        default=None,
+        help="Target platform/architecture, used for output directory naming.",
+    )
+    parser.add_argument(
+        "--cuda-graph-mode",
+        type=str,
+        choices=["default", "decode_only", "none"],
+        default="default",
+        help="GPU graph mode: default lets vLLM choose, "
+        "decode_only uses FULL_DECODE_ONLY, and none disables GPU graphs.",
+    )
+    backend_group = parser.add_mutually_exclusive_group()
+    backend_group.add_argument(
+        "--use-kashi",
+        action="store_true",
+        help="Use the Kashi IREE backend instead of Inductor.",
+    )
+    backend_group.add_argument(
+        "--use-eager-vllm",
+        action="store_true",
+        help="Use vLLM's native model implementation with breakable CUDA graphs.",
+    )
+    parser.add_argument(
+        "--iree-backend",
+        type=str,
+        default=None,
+        help="IREE execution mode. Defaults to KASHI_IREE_EXECUTION "
+        "if set, otherwise lets Kashi select its default.",
+    )
+    parser.add_argument("--batch-size", type=int, default=2)
+    parser.add_argument("--input-len", type=int, default=128)
+    parser.add_argument("--output-len", type=int, default=32)
+    parser.add_argument("--warmup-iters", type=int, default=5)
+
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+
+    prefix = f"{args.platform}_" if args.platform else ""
+    if args.use_kashi:
+        iree_backend_str = (
+            args.iree_backend or os.environ.get("KASHI_IREE_EXECUTION") or "default"
+        )
+        backend_prefix = f"kashi-iree-backend-{iree_backend_str}_"
+    elif args.use_eager_vllm:
+        backend_prefix = "vllm-eager_"
+    else:
+        backend_prefix = "vllm-inductor_"
+
+    out = Path(
+        f"profiles/{prefix}{backend_prefix}{MODEL.split('/')[-1]}"
+        f"_cudagraphs-{args.cuda_graph_mode}"
+        f"_bs-{args.batch_size}"
+        f"_in-{args.input_len}"
+        f"_out-{args.output_len}"
+    ).resolve()
+
+    out.mkdir(parents=True, exist_ok=True)
+
+    # These environment variables must be set before importing torch/vllm.
+    os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] = "1" if args.use_eager_vllm else "0"
+    os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+
+    # Compiler traces and cache configuration.
+    os.environ["TORCH_TRACE"] = str(out / "torch_trace")
+    os.environ["VLLM_DISABLE_COMPILE_CACHE"] = "1"
+    os.environ["TORCHINDUCTOR_FORCE_DISABLE_CACHES"] = "1"
+
+    # Track relationships between FX nodes and generated kernels.
+    os.environ["INDUCTOR_PROVENANCE"] = "1"
+    os.environ["TORCHINDUCTOR_UNIQUE_KERNEL_NAMES"] = "1"
+    os.environ["TORCHINDUCTOR_PROVENANCE_PROFILER_MARKERS"] = "1"
+
+    # Configure Kashi IREE execution mode.
+    if args.use_kashi and args.iree_backend is not None:
+        os.environ["KASHI_IREE_EXECUTION"] = args.iree_backend
+
+    from vllm import LLM, SamplingParams
+    from vllm.config.compilation import (
+        CompilationConfig,
+        CompilationMode,
+        CUDAGraphMode,
+    )
+
+    if args.use_kashi:
+        from torch._dynamo import register_backend
+
+        def iree_backend(gm, example_inputs):
+            from kashi.iree_backend import compile_iree_fx
+
+            result = compile_iree_fx(
+                gm,
+                output_dir=out / "iree_artifacts",
+            )
+
+            return result.graph.forward
+
+        register_backend(iree_backend, name="kashi_iree")
+
+    cudagraph_mode = {
+        "default": None,
+        "decode_only": CUDAGraphMode.FULL_DECODE_ONLY,
+        "none": CUDAGraphMode.NONE,
+    }[args.cuda_graph_mode]
+
+    if args.use_eager_vllm:
+        compilation_config = CompilationConfig(
+            cudagraph_mode=cudagraph_mode,
+        )
+        model_class_overrides = {}
+
+    else:
+        compilation_config = CompilationConfig(
+            mode=CompilationMode.DYNAMO_TRACE_ONCE,
+            backend="kashi_iree" if args.use_kashi else "inductor",
+            cudagraph_mode=cudagraph_mode,
+        )
+
+        model_class_overrides = {
+            "Qwen3_5ForConditionalGeneration": (
+                "vllm.model_executor.models.qwen3_5:Qwen3_5ForConditionalGeneration"
+            ),
+        }
+
+    llm = LLM(
+        model=MODEL,
+        skip_tokenizer_init=True,
+        language_model_only=True,
+        tensor_parallel_size=1,
+        enable_prefix_caching=False,
+        compilation_config=compilation_config,
+        model_class_overrides=model_class_overrides,
+        profiler_config={
+            "profiler": "torch",
+            "torch_profiler_dir": str(out / "profile"),
+            "torch_profiler_use_gzip": True,
+            "torch_profiler_dump_cuda_time_total": False,
+        },
+        max_model_len=4096,
+        max_num_seqs=args.batch_size,
+    )
+
+    rng = random.Random(0)
+    prompts = [
+        {"prompt_token_ids": [rng.randint(1000, 10000) for _ in range(args.input_len)]}
+        for _ in range(args.batch_size)
+    ]
+
+    sampling_params = SamplingParams(
+        temperature=0.0,
+        max_tokens=args.output_len,
+        ignore_eos=True,
+        detokenize=False,
+    )
+
+    def generate():
+        return llm.generate(
+            prompts,
+            sampling_params,
+            use_tqdm=False,
+        )
+
+    # Warmup
+    for _ in range(args.warmup_iters):
+        generate()
+
+    # Profile single batch
+    llm.start_profile()
+    try:
+        generate()
+    finally:
+        llm.stop_profile()
+
+
+if __name__ == "__main__":
+    main()
