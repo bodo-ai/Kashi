@@ -26,10 +26,10 @@ def parse_args():
         help="Target platform/architecture, used for output directory naming.",
     )
     parser.add_argument(
-        "--gpu-graphs",
+        "--disable-graphs",
         action="store_true",
-        help="Enable GPU graphs i.e. `cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY` (disabled by default). "
-        "--gpu-graphs matches vLLM defaults, while omitting it matches what is currently supported by the Iree/Kashi backend.",
+        help="Disable GPU graphs i.e. `CUDAGraphMode.NONE`. "
+        "When not set, `CUDAGraphMode.FULL_DECODE_ONLY` is used, which is the default.",
     )
     parser.add_argument(
         "--use-kashi",
@@ -62,10 +62,11 @@ def main():
     backend_prefix = (
         f"kashi-iree-backend-{iree_backend_str}_" if args.use_kashi else "vllm_"
     )
+    gpu_graphs = not args.disable_graphs
 
     out = Path(
         f"profiles/{prefix}{backend_prefix}{MODEL.split('/')[-1]}"
-        f"_cudagraphs-{int(args.gpu_graphs)}"
+        f"_cudagraphs-{int(gpu_graphs)}"
         f"_bs-{args.batch_size}"
         f"_in-{args.input_len}"
         f"_out-{args.output_len}"
@@ -117,7 +118,7 @@ def main():
         mode=CompilationMode.DYNAMO_TRACE_ONCE,
         backend="kashi_iree" if args.use_kashi else "inductor",
         cudagraph_mode=(
-            CUDAGraphMode.FULL_DECODE_ONLY if args.gpu_graphs else CUDAGraphMode.NONE
+            CUDAGraphMode.FULL_DECODE_ONLY if gpu_graphs else CUDAGraphMode.NONE
         ),
     )
 
