@@ -139,7 +139,7 @@ def main():
         compilation_config = CompilationConfig(
             mode=CompilationMode.DYNAMO_TRACE_ONCE,
             backend="kashi_iree" if args.use_kashi else "inductor",
-            cudagraph_mode=(cudagraph_mode),
+            cudagraph_mode=cudagraph_mode,
         )
 
         model_class_overrides = {
