@@ -12,7 +12,7 @@ cd Kashi
 pixi install --locked
 ```
 
-Pixi automatically selects the appropriate environment for the host platform, with support for Linux (CPU, NVIDIA CUDA, and AMD ROCm).
+Pixi automatically selects the appropriate environment for the host platform, with support for Linux (CPU, NVIDIA CUDA, and AMD ROCm) and macOS on Apple silicon (CPU).
 
 Verify the installation:
 
