@@ -24,6 +24,28 @@ builds the native test binary itself; PantheonSim is a separate optional build.
 
 Build a wheel with `pixi run python -m build --wheel`. Standard Python build tools also work without Pixi when the required compiler and build tools are available.
 
+
+To enable clangd in VS Code for C/C++ development, symlink `compile_commands.json` in `build` directory if it doesn't exist.
+For example:
+
+```sh
+ln -sfn build/scikit/cp314-cp314-macosx_15_0_arm64-iree-5332c68/compile_commands.json build/compile_commands.json
+```
+
+Also, add these settings to `.vscode/settings.json`:
+
+```
+{
+  "C_Cpp.intelliSenseEngine": "disabled",
+  "clangd.path": "${workspaceFolder}/.pixi/envs/default/bin/clangd",
+  "clangd.arguments": [
+    "--query-driver=${workspaceFolder}/.pixi/envs/default/bin/clang*",
+    "--background-index",
+    "--header-insertion=never"
+  ]
+}
+```
+
 ### IREE compiler SDK
 
 CMake uses the published IREE SDKs, including LLVM CPU codegen, by default on
