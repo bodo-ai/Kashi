@@ -392,7 +392,8 @@ checkpointPasses(Phase phase, IreeBackend backend,
     return StringLiteral("kashi-verify-segments");
   case Phase::GlobalOptimization:
     if (backend == IreeBackend::ROCM) {
-      return StringLiteral("kashi-fuse-whole-head-rope");
+      return StringLiteral(
+          "kashi-fuse-whole-head-rope,kashi-fuse-sibling-pointwise");
     }
     break;
   case Phase::Flow:

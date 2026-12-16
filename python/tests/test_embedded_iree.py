@@ -1,6 +1,7 @@
 """Exercise the private compiler without a compiler executable or CUDA device."""
 
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -149,6 +150,13 @@ def test_rocm_fuses_packed_rms_norm_and_rope(tmp_path, kind):
     # Every remaining kernel either gathers position factors or fuses a head's
     # reduction with rotary partner/factor reads.
     assert all("tensor.extract" in kernel for kernel in kernels)
+    if kind != "ordinary":
+        # Both compact factors must be emitted together, rather than writing
+        # position indices for a second gather dispatch to consume.
+        lookups = [kernel for kernel in kernels if '"reduction"' not in kernel]
+        assert len(lookups) == 1
+        assert lookups[0].count("tensor.extract") == 2
+        assert not re.search(r"writeonly:tensor<[^>]*i64>", lookups[0])
     assert list(tmp_path.glob("kernel_*.hsaco"))
 
 
