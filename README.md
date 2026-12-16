@@ -2,7 +2,7 @@
 
 **Exploring how AI and compiler techniques can be combined to optimize AI inference.**
 
-Kashi is an experimental compiler project exploring the combination of traditional compiler transformations, hardware-aware optimization, and agentic AI. Kashi is built on [PyTorch](https://pytorch.org/), [MLIR](https://mlir.llvm.org/), and [IREE](https://iree.dev/), with an initial focus on optimizing LLM inference within [vLLM](https://github.com/vllm-project/vllm).
+Kashi is an experimental compiler project exploring the combination of agentic AI and advanced compiler optimizations. Kashi is built on [PyTorch](https://pytorch.org/), [MLIR](https://mlir.llvm.org/), and [IREE](https://iree.dev/), with an initial focus on optimizing LLM inference within [vLLM](https://github.com/vllm-project/vllm).
 
 A central goal is to enable AI to make optimization decisions within a compiler infrastructure that preserves program correctness.
 
