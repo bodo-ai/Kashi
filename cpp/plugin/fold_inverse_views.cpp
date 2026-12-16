@@ -1,3 +1,9 @@
+// Remove flatten/unflatten pairs before graph partitioning separates tensor
+// arithmetic into compiled functions. A view changes a tensor's shape and index
+// mapping while sharing its element storage; equal element values alone are not
+// enough to remove one. The proofs below also protect runtime dimensions,
+// element order, and any observable tensor identity or metadata.
+
 #include "fold_inverse_views.h"
 #include "torch_ir_utils.h"
 
@@ -20,9 +26,21 @@ using kashi::torch_ir::findEscapes;
 using kashi::torch_ir::findObservedAliases;
 using kashi::torch_ir::getStraightLineBody;
 
-/// Prove each explicit extent and count the static factors. If a dimension
-/// is inferred, require it to be the only dynamic axis and every other
-/// extent to be positive, so inference is unambiguous even for zero elements.
+/// Return the product of the explicitly specified dimensions, or no proof if
+/// the shape is outside the supported pattern. Read the actual shape list, not
+/// just the result type: lists are mutable, so their construction operands are
+/// not reliable if another operation can change the list before the view uses
+/// it.
+///
+/// Every explicit dimension must be a positive integer literal matching the
+/// type. At most one dimension may be unknown in the type, and its list entry
+/// must be -1: Torch infers that dimension by dividing the tensor's element
+/// count by the product returned here. A positive divisor makes zero elements
+/// infer a unique extent of zero. Allowing an explicit zero alongside -1 would
+/// instead require ambiguous division by zero. Reject multiple inferred
+/// dimensions, unsupported dimension expressions, and products that overflow
+/// int64_t rather than using a wrapped product as evidence that two shapes
+/// agree.
 std::optional<int64_t> getViewShapeFactor(Value shape, ArrayRef<int64_t> sizes,
                                           bool hasDynamicExtent) {
   auto list = shape.getDefiningOp<PrimListConstructOp>();
@@ -47,9 +65,21 @@ std::optional<int64_t> getViewShapeFactor(Value shape, ArrayRef<int64_t> sizes,
                                       : std::nullopt;
 }
 
-/// Match a dense view round trip (for example [T,H,D] -> [T,H*D] -> [T,H,D]).
-/// Equal positive static factors prove that both -1s infer the same extent;
-/// matching dynamic tensor types alone would not prove this.
+/// Match two views that restore the original shape and linear element order.
+/// For example, [rows,groups,elements] -> [rows,groups*elements] ->
+/// [rows,groups,elements] merges and then splits adjacent dimensions without
+/// permuting elements. Equal positive products of the explicit dimensions prove
+/// that any -1 in each shape list infers the same runtime extent. Two identical
+/// types containing '?' only say the extents are unknown, not that they are
+/// equal.
+///
+/// The importer attaches kashi.dense_view only when both the input and result
+/// are contiguous: the last index varies fastest through storage, followed by
+/// the preceding indices (row-major order). Requiring this proof on both views
+/// rules out a different storage traversal, but does not by itself prove shape
+/// equality or make aliases safe to remove. The caller and observed-value
+/// checks separately protect tensor identity, mutations, and escaping result
+/// metadata.
 AtenViewOp findInverseView(AtenViewOp outer, ValueTensorType intermediate,
                            ValueTensorType result,
                            const llvm::DenseSet<Value> &observed) {
@@ -86,7 +116,10 @@ struct FoldInverseViews final
     return "Fold proven nonescaping dense Torch view round trips";
   }
 
-  /// Fold inverse views before they can split otherwise compilable runs.
+  /// Remove proven round trips before partitioning can leave the views between
+  /// otherwise compilable runs of arithmetic. Analyze only straight-line
+  /// bodies; the shared alias and escape proofs do not follow branches or
+  /// nested regions.
   void runOnOperation() override {
     for (auto function : getOperation().getOps<func::FuncOp>()) {
       if (auto *body = getStraightLineBody(function)) {
@@ -95,23 +128,37 @@ struct FoldInverseViews final
     }
   }
 
-  // Before (Torch MLIR, with constant lists and types abbreviated):
-  //   %flat = torch.aten.view %heads, %flat_shape {kashi.dense_view}
-  //       // [-1,1024], [T,4,256] -> [T,1024]
-  //   %round_trip = torch.aten.view %flat, %head_shape {kashi.dense_view}
-  //       // [-1,4,256], [T,1024] -> [T,4,256]
-  //   %out = torch.aten.relu %round_trip
-  //
-  // After:
-  //   %out = torch.aten.relu %heads
-  //
-  // Both views are dense and infer T from the same number of elements
-  // divided by 1024 (= 4 * 256), so forwarding %heads preserves its shape
-  // and element order. Two matching `?` dimensions would not be a proof.
-  // Keep the round trip if its result escapes or an alias is observed. If
-  // %flat has other users, only remove the second view and keep %flat.
-  //
-  /// Keep live intermediate views and any round trip with observable aliases.
+  /// Replace an unobservable view round trip with its original tensor,
+  /// preserving an intermediate view if other operations still use it.
+  ///
+  /// Before (Torch IR; constant lists and tensor types abbreviated):
+  /// \code
+  ///   %flat = torch.aten.view %heads, %flat_shape {kashi.dense_view}
+  ///       // shape [-1,1024]; [T,4,256] -> [T,1024]
+  ///   %round_trip = torch.aten.view %flat, %head_shape {kashi.dense_view}
+  ///       // shape [-1,4,256]; [T,1024] -> [T,4,256]
+  ///   %out = torch.aten.relu %round_trip
+  ///
+  /// After (if %flat has no other users):
+  ///   %out = torch.aten.relu %heads
+  /// \endcode
+  ///
+  /// T is the number of tokens (input sequence items) processed, H the number
+  /// of independent attention groups ("heads"), and D the number of features in
+  /// each head; here H=4 and D=256. Each token has 4 consecutive groups of 256
+  /// elements. Flattening joins those groups into a row of 1024 elements;
+  /// unflattening splits the same row back into the same groups. Both -1
+  /// entries infer T as the element count divided by 1024, even when T is zero.
+  /// Matching '?' type dimensions without this arithmetic would not establish a
+  /// round trip.
+  ///
+  /// Aliases are handles that may refer to the same tensor object or share its
+  /// element storage. Keep the final view if its identity or a mutation through
+  /// an alias is observable, or if it can reach a return: a returned view can
+  /// have independent shape and strides (storage steps per index) even when
+  /// their elements are shared.
+  /// Mutable or observed shape lists also prevent the proof. If %flat has other
+  /// users, redirect only %round_trip's users and leave %flat in place.
   static void rewriteViews(Block &body) {
     const auto observed = findObservedAliases(body);
     const auto escaped = findEscapes(body);
@@ -135,8 +182,10 @@ struct FoldInverseViews final
         continue;
       }
       if (auto inner = findInverseView(outer, intermediate, target, observed)) {
-        // The original value dominates the final view even if the pair spans
-        // a driver boundary. The alias checks rule out observable changes.
+        // The original tensor is defined before both views, so it is already
+        // available at every replaced use. Rewiring does not move computations
+        // across intervening runtime operations; the alias checks protect any
+        // observable identity or mutation effects of those operations.
         result.replaceAllUsesWith(inner->getOperand(0));
         outer.erase();
         if (input.use_empty()) {

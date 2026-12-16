@@ -316,7 +316,10 @@ TEST_CASE("Only proven dtype conversions stay in an IREE segment",
     std::string_view format;
     bool compiled;
   };
-  // Large and negative IDs must not narrow to the valid int32 ID (3).
+  // The result is si32: dtype ID 3 agrees, while ID 4 requests int64. Format 1
+  // preserves layout; format 2 requests channels-last layout, so it must stay
+  // in the driver. The large/negative IDs would both become 3 if narrowed to
+  // eight bits; reject them before any enum conversion can disguise the ID.
   for (const auto &test :
        {Case{"3", "1", true}, Case{"3", "2", false}, Case{"4", "1", false},
         Case{"259", "1", false}, Case{"-253", "1", false}}) {

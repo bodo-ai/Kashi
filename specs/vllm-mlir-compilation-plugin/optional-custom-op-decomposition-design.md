@@ -25,7 +25,7 @@ used to be one `_C.rms_norm`".
   | `_C.rms_norm` | `(result!, input, weight?, epsilon)` | `aten.rms_norm(input, [input.shape[-1]], weight, epsilon)` |
   | `_C.fused_add_rms_norm` | `(input!, residual!, weight?, epsilon)` | `residual' = input + residual`; `input' = aten.rms_norm(residual', ...)` |
   | `_C.rotary_embedding` | `(positions, query!, key!?, head_size, cos_sin_cache, is_neox, rope_dim_offset=0, inverse=False)` | ATen gather/chunk/mul/add/cat (NeoX-style rotation) |
-  | `vllm.mrope` | `(positions, query!, key!, cos_sin_cache, head_size, rotary_dim, section_t, section_h, section_w, interleaved, is_neox_style)` | Shared time/height/width cache lookup and partial rotation of Q and K; the unrotated tail is preserved |
+  | `vllm.mrope` | `(positions, query!, key!, cos_sin_cache, head_size, rotary_dim, section_t, section_h, section_w, interleaved, is_neox_style)` | Shared time/height/width factor lookup, then pairwise position-dependent rotation of query and key components; components beyond `rotary_dim` remain unchanged |
   | `_C.silu_and_mul` | `(result!, input)` | `silu(input[..., :d]) * input[..., d:]` |
 
 - Tag every op from a decomposition with its origin, so the tag survives
@@ -35,8 +35,22 @@ used to be one `_C.rms_norm`".
 `kashi.silu_and_mul(input, size)` and replaces its result. Its tag still names
 `_C.silu_and_mul`. See [Functional Attention](functional-attention.md#rocm-qwen38-ops).
 Likewise, the `vllm.mrope` rule matches the two results of the already-functional
-`kashi.mrope`. It does not change which in-place calls the importer can safely
-functionalize.
+`kashi.mrope`: a call returning query and key values instead of overwriting its
+arguments. This does not broaden which argument writes are safe to remove;
+the importer still rejects cases where another tensor sharing that storage
+could observe a changed write.
+
+MRoPE (multimodal rotary position encoding) encodes token locations by rotating
+pairs of vector components. A token can represent text or an image/video
+location. Attention compares query vectors with key vectors; each vector is
+divided into independently used groups called heads. The `positions` tensor
+has shape `[3,T]`, with time, height, and width coordinates for `T` tokens.
+Each head has `head_size` components, of which the first `rotary_dim` rotate.
+The three section sizes assign component pairs to position axes, either in
+consecutive sections or interleaved. Query and key share the selected cosine
+and sine factors, but may contain different numbers of heads. See the
+[`_mrope` implementation](../../python/src/kashi/decompose.py) for the indexing
+equations, before/after graph example, and original vLLM source reference.
 
 ## Non-goals
 

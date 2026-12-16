@@ -347,7 +347,13 @@ struct PartitionResult {
   bool empty;
 };
 
-/// Select passes that need the original Torch IR before outlining.
+/// Return the pass pipeline that must run before splitting the original graph.
+/// Inverse shape views and same-dtype casts can be identities even though their
+/// operators may share storage and would otherwise force driver boundaries.
+/// Resolve those identities while their producers and consumers are still in
+/// one graph; after outlining, separate segment functions would hide those
+/// relationships and unnecessary calls would already have been introduced.
+/// Actual dtype changes are not identities and remain for partition planning.
 StringLiteral prePartitionPasses() {
   return "kashi-fold-inverse-views,kashi-eliminate-redundant-resize,"
          "kashi-fold-identity-dtype-casts";

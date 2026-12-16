@@ -160,7 +160,13 @@ def test_cuda_kernel_rejects_malformed_compilation_artifacts(
 
 @cuda_gpu_required
 def test_direct_ptx_uses_independent_output_offset_and_current_stream(tmp_path):
-    """An offset inserted by stream allocation must not shift a new output buffer."""
+    """Do not shift a separately allocated output by IREE's old buffer offset.
+
+    The Stream IR below wraps both offset and element count in util.assume.int,
+    which adds compiler promises without changing those values. Multiple
+    alignment promises on the offset must not make it interchangeable with
+    the count, which still determines the output shape and GPU launch size.
+    """
     phases = tmp_path / "phases"
     phases.mkdir()
     (tmp_path / "kernel_manifest.json").write_text(

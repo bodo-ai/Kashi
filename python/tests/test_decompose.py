@@ -170,7 +170,14 @@ def test_rotary_embedding_neox():
 def test_mrope_rotates_heads_with_distinct_axis_positions(
     is_neox, interleaved, axes, head_size
 ):
-    """Both results use the selected axis per pair and preserve any tail bits."""
+    """Use each pair's selected position axis and preserve unrotated components.
+
+    Each input row is one token; query has two independent vector groups
+    (heads), while key has one. The three position rows deliberately disagree,
+    so choosing the wrong time/height/width coordinate changes the answer.
+    NeoX pairs opposite halves of the rotated prefix; GPT-J pairs neighbors.
+    The odd partial-head case also detects invalid reads past the rotated part.
+    """
     from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 
     rotary_dim = 8
@@ -193,8 +200,9 @@ def test_mrope_rotates_heads_with_distinct_axis_positions(
         k[1, -1] = torch.nan
     gm = _decompose(program, positions[:, :2], q[:2], k[:2], cache)
 
-    # Run at a different token count than the traced inputs. Distinct axes
-    # and frequencies detect selecting the right position for the wrong pair.
+    # Execute three tokens after tracing two, so no reshape can accidentally
+    # bake in the trace's token count. Distinct axes and per-pair factors also
+    # detect choosing the right position coordinate for the wrong channel pair.
     before, actual_q, actual_k = gm(positions, q, k, cache)
     freq = torch.arange(rotary_dim // 2)
     rows = positions[axes].T

@@ -261,7 +261,11 @@ struct EliminateRedundantResize final
     return "Eliminate proven redundant Torch reshape, view and slice ops";
   }
 
-  /// Analyze straight-line functions without nested regions.
+  /// Analyze only functions accepted by the shared straight-line-body check.
+  /// The shared mutation/identity and returned-metadata scans do not follow
+  /// branch joins or nested loop/conditional bodies. Skip such functions rather
+  /// than remove a view whose aliases might be observed in an unexamined
+  /// region.
   void runOnOperation() override {
     for (auto function : getOperation().getOps<func::FuncOp>()) {
       if (auto *body = getStraightLineBody(function)) {
