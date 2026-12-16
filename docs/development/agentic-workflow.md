@@ -57,6 +57,14 @@ omp install git:github.com/obra/superpowers
 
 Restart OMP and open `/extensions`. Its Skills view should list Superpowers skills such as `brainstorming`. Follow the workflow it enforces: use brainstorming to establish intent, approve a checked-in design before implementation, then produce an implementation plan.
 
+### Repository documentation pass
+
+The repository includes the team skill [`documenting-code-changes`](../../.agents/skills/documenting-code-changes/SKILL.md). Its project-local `.agents/skills/<name>/SKILL.md` layout is discovered by OMP and Copilot CLI; no personal installation or changes to the upstream Superpowers plugin are needed. The skill becomes available to teammates when these repository changes are committed and pulled.
+
+`AGENTS.md` requires this separate pass after implementation and before final verification and completion. Only skill metadata and the short trigger are persistent context; the detailed commenting standards are loaded on demand for the pass, not imported into every prompt. The pass reviews the changed code, updates its comments and directly affected documentation, and includes before/after IR for compiler transformations.
+
+After pulling a newly added skill, start a new OMP session; in an existing Copilot CLI session, use `/skills reload`. In OMP, `/skill:documenting-code-changes` explicitly invokes the pass. In either tool, an explicit request to use `documenting-code-changes` also selects it. These are agent workflow instructions, not a Git hook or a CI-enforced documentation check.
+
 ## 3. Install and initialize Roborev
 
 ### Linux or macOS
