@@ -144,6 +144,11 @@ def test_rocm_fuses_packed_rms_norm_and_rope(tmp_path, kind):
         if '"reduction"' in k and "tensor.extract" in k and "math.rsqrt" in k
     ]
     assert len(fused) == 2
+    # Constant channel indices/masks must be scalarized into their consumers,
+    # not exported by Q for K or emitted as standalone GPU setup dispatches.
+    # Every remaining kernel either gathers position factors or fuses a head's
+    # reduction with rotary partner/factor reads.
+    assert all("tensor.extract" in kernel for kernel in kernels)
     assert list(tmp_path.glob("kernel_*.hsaco"))
 
 

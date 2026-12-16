@@ -1,6 +1,7 @@
 #include "../lib/iree_dtype_cast.h"
 #include "fold_inverse_views.h"
 #include "fuse_whole_head_rope.h"
+#include "localize_index_generators.h"
 #include "redundant_resize.h"
 
 #include "iree/compiler/Dialect/Flow/IR/FlowOps.h"
@@ -251,6 +252,7 @@ struct KashiSession : PluginSession<KashiSession> {
     registerPass(kashi::createRedundantResizePass);
     PassRegistration<FoldIdentityDtypeCasts>();
     registerPass(kashi::createSinkRotaryNormalizationPass);
+    registerPass(kashi::createLocalizeIndexGeneratorsPass);
     registerPass(kashi::createFuseWholeHeadRopePass);
     PassRegistration<ProbeTorch>();
     PassRegistration<ProbeFlow>();

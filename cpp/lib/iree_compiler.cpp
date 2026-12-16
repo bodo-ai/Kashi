@@ -351,7 +351,8 @@ struct PartitionResult {
 StringLiteral prePartitionPasses(IreeBackend backend) {
   if (backend == IreeBackend::ROCM) {
     return "kashi-fold-inverse-views,kashi-eliminate-redundant-resize,"
-           "kashi-fold-identity-dtype-casts,kashi-sink-rotary-normalization";
+           "kashi-fold-identity-dtype-casts,kashi-sink-rotary-normalization,"
+           "kashi-localize-index-generators";
   }
   return "kashi-fold-inverse-views,kashi-eliminate-redundant-resize,"
          "kashi-fold-identity-dtype-casts";
