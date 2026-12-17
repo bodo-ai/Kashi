@@ -8,9 +8,19 @@ class Pass;
 }
 
 namespace kashi {
-/// Delay pure Torch normalization to its rotary consumer before outlining.
+/// Construct an owning module pass that delays normalization to rotary reads.
+/// Run on imported Torch IR before Kashi partitions it into compiled functions.
+/// Move only chains whose storage aliases and existing users permit delaying
+/// execution; preserve all arithmetic and rounding. This pass is independent
+/// of the target device and leaves unmatched chains unchanged.
 std::unique_ptr<mlir::Pass> createSinkRotaryNormalizationPass();
-/// Inline whole-head rotary arithmetic into the RMSNorm reduction epilogue.
+/// Construct an owning module pass exposing whole-head normalization/rotation.
+/// Run after IREE GlobalOptimization, before it creates kernel dispatches.
+/// Match [tokens, heads, channels] bfloat16 results: tokens are input items,
+/// heads are independent vectors, and channels their numeric components.
+/// Recompute normalized rotary partners from raw values and shared row sums,
+/// preserving intermediate rounding. This portable rewrite enables, but does
+/// not guarantee, dispatch fusion and leaves unmatched dataflow unchanged.
 std::unique_ptr<mlir::Pass> createFuseWholeHeadRopePass();
 } // namespace kashi
 

@@ -21,23 +21,8 @@ namespace {
 using namespace mlir;
 using namespace mlir::iree_compiler;
 
-// ATen marks even a no-op `to.dtype` as potentially aliasing. Fold it before
-// outlining so it does not split adjacent math into separate segments.
-//
-// Before (Torch MLIR, types and scalar definitions abbreviated):
-//   %x = torch.aten.neg %input                    // tensor<[?,256],f32>
-//   %cast = torch.aten.to.dtype %x, %f32, %false, %false, %none
-//       // %f32 is the dtype literal 6; non_blocking=false, copy=false.
-//   %out = torch.aten.mul.Tensor %cast, %weight   // tensor<[?,256],f32>
-//
-// After:
-//   %x = torch.aten.neg %input
-//   %out = torch.aten.mul.Tensor %x, %weight
-//
-// The input and result Torch tensor types must match, the dtype operand must
-// name that same element type, and the memory format must be unspecified or
-// Preserve. In that case copy=false makes the result the input tensor itself.
-// Matching result types alone do not prove this: copy=true must allocate.
+// Fold data-type (dtype) conversions only when they return the input object,
+// preserving both its elements and all identity/storage-sharing behavior.
 struct FoldIdentityDtypeCasts final
     : PassWrapper<FoldIdentityDtypeCasts, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FoldIdentityDtypeCasts)
@@ -50,7 +35,40 @@ struct FoldIdentityDtypeCasts final
   StringRef getDescription() const override {
     return "Fold Torch dtype casts that return their input";
   }
-  /// Replace only casts that provably return the same tensor object.
+  /// Remove proven identity casts before graph partitioning, which groups
+  /// arithmetic into separately compiled functions. ATen's operation schema
+  /// must describe to.dtype as potentially aliasing because its options
+  /// determine whether it returns the input or allocates storage. Leaving even
+  /// an identity cast in place can therefore split adjacent arithmetic into
+  /// separate groups; removing it after partitioning would not rejoin the
+  /// resulting functions.
+  ///
+  /// Before (Torch IR; types, scalar definitions and default operands
+  /// abbreviated):
+  /// \code
+  ///   %x = torch.aten.neg %input                    // tensor<[?,256],f32>
+  ///   %cast = torch.aten.to.dtype %x, %f32, %false, %false, %none
+  ///       // dtype literal 6 (f32), non_blocking=false, copy=false, no format.
+  ///   %out = torch.aten.mul.Tensor %cast, %weight   // tensor<[?,256],f32>
+  ///
+  /// After:
+  ///   %x = torch.aten.neg %input
+  ///   %out = torch.aten.mul.Tensor %x, %weight
+  /// \endcode
+  ///
+  /// Here '?' is an unknown runtime row count, each row has 256 elements, and
+  /// f32 means 32-bit floating-point elements. Require identical input/result
+  /// Torch tensor types with a known element type, a recognized literal dtype
+  /// naming that same element type, and literal copy=false. The memory format
+  /// must be absent or literal Preserve, meaning keep the existing storage
+  /// ordering rather than request a new layout. Unknown dtype, copy, or format
+  /// operands do not establish an identity, even if result types match.
+  ///
+  /// copy=true must remain because allocation creates a distinct tensor whose
+  /// identity and response to later mutations differ. A layout request may also
+  /// require reordered storage. In the accepted case no new object or storage
+  /// is created at all, so forwarding remains safe even for returned tensors,
+  /// identity tests, and mutations; no unobserved-alias assumption is needed.
   void runOnOperation() override {
     namespace Torch = torch::Torch;
     getOperation().walk([](Torch::AtenToDtypeOp cast) {

@@ -123,7 +123,14 @@ def test_mutating_boundary_keeps_wiring_and_source_allocation_device(tmp_path):
 def test_dtype_cast_placement(
     tmp_path, dtype, output_dtype, copy, memory_format, non_blocking, placement
 ):
-    """Keep neighboring math together only for casts with proven semantics."""
+    """Distinguish removable casts, real numeric conversions, and driver work.
+
+    Here dtype IDs 6 and 3 mean float32 and int32. A proven same-type no-copy
+    cast can disappear; a real conversion stays inside the compiled segment.
+    An explicit same-type copy, a requested storage reordering, or an unknown
+    dtype must not be mistaken for either case. All cases retain the intended
+    relationship between the surrounding relu and neg operations.
+    """
     input_type = "!torch.vtensor<[1,2,2,2],f32>"
     output_type = f"!torch.vtensor<[1,2,2,2],{output_dtype}>"
     dtype_arg = ", %dtype: !torch.int" if dtype is None else ""
@@ -278,7 +285,13 @@ module {
 
 @pytest.mark.parametrize("kind", ["inverse", "escaping", "wrong_extent", "unproven"])
 def test_inverse_views_across_driver_boundary(tmp_path, kind):
-    """Only a proven, nonescaping round trip forwards the original rank-3 value."""
+    """Bypass flatten/unflatten only when it restores the original indexing.
+
+    Both views must infer the same unknown first dimension from the element
+    count; matching '?' types alone is not proof. Keep unproven layouts and
+    returned views whose separate tensor metadata the caller can observe.
+    Removing a valid pair must not remove the intervening opaque driver call.
+    """
     tensor = "!torch.vtensor<[?,2,4],f32>"
     flat = "!torch.vtensor<[?,8],f32>"
     batch = "%one" if kind == "wrong_extent" else "%infer"
@@ -315,7 +328,12 @@ module {{
 
 
 def test_dense_view_with_runtime_shape_stays_in_driver(tmp_path):
-    """Layout proof does not make an arbitrary runtime shape list lowerable."""
+    """Contiguous storage does not make an arbitrary runtime shape compilable.
+
+    The layout marker says how data occupies memory, not which dimensions a
+    caller will request. This lowering needs constant shape parameters, so the
+    driver must retain a view whose shape list is a function argument.
+    """
     source = _parse("""
 module {
   func.func @main(%x: !torch.vtensor<[4],f32>, %shape: !torch.list<int>) -> !torch.vtensor<[?,?],f32> {

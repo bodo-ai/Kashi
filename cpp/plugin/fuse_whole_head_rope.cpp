@@ -17,7 +17,9 @@ namespace {
 using namespace mlir;
 using Iterator = utils::IteratorType;
 
-/// Rebuilt scalar instructions use default rounding and no fast-math flags.
+/// Reject arithmetic properties that would be lost when rebuilding scalars.
+/// Fast-math flags permit changed floating-point behavior, and an explicit
+/// rounding mode may differ from the default used by the replacement.
 bool hasDefaultFloatSemantics(Operation *op) {
   if (auto fast = dyn_cast<arith::ArithFastMathInterface>(op)) {
     auto flags = fast.getFastMathFlagsAttr();
@@ -82,16 +84,16 @@ std::optional<APFloat> floatConstant(Value value) {
   return std::nullopt;
 }
 
-/// One output lane gathers the last dimension of a source tensor using the
-/// corresponding lane of a rank-one index tensor. All other axes are identity.
+/// Each output channel (numeric component) selects the source's last axis
+/// using its entry in a rank-one index tensor. Other axes retain their indices.
 struct Gather {
   Value source;
   Value indices;
 };
 
-/// Recognize index_select after Torch lowering, including the expanded
-/// [tokens, 1, factors] broadcast form. Do not assume what the index table
-/// says.
+/// Recognize index_select after Torch lowering, including coefficient tables
+/// with shape [tokens, 1, factors]. The size-one axis shares factors across
+/// heads. Preserve the index tensor instead of assuming its runtime values.
 Gather matchGather(Value value) {
   auto op = value.getDefiningOp<linalg::GenericOp>();
   auto type = dyn_cast<RankedTensorType>(value.getType());
@@ -134,6 +136,14 @@ Gather matchGather(Value value) {
   return {extract.getTensor(), op.getInputs()[0]};
 }
 
+/// A matched root-mean-square normalization for [tokens, heads, channels].
+/// A token is one input item; each head is an independently normalized vector,
+/// and a channel is one numeric component of that vector. FP32 arithmetic
+/// multiplies raw by rsqrt(mean(raw * raw) + epsilon), then by a learned gain.
+/// rsqrt denotes the reciprocal square root. epsilon is the stabilizing scalar
+/// added before that square root; the rewrite preserves its original value.
+/// addOne means the gain is (weight + 1); roundBeforeWeight records whether
+/// the source rounds to bfloat16 (BF16) before that multiplication, not after.
 struct Normalization {
   Value raw;
   Value weight;
@@ -149,7 +159,7 @@ struct HeadMaps {
   AffineMap row;
 };
 
-/// Verify that the row sum reduces squares of the tensor used by the epilogue.
+/// Verify that the row sum squares the same head used by channel normalization.
 bool isSumOfSquares(linalg::GenericOp sum, Value wide, const HeadMaps &maps) {
   if (!sum || sum.getNumDpsInputs() != 1 || sum.getNumDpsInits() != 1 ||
       sum.getIndexingMapsArray() != ArrayRef<AffineMap>{maps.full, maps.row} ||
@@ -181,7 +191,7 @@ bool isSumOfSquares(linalg::GenericOp sum, Value wide, const HeadMaps &maps) {
   return square && inputs(square)[0] == wide && inputs(square)[1] == wide;
 }
 
-/// Recognize the FP32-to-BF16 rounding boundary on either side of the scale.
+/// Recognize FP32-to-BF16 rounding before or after gain multiplication.
 arith::TruncFOp matchNormCast(Value value, AffineMap full) {
   auto trunc = elementwise<arith::TruncFOp>(value, {full, full});
   return trunc && trunc.getIn().getType().isF32() && trunc.getType().isBF16()
@@ -189,8 +199,11 @@ arith::TruncFOp matchNormCast(Value value, AffineMap full) {
              : arith::TruncFOp{};
 }
 
-/// Find the scalar RMSNorm recipe behind a BF16 head. Q has a BF16 source;
-/// packed K can already be FP32 because the Torch driver handled its strides.
+/// Recover normalization operands and its original BF16 rounding placement.
+/// The sum, reciprocal square root, and scaling must use the same head and
+/// default floating-point semantics; combining unrelated reductions would
+/// silently normalize with another vector's statistics. Return no match if
+/// the recipe differs. raw may be BF16 or already FP32 after a driver copy.
 std::optional<Normalization> matchNormalization(Value head,
                                                 const HeadMaps &maps) {
   auto *context = head.getContext();
@@ -258,9 +271,15 @@ std::optional<Normalization> matchNormalization(Value head,
   return Normalization{wide, weight, *eps, addOne, !afterWeight};
 }
 
-/// Round to BF16 precision while retaining FP32 scalar representation. IREE
-/// may drop a BF16 truncf/extf pair during scalar promotion. The integer RNE
-/// bias uses the retained bit's parity for halfway cases and preserves NaNs.
+/// Round an FP32 scalar to BF16 precision but return its value as FP32.
+/// BF16 keeps the upper 16 bits of the FP32 representation. Simply emitting
+/// truncf followed by extf is insufficient: IREE's scalar promotion can make
+/// both types FP32 and erase the rounding, changing later products and sums.
+/// Add 0x7fff plus the last retained bit, then clear the low 16 bits. The extra
+/// bit makes exact halfway cases round to an even retained value (RNE:
+/// round to nearest, ties to even). Select NaNs unchanged so the integer bias
+/// cannot turn a NaN into infinity. This is portable arithmetic, not a GPU
+/// instruction choice, and creates no intermediate BF16 tensor in memory.
 Value roundBf16(OpBuilder &b, Location loc, Value value) {
   auto i32 = b.getI32Type();
   Value bits = arith::BitcastOp::create(b, loc, i32, value);
@@ -287,8 +306,10 @@ Value asF32(OpBuilder &b, Location loc, Value value) {
                                arith::FastMathFlagsAttr{});
 }
 
-/// Build the FP32 sum over channels for each token/head pair. Both rotary
-/// lanes use this one sum rather than reading a materialized normalized head.
+/// Reduce [T,H,D] raw heads to one FP32 sum of squares per [T,H] vector.
+/// T counts tokens, H independent heads, and D channels within each head.
+/// The current channel and its rotary partner belong to the same vector, so
+/// both reuse this sum instead of reducing twice or storing normalized heads.
 Value buildRowSums(OpBuilder &b, Location loc, const Normalization &norm,
                    const HeadMaps &maps, ArrayRef<int64_t> shape) {
   auto f32 = b.getF32Type();
@@ -319,6 +340,11 @@ Value buildRowSums(OpBuilder &b, Location loc, const Normalization &norm,
       .getResult(0);
 }
 
+/// Reuse the source rotation's lookups rather than infer a pairing convention.
+/// partner selects the other channel of a pair; cos and sin select its rotary
+/// coefficients. first chooses the negative cross term. active is an optional
+/// channel mask: when absent every channel rotates; otherwise false channels
+/// retain their normalized value. A lane here is a channel, not a GPU thread.
 struct Rotary {
   Gather partner;
   Gather cos;
@@ -334,8 +360,11 @@ struct NormConstants {
   Value one;
 };
 
-/// Emit one channel's normalized result and rotate only when it is in the
-/// rotary prefix. The tail never needs the partner or the factor tables.
+/// Emit one channel's normalization and optional position-dependent rotation.
+/// args supplies raw value, weight, shared row sum, sign selector, partner
+/// index, factor index, and optionally the active-channel mask, in that order.
+/// The inactive tail must still be normalized but must not read a partner or
+/// factor: those indices need not be valid outside the original rotary part.
 Value emitLane(OpBuilder &b, Location loc, const Normalization &norm,
                const Rotary &rope, ValueRange args,
                const NormConstants &constants) {
@@ -398,26 +427,42 @@ Value emitLane(OpBuilder &b, Location loc, const Normalization &norm,
   return select.getResult(0);
 }
 
-/// Connect the row reduction to a whole-head epilogue IREE can fuse with it.
+/// Replace normalization followed by rotary reads with a whole-head epilogue.
 //
-// This rewrite changes where normalization happens, not which channels RoPE
-// pairs. Before it, the partner gather captures a materialized normalized head
-// in tensor.extract. That read is not a linalg input with an affine indexing
-// map, so ordinary producer/consumer fusion cannot inline normalization into
-// both the current-channel and partner-channel reads. After it, the epilogue
-// normalizes both raw channels using the same explicit row-sum input. IREE can
-// then fuse the channel reduction with this whole-head epilogue; this pass does
-// not itself create a GPU dispatch or guarantee a particular launch count.
+// Root-mean-square normalization scales every channel of a head using that
+// vector's mean square; a head is an independently processed vector for one
+// token (input item). Rotary position encoding, or RoPE, then mixes pairs of
+// channels using position-dependent cosine/sine coefficients. The epilogue is
+// the per-channel computation after the sum-of-squares reduction.
 //
-// Keep the example's IR indentation and SSA names verbatim.
+// A linalg.generic describes a loop nest and a scalar body. Its indexing maps
+// tell how loop indices select elements of each declared tensor input. Here
+// tensor.extract instead reads the normalized tensor from outside that body,
+// at a partner index supplied by another tensor. That captured tensor is not
+// an ordinary mapped input, so normal producer/consumer fusion cannot inline
+// normalization at both the current and partner channel positions. Recompute
+// those two normalized scalars from raw inputs using the SAME explicit row
+// sum. This removes the need to materialize a full normalized tensor solely
+// for the partner read, without changing pairing or rounding boundaries.
+//
+// The rewrite runs on every backend after IREE's GlobalOptimization phase and
+// before dispatch creation. It only constructs portable tensor/scalar IR;
+// IREE still chooses the device schedule and whether the reduction and this
+// epilogue share a dispatch. It does not merge Kashi segments or promise a
+// particular kernel count. Keep unmatched operations and other live users.
+//
 // clang-format off
 // Example (abridged Linalg IR; `...` omits maps, destinations, and scalar math).
-// T = tokens, H = heads, D = 128 channels per head, F = compact factor width.
+// T counts input tokens, H independent heads, and D channels in each head.
+// For this example D = 128 and F = 32 cosine/sine pairs rotate the first 64
+// channels; the remaining 64 are normalized without rotation. These are
+// illustrative program dimensions, not model-specific matcher constants.
 // #full maps (t,h,c) -> (t,h,c), #row -> (t,h), #channel -> (c).
 // %raw is [T,H,D] BF16, %gain is [D] FP32, and %sum is [T,H] FP32.
-// %partner_idx and %factor_idx are [D] i64 tables; %first and %active are
-// [D] i1 masks. Their existing values encode pairing, factor selection, the
-// sign of the cross term, and whether a channel belongs to the rotary prefix.
+// %partner_idx and %factor_idx are [D] i64 index tables. %first is a [D] i1
+// sign selector, and %active is a [D] i1 mask selecting the rotary prefix.
+// Reusing these original operands preserves the program's pairing convention
+// and position selection; the pass does not assume particular table contents.
 // This example rounds after multiplying by gain; the matcher also supports
 // normalization rounded to BF16 before the weight multiplication.
 //
@@ -565,8 +610,15 @@ bool isRotaryTail(Operation *user, Value rotated, const HeadMaps &maps) {
   return false;
 }
 
-/// Match the rotary dataflow, reusing its original index and mask operands so
-/// position selection, pair ordering, and the inactive tail are unchanged.
+/// Return a replacement for the matched rotation, or an empty Value to skip it.
+/// Require a rank-three BF16 result [tokens, heads, channels], a positive
+/// static channel count, and no result encoding (extra tensor layout metadata).
+/// Token/head counts may be dynamic. Helpers also prove matching indexing,
+/// a shared normalized source, identical cosine/sine index operands, and the
+/// supported default-precision normalization recipe. Reuse masks and indices;
+/// no model name, head width, rotary-prefix length, or GPU architecture is
+/// hardcoded. When a tail select exists, rewrite that final result rather than
+/// its internal add so channels outside the rotation stay normalized.
 Value fuse(linalg::GenericOp root) {
   if (root->getNumResults() != 1 || root.getNumParallelLoops() != 3) {
     return {};
@@ -627,7 +679,10 @@ Value fuse(linalg::GenericOp root) {
   return buildEpilogue(root, *norm, {partner, cos, sin, active, sign[0]}, maps);
 }
 
-/// Drop the obsolete producers, including tensors captured by linalg regions.
+/// Erase unused producers without deleting values still needed by other users.
+/// Follow both explicit operands and values captured from enclosing regions:
+/// tensor.extract can keep an old normalized tensor alive without listing it
+/// as a linalg input. Restrict cleanup to the same block as the removed op.
 void eraseDeadChain(Operation *root) {
   llvm::SmallSetVector<Operation *, 16> work;
   work.insert(root);

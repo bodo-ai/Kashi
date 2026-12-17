@@ -90,7 +90,13 @@ def test_cpu_custom_op_boundary_preserves_mutation(tmp_path):
 
 
 def test_cpu_dense_internal_views_fuse_across_shape_changes(tmp_path):
-    """Dense views compose with arithmetic in one segment at changing shapes."""
+    """Keep contiguous shape-only changes with arithmetic in one computation.
+
+    Selecting a row, adding a length-one dimension, and regrouping consecutive
+    elements do not require new storage here. Changing the runtime row count
+    checks that those layout proofs do not specialize the compiled graph to
+    the first input size.
+    """
     from kashi.iree_backend import compile_iree_fx
 
     compilations = []
@@ -124,7 +130,12 @@ def test_cpu_dense_internal_views_fuse_across_shape_changes(tmp_path):
 
 @pytest.mark.parametrize("returns_view", [False, True], ids=["internal", "escaping"])
 def test_cpu_view_keeps_alias_across_driver_write(tmp_path, returns_view):
-    """The view must still see writes to its base and alias the returned base."""
+    """A view must observe a later write through another handle to its storage.
+
+    Moving the view into a compiled segment that returns an independent copy
+    would make it miss the driver's write to base. The escaping case also
+    returns both handles and checks that the caller can still observe sharing.
+    """
     from kashi.iree_backend import compile_iree_fx
 
     def backend(gm, example_inputs):
@@ -149,7 +160,12 @@ def test_cpu_view_keeps_alias_across_driver_write(tmp_path, returns_view):
 
 
 def test_cpu_strided_select_stays_in_driver(tmp_path):
-    """Selecting an inner axis leaves a strided alias, not a dense row."""
+    """Selecting a matrix column leaves gaps; it is not a contiguous row.
+
+    The [4,6] input has strides [6,1], so this result advances six elements
+    between logical neighbors. A shape alone cannot describe that layout to
+    the dense compiled interface; PyTorch must retain the selection.
+    """
     from kashi.iree_backend import compile_iree_fx
 
     compilations = []
@@ -173,7 +189,13 @@ def test_cpu_strided_select_stays_in_driver(tmp_path):
 
 @pytest.mark.parametrize("strided", [False, True], ids=["dense", "strided"])
 def test_cpu_dtype_changes_preserve_rounding(tmp_path, strided):
-    """Compiling through casts must preserve rounding and accept strided inputs."""
+    """Preserve the intentional loss of precision in a float32 -> bfloat16 cast.
+
+    BF16 is 16-bit bfloat floating point, with fewer fraction bits than FP32.
+    Converting back to float32 does not recover discarded bits, so replacing
+    the pair with the input would change the later addition. Slicing every
+    other column also checks the driver path for noncontiguous source data.
+    """
     from kashi.iree_backend import compile_iree_fx
 
     torch._dynamo.reset()
@@ -192,7 +214,11 @@ def test_cpu_dtype_changes_preserve_rounding(tmp_path, strided):
 
 
 def test_cpu_accepts_noncontiguous_input(tmp_path):
-    """Direct dispatch packs strided CPU input without changing its values."""
+    """Packing transposed CPU input must preserve its logical values and shape.
+
+    Adjacent columns in this input are not adjacent in memory. Direct dispatch
+    must repack that layout, not reinterpret the original storage as row-major.
+    """
     from kashi.iree_backend import compile_iree_fx
 
     torch._dynamo.reset()
@@ -209,7 +235,11 @@ def test_cpu_accepts_noncontiguous_input(tmp_path):
 
 
 def test_cpu_runs_aligned_slice(tmp_path):
-    """A view that starts mid-allocation still runs when its address is aligned."""
+    """A mid-allocation view can run when its logical start is byte-aligned.
+
+    Contiguity alone does not ensure the required 64-byte address alignment;
+    the offset here is 16 float32 elements, not 16 bytes.
+    """
     from kashi.iree_backend import compile_iree_fx
 
     torch._dynamo.reset()

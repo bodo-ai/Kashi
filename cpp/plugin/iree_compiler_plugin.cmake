@@ -16,9 +16,11 @@ endif()
 if(KASHI_LINT)
   set_property(TARGET kashi_iree_plugin PROPERTY CXX_CLANG_TIDY "${KASHI_CLANG_TIDY}")
 endif()
-# The bundled IREE compiler and MLIR are built without C++ RTTI.
-# These passes report failures through MLIR, not C++ exceptions. Avoid
-# emitting local exception typeinfo that can shadow libc++abi in _native.
+# Match the bundled compiler and MLIR, which omit C++ runtime type information
+# (RTTI, used by dynamic_cast/typeid). These passes also report failures through
+# MLIR's explicit diagnostics, not thrown C++ exceptions. Disable exceptions for
+# every pass source: locally emitted exception type information can otherwise
+# shadow the C++ runtime's definitions when Python loads the _native extension.
 target_compile_options(kashi_iree_plugin PRIVATE -fno-rtti -fno-exceptions)
 if(TARGET KashiIree::plugin)
   target_link_libraries(kashi_iree_plugin PRIVATE KashiIree::plugin)

@@ -416,7 +416,8 @@ module {
   auto main = result.driver->lookupSymbol<func::FuncOp>("main");
   REQUIRE(main);
   auto &body = main.getBody().front();
-  // The driver should receive both computed tensors, not the intermediate view.
+  // Both readers must stay with the view. Return their fresh computed tensors,
+  // not %column: returning that intermediate would expose its shared storage.
   auto calls = body.getOps<func::CallOp>();
   REQUIRE(llvm::hasSingleElement(calls));
   auto call = *calls.begin();
@@ -430,6 +431,8 @@ module {
 TEST_CASE_METHOD(PartitionFixture,
                  "Dense view with a runtime shape stays in the driver",
                  "[partition]") {
+  // The marker proves contiguous storage, not a compile-time shape. Even with
+  // local readers, this runtime list cannot enter the supported view lowering.
   auto source = parse(R"mlir(
 module {
   func.func @main(%x: !torch.vtensor<[8],f32>, %shape: !torch.list<int>) -> !torch.vtensor<[?,?],f32> {
