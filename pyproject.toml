@@ -30,7 +30,10 @@ markers = [
 target-version = "py311"
 
 [tool.ruff.lint]
-extend-select = ["I"]
+extend-select = ["I", "D102", "D103"]
+
+[tool.ruff.lint.per-file-ignores]
+"!python/src/**/*.py" = ["D102", "D103"]
 
 [tool.pixi.workspace]
 channels = ["conda-forge"]
