@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from gpu_test_utils import skip_iree_gpu_on_macos
 from iree.compiler import ir
 from kashi import _native
 
@@ -70,13 +71,40 @@ def test_rocm_compiler_emits_hsaco_without_system_rocm(tmp_path, monkeypatch):
     assert list(tmp_path.glob("kernel_*.hsaco"))
 
 
-@pytest.mark.skipif(
-    not torch.version.hip and os.environ.get("KASHI_TEST_ROCM_COMPILER") != "1",
-    reason="ROCm-enabled embedded compiler required",
+@pytest.mark.parametrize(
+    "target",
+    [
+        "llvm-cpu",
+        pytest.param(
+            "cuda",
+            marks=[
+                pytest.mark.cuda,
+                pytest.mark.cuda_codegen_only,
+                skip_iree_gpu_on_macos,
+            ],
+        ),
+        pytest.param(
+            "rocm",
+            marks=pytest.mark.skipif(
+                not torch.version.hip
+                and os.environ.get("KASHI_TEST_ROCM_COMPILER") != "1",
+                reason="ROCm-enabled embedded compiler required",
+            ),
+        ),
+    ],
 )
 @pytest.mark.parametrize("kind", ["partial-mrope", "full-mrope", "ordinary"])
-def test_rocm_fuses_packed_rms_norm_and_rope(tmp_path, kind):
-    """Both heads fuse even though the packed K view needs a strided cast."""
+def test_packed_rms_norm_and_rope_share_segments(tmp_path, kind, target):
+    """Keep normalization beside rotary consumers on CPU and GPU targets.
+
+    The packed [T,128] input stores query/gate, key, and value features in
+    adjacent column ranges; T counts tokens. K's 32-feature rows still start
+    128 elements apart, so its BF16-to-FP32 conversion reads noncontiguous data
+    and stays in the driver. Its normalization must nevertheless move past
+    factor preparation into the segment that rotates its channels. Across all
+    targets, the dispatch checks below require normalization and rotary partner
+    reads together, avoiding an intermediate normalized-head tensor.
+    """
     import vllm.model_executor.layers.rotary_embedding.mrope  # noqa: F401
     from kashi.importer import import_fx
     from kashi.iree_backend import _rocm_linker_path
@@ -125,16 +153,38 @@ def test_rocm_fuses_packed_rms_norm_and_rope(tmp_path, kind):
     for weight in inputs[1:3]:
         torch._dynamo.mark_static(weight)
     captures = []
+    torch._dynamo.reset()
     with pytest.raises(Exception, match="PackedCaptured"):
         torch.compile(attention_inputs, backend=capture, fullgraph=True, dynamic=True)(
             *inputs
         )
     (graph,) = captures
     imported = import_fx(graph, decompose_custom_ops=True)
-    with _rocm_linker_path(True):
+    target_options = (
+        {"cuda_target": "sm_80"}
+        if target == "cuda"
+        else {"rocm_target": "gfx950"}
+        if target == "rocm"
+        else {}
+    )
+    with _rocm_linker_path(target == "rocm"):
         _native.compile_iree(
-            str(imported.module), str(tmp_path), target="rocm", rocm_target="gfx950"
+            str(imported.module), str(tmp_path), target=target, **target_options
         )
+    partitioned = ir.Module.parse(
+        (tmp_path / "partitioned.mlir").read_text(), ir.Context()
+    )
+    normalizations = 0
+    for function in partitioned.body.operations:
+        operations = [
+            op.operation.name for op in function.regions[0].blocks[0].operations
+        ]
+        count = operations.count("torch.aten.mean.dim")
+        if count:
+            normalizations += count
+            assert "torch.aten.index_select" in operations
+            assert "torch.aten.add.Tensor" in operations
+    assert normalizations == 2
     flow = (tmp_path / "flow.mlir").read_text()
     # A reduction and partner extraction in the same dispatch prove the
     # normalized head is not materialized just to read its rotary partner.
@@ -145,19 +195,20 @@ def test_rocm_fuses_packed_rms_norm_and_rope(tmp_path, kind):
         if '"reduction"' in k and "tensor.extract" in k and "math.rsqrt" in k
     ]
     assert len(fused) == 2
-    # Constant channel indices/masks must be scalarized into their consumers,
-    # not exported by Q for K or emitted as standalone GPU setup dispatches.
-    # Every remaining kernel either gathers position factors or fuses a head's
-    # reduction with rotary partner/factor reads.
-    assert all("tensor.extract" in kernel for kernel in kernels)
-    if kind != "ordinary":
-        # Both compact factors must be emitted together, rather than writing
-        # position indices for a second gather dispatch to consume.
-        lookups = [kernel for kernel in kernels if '"reduction"' not in kernel]
-        assert len(lookups) == 1
-        assert lookups[0].count("tensor.extract") == 2
-        assert not re.search(r"writeonly:tensor<[^>]*i64>", lookups[0])
-    assert list(tmp_path.glob("kernel_*.hsaco"))
+    if target == "rocm":
+        # Constant channel indices/masks must be scalarized into their consumers,
+        # not exported by Q for K or emitted as standalone GPU setup dispatches.
+        # Every remaining kernel either gathers position factors or fuses a head's
+        # reduction with rotary partner/factor reads.
+        assert all("tensor.extract" in kernel for kernel in kernels)
+        if kind != "ordinary":
+            # Both compact factors must be emitted together, rather than writing
+            # position indices for a second gather dispatch to consume.
+            lookups = [kernel for kernel in kernels if '"reduction"' not in kernel]
+            assert len(lookups) == 1
+            assert lookups[0].count("tensor.extract") == 2
+            assert not re.search(r"writeonly:tensor<[^>]*i64>", lookups[0])
+        assert list(tmp_path.glob("kernel_*.hsaco"))
 
 
 def test_partition_preserves_resource_payload_and_source_location(tmp_path):

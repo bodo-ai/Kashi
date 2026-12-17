@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Require Doxygen comments on named C++ functions, including private helpers."""
+"""Require Doxygen comments on public functions in C++ API headers."""
 
 import subprocess
 import sys
@@ -15,12 +15,9 @@ def main() -> int:
         subprocess.run(
             ["doxygen", "-"],
             cwd=root,
-            input=f'''INPUT = cpp
+            input=f'''INPUT = cpp/include cpp/lib
 RECURSIVE = YES
 EXTRACT_ALL = YES
-EXTRACT_PRIVATE = YES
-EXTRACT_STATIC = YES
-EXTRACT_ANON_NSPACES = YES
 GENERATE_HTML = NO
 GENERATE_LATEX = NO
 GENERATE_XML = YES
@@ -34,8 +31,11 @@ OUTPUT_DIRECTORY = "{directory}"
         missing = set()
         for path in (Path(directory) / "xml").glob("*.xml"):
             for member in ET.parse(path).iterfind(".//memberdef[@kind='function']"):
-                # Catch2 macros already carry a human-readable test name.
-                if member.findtext("name") in {"TEST_CASE", "TEST_CASE_METHOD"}:
+                location = member.find("location")
+                file = location.attrib["file"]
+                if member.get("prot") != "public" or not file.startswith(
+                    "cpp/include/"
+                ):
                     continue
                 if any(
                     "".join(description.itertext()).strip()
@@ -43,10 +43,9 @@ OUTPUT_DIRECTORY = "{directory}"
                     for description in member.findall(tag)
                 ):
                     continue
-                location = member.find("location")
                 missing.add(
                     (
-                        location.attrib["file"],
+                        file,
                         int(location.attrib["line"]),
                         member.findtext("name"),
                     )

@@ -11,8 +11,12 @@ using namespace mlir;
 using namespace mlir::torch::Torch;
 using namespace kashi::torch_ir;
 
-/// Match the last-axis FP32 RMSNorm chain, leaving a strided input's copy in
-/// place. Return the operations in use-before-definition order for sinking.
+/// Collect normalization-shaped producers of a [tokens, heads, channels]
+/// BF16 result. Only the last (channel) axis may be reduced. This scheduling
+/// match need not prove the exact RMSNorm formula: it moves operations without
+/// changing them; the later Linalg fusion pass checks the numerical recipe.
+/// Do not collect driver-side _to_copy conversions, which may handle strides.
+/// The caller restores original block order before moving the collected ops.
 SmallVector<Operation *, 10> normChain(Value normalized) {
   auto type = dyn_cast<ValueTensorType>(normalized.getType());
   if (!type || !type.hasSizes() || type.getSizes().size() != 3 ||
@@ -54,8 +58,8 @@ SmallVector<Operation *, 10> normChain(Value normalized) {
   }
   SmallVector<Operation *, 10> chain{weighted, scaled, inv, add, mean, power};
   chain.push_back(cast ? cast.getOperation() : beforeWeight.getOperation());
-  // In the dense case, carry the widening cast into the segment so the GPU
-  // can read BF16 directly. Never cross into a strided driver's _to_copy.
+  // Carry dense widening casts with normalization so the compiled segment
+  // reads BF16 directly. Never cross into a strided driver's _to_copy.
   auto appendPromotion = [&](Value value) {
     auto widen = value.getDefiningOp<AtenToDtypeOp>();
     if (widen &&
@@ -74,6 +78,57 @@ SmallVector<Operation *, 10> normChain(Value normalized) {
 }
 
 /// Move normalization to the first rotary read without delaying another user.
+///
+/// A token is one input item, a head is an independent vector for that item,
+/// and a channel is one numeric component of a head. Root-mean-square (RMS)
+/// normalization scales a head using its mean squared component. Rotary
+/// position encoding then mixes channel pairs using position-dependent
+/// factors. Computing normalization before an unrelated factor lookup can
+/// put it in a different compiled segment: the lookup can remain in the
+/// Python driver and split the graph. Move the matched producers next to
+/// their rotary readers before partitioning; see specs/partitioning.md.
+///
+/// Before (abridged Torch IR; scalar/default operands omitted):
+/// \code
+///   %wide = torch.aten.to.dtype %raw, %f32, ...
+///   %squares = torch.aten.pow.Tensor_Scalar %wide, %two
+///   %mean = torch.aten.mean.dim %squares, %axes, %keep, ...
+///   %biased = torch.aten.add.Scalar %mean, %epsilon, ...
+///   %inverse = torch.aten.rsqrt %biased
+///   %scaled = torch.aten.mul.Tensor %wide, %inverse
+///   %weighted = torch.aten.mul.Tensor %scaled, %gain
+///   %normalized = torch.aten.to.dtype %weighted, %bf16, ...
+///   %factors = torch.aten.index.Tensor %cache, %positions
+///   %partner = torch.aten.index_select %normalized, %axis, %partner_ids
+///   ... // Rotate using normalized, partner, and factors.
+/// After:
+///   %factors = torch.aten.index.Tensor %cache, %positions
+///   %wide = torch.aten.to.dtype %raw, %f32, ...
+///   %squares = torch.aten.pow.Tensor_Scalar %wide, %two
+///   %mean = torch.aten.mean.dim %squares, %axes, %keep, ...
+///   %biased = torch.aten.add.Scalar %mean, %epsilon, ...
+///   %inverse = torch.aten.rsqrt %biased
+///   %scaled = torch.aten.mul.Tensor %wide, %inverse
+///   %weighted = torch.aten.mul.Tensor %scaled, %gain
+///   %normalized = torch.aten.to.dtype %weighted, %bf16, ...
+///   %partner = torch.aten.index_select %normalized, %axis, %partner_ids
+///   ... // The same rotation arithmetic, without an intervening lookup cut.
+/// \endcode
+/// Here raw and normalized have shape [T,H,D]: T tokens, H heads per token,
+/// D channels per head. The example uses FP32 gain[D], %two = 2, %axes = [-1],
+/// %keep = true, and %axis = -1; the inverse therefore broadcasts from
+/// [T,H,1] across each head's D components. %f32/%bf16 select 32-bit float or
+/// bfloat16 output, epsilon is the source's stabilizing scalar, and partner_ids
+/// supplies one source-channel index per output channel. No dimension or
+/// epsilon value is chosen by this scheduling pass.
+///
+/// Reuse exactly the original operations and their order, including whether
+/// BF16 rounding happens before or after gain multiplication. Reject inputs
+/// or results with observed storage-sharing behavior (mutation or identity
+/// observers), and any other user that would precede a delayed definition.
+/// Moving only within a straight-line block preserves operand availability.
+/// This target-independent move enables fusion but does not itself merge
+/// segments, remove the lookup, or assign GPU threads.
 void sinkNormalization(AtenAddTensorOp rotated,
                        const llvm::DenseSet<Value> &observed) {
   auto direct = rotated.getSelf().getDefiningOp<AtenMulTensorOp>();

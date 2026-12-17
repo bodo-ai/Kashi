@@ -1,4 +1,4 @@
-// Kashi embeds IREE to compile partitioned Torch MLIR in process. Only the
+// Kashi uses IREE to compile partitioned Torch MLIR. Only the
 // segment module enters IREE's standard pipeline; the driver stays available
 // for Python to rebuild FX. At selected phase boundaries we run registered
 // Kashi passes and capture artifacts, then resume on the same invocation
@@ -163,9 +163,7 @@ constexpr BackendConfig backendConfigs[] = {
      std::nullopt, cpuExtraFlags},
 };
 
-// Used only with StringLiteral flags and IREE's literal phase names. The
-// embedding API accepts nul-terminated strings, not pointer/length pairs.
-/// Expose the backing data of a null-terminated flag or phase name.
+/// The embedding API accepts only nul-terminated strings.
 const char *terminatedData(llvm::StringRef literal) {
   assert(literal.data()[literal.size()] == '\0');
   return literal.data();
@@ -347,7 +345,16 @@ struct PartitionResult {
   bool empty;
 };
 
-/// Select passes that need the original Torch IR before outlining.
+/// Return the pass pipeline that must run before splitting the original graph.
+/// Inverse shape views and same-dtype casts can be identities even though their
+/// operators may share storage and would otherwise force driver boundaries.
+/// Resolve those identities while their producers and consumers are still in
+/// one graph; after outlining, separate segment functions would hide those
+/// relationships and unnecessary calls would already have been introduced.
+/// Actual dtype changes are not identities and remain for partition planning.
+/// Normalization sinking only reorders Torch operations, so its alias and
+/// use-order proofs apply equally to CPU, CUDA, ROCm, and VMVX targets.
+/// See specs/partitioning.md for pass order and the boundary/storage contract.
 StringLiteral prePartitionPasses(IreeBackend backend) {
   if (backend == IreeBackend::ROCM) {
     return "kashi-fold-inverse-views,kashi-eliminate-redundant-resize,"
@@ -355,7 +362,7 @@ StringLiteral prePartitionPasses(IreeBackend backend) {
            "kashi-localize-index-generators";
   }
   return "kashi-fold-inverse-views,kashi-eliminate-redundant-resize,"
-         "kashi-fold-identity-dtype-casts";
+         "kashi-fold-identity-dtype-casts,kashi-sink-rotary-normalization";
 }
 
 /// Outline and write driver and segment artifacts before lowering.
@@ -378,7 +385,10 @@ PartitionResult partitionInput(Invocation &invocation, const fs::path &dir,
 
 using Phase = mlir::iree_compiler::IREEVMPipelinePhase;
 
-/// Select the production or test passes for a checkpoint.
+/// Select Kashi passes to run after an IREE phase, or none for that checkpoint.
+/// Phase::Start precedes IREE lowering; all other hooks see the completed
+/// phase's IR. These hooks act on already outlined segments, unlike the
+/// prePartitionPasses pipeline that can still prevent driver boundaries.
 std::optional<StringLiteral>
 checkpointPasses(Phase phase, IreeBackend backend,
                  std::optional<IreeTestPipeline> testPipeline) {
@@ -391,11 +401,13 @@ checkpointPasses(Phase phase, IreeBackend backend,
     }
     return StringLiteral("kashi-verify-segments");
   case Phase::GlobalOptimization:
+    // Rewrite tensor dataflow before IREE groups it into kernel dispatches.
+    // Device-specific scheduling remains IREE's job on every target backend.
     if (backend == IreeBackend::ROCM) {
       return StringLiteral(
           "kashi-fuse-whole-head-rope,kashi-fuse-sibling-pointwise");
     }
-    break;
+    return StringLiteral("kashi-fuse-whole-head-rope");
   case Phase::Flow:
     if (testPipeline == IreeTestPipeline::FailAtFlow) {
       return StringLiteral("kashi-fail-flow-probe");

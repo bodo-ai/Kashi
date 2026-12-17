@@ -28,7 +28,15 @@ from kashi.iree_dispatch import _grid, _offset_constants
 def test_stream_assumptions_preserve_offset_and_payload_roles(
     assumption, offset, payload
 ):
-    """Only the offset constant can be zeroed for a separate output buffer."""
+    """Reset an independent buffer's byte offset without changing its extent.
+
+    IREE's util.assume.int forwards values while attaching compiler promises;
+    it can forward both an allocation offset and a tensor element count in
+    one operation. The offset's udiv promises describe divisibility in bytes;
+    the count is measured in tensor elements. Only the offset becomes zero
+    when Kashi allocates the output separately. Zeroing the count too would
+    change the tensor shape and the number of GPU thread groups launched.
+    """
     body = f"""
       %offset = arith.index_castui %arg1 : i32 to index
       %size = arith.index_castui %arg2 : i32 to index
@@ -73,7 +81,12 @@ def test_workgroup_grid_arithmetic(op, lhs, rhs, flags, expected):
 
 @pytest.mark.parametrize("flags", ["nsw", "nuw", "nsw, nuw"])
 def test_workgroup_grid_arithmetic_with_overflow_flags(flags):
-    """No-wrap flags annotate the math; they do not change a valid grid."""
+    """Signed/unsigned no-overflow promises must not change valid launch counts.
+
+    nsw and nuw mean the result fits the corresponding integer representation.
+    For the valid input here, multiplying by two still launches fourteen
+    workgroups, the GPU's groups of threads, regardless of those annotations.
+    """
     body = f"""
       %one = arith.constant 1 : index
       %two = arith.constant 2 : index
