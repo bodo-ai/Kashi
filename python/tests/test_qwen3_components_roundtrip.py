@@ -4,7 +4,7 @@ import operator
 
 import pytest
 import torch
-from fx_test_utils import RecordExamples, assert_tree_close, round_trip
+from fx_test_utils import RecordExamples, assert_tree_close, compile_fx, round_trip
 from kashi.importer import import_fx
 from torch._subclasses.fake_tensor import FakeTensorMode
 
@@ -287,7 +287,6 @@ def test_integer_tensor_index_remains_a_view():
 
 def test_cpu_multimodal_rotary_embedding_round_trip():
     """The real CPU MRoPE path preserves interleaved query and key rotations."""
-    from kashi.backend import compile_fx
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
 
@@ -316,7 +315,6 @@ def test_cpu_multimodal_rotary_embedding_round_trip():
 def test_mrope_kernel_round_trip():
     """vLLM's real in-place MRoPE kernel gives the same result when rebuilt."""
     import vllm.model_executor.layers.rotary_embedding.mrope  # noqa: F401
-    from kashi.backend import compile_fx
 
     def rotate(positions, q, k, cache):
         q, k = q * 2, k * 2
@@ -348,7 +346,6 @@ def test_split_mrope_kernel_round_trip(dynamic):
     """Attention without query/key norms rotates two pieces of one split. The
     third piece, which shares their storage, is read afterwards."""
     import vllm.model_executor.layers.rotary_embedding.mrope  # noqa: F401
-    from kashi.backend import compile_fx
 
     def rotate(positions, hidden, cache):
         q, k, v = (hidden * 2).split([16, 8, 8], dim=-1)
@@ -376,7 +373,6 @@ def test_split_mrope_kernel_round_trip(dynamic):
 def test_silu_and_mul_kernel_round_trip():
     """vLLM's real silu_and_mul kernel gives the same result when rebuilt."""
     import vllm._custom_ops  # noqa: F401
-    from kashi.backend import compile_fx
 
     def silu_and_mul(x):
         out = torch.empty((x.shape[0], 4), dtype=x.dtype, device=x.device)
