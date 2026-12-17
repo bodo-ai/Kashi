@@ -6,9 +6,9 @@ Status: proposed. Scope: `compile_iree_fx` and its `torch.compile` wrapper.
 
 Keep partitioning in MLIR. Keep the MLIR driver as a compiler artifact, but use it only to derive a plan for replacing regions of the original FX graph. Do not translate the driver's PyTorch operations back into FX.
 
-Today `compile_iree_fx` calls `rebuild_fx` even when there are no compiled functions. For a mixed graph, that makes reassembly responsible for recovering PyTorch semantics that the importer deliberately simplified. Instead, the source FX graph should supply every operation that still runs in PyTorch, including its arguments, mutations and output structure. The compiler should supply only the boundaries and calling convention of compiled work.
+The source FX graph supplies every operation that still runs in PyTorch, including its arguments, mutations and output structure. The compiler supplies only the boundaries and calling convention of compiled work.
 
-This does not move support decisions into Python, change IREE code generation or introduce a new runtime. Flow dispatch reconstruction inside a segment remains necessary. The separate eager `compile_fx` round trip belongs in test utilities, including its MLIR translator. It must not handle compiled segments. See the [IREE backend](../python/src/kashi/iree_backend.py).
+This supersedes the [eager backend](vllm-mlir-compilation-plugin/dynamo-backend.md) and [reverse translator](vllm-mlir-compilation-plugin/mlir-fx-reconstruction.md), including their use by integration tests. `import_fx` returns the MLIR module directly. Test import by inspecting MLIR and test execution through the [IREE backend](../python/src/kashi/iree_backend.py). Flow dispatch reconstruction inside a segment remains necessary.
 
 ## Example: attention with an output buffer
 
@@ -55,7 +55,7 @@ The importer owns the source map. Propagate IDs through normalization, decomposi
 2. Require a complete replacement for every removed FX node. If import expands one node into several operations, keep them together at the partition boundary. Internal intermediate values cannot cross that boundary unless they have an explicit source binding. When a split would violate this rule, keep the entire source operation in FX and recompute affected boundaries before code generation.
 3. Check that every external use, including graph outputs, has a replacement. Match operand and result arity, types and ordering against the segment ABI. Preserve existing result handling for views and aliases; a fresh tensor cannot substitute for observable shared storage.
 4. Schedule each invocation after all inputs and required writes and before its first dependent use or conflicting write. Preserve retained nodes' relative order. Use alias analysis for reads through views and shared inputs. If a noncontiguous region has no legal insertion point, split it or retain it in FX during partitioning. Do not move work across an unknown effect.
-5. Reject inconsistent plans before rewriting. Report the call, source ID and violated constraint where available. Missing provenance, handlers or bindings are compiler errors, not reasons to silently run eager or retry with `rebuild_fx`.
+5. Reject inconsistent plans before rewriting. Report the call, source ID and violated constraint where available. Missing provenance, handlers or bindings are compiler errors, not reasons to silently run eager.
 
 ## Applying the plan
 
@@ -65,7 +65,7 @@ Keep retained targets, positional and keyword arguments, metadata and output con
 
 ## Delivery and acceptance
 
-Use one production FX assembly path, including the empty plan for zero segments. Do not ship the reverse translator in `kashi`. The change should reduce total production source lines under `python/src/kashi` relative to the base branch; count files moved to tests separately from code deleted outright.
+Use one FX assembly path for production and tests, including the empty plan for zero segments. Delete the reverse translator rather than moving it to test utilities. Reduce total production source lines under `python/src/kashi` relative to the base branch.
 
 Use the original eager graph as the behavioral oracle. Compare values, structure, observable writes and storage relationships, not just generated graph text.
 

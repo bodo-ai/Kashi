@@ -69,9 +69,7 @@ def qwen38_prompts():
 
 
 @contextmanager
-def vllm_test_environment(
-    monkeypatch, *, cpu_cache_space, offline=False, clear_after=False
-):
+def vllm_test_environment(monkeypatch, *, cpu_cache_space, offline=False):
     """Isolate vLLM settings and the backend spy, restoring Inductor safely."""
     import torch._inductor.config
 
@@ -97,6 +95,7 @@ def vllm_test_environment(
         monkeypatch.setenv("VLLM_CPU_KVCACHE_SPACE", cpu_cache_space)
 
     VLLM_SPY.clear()
+    VLLM_SPY.record_launches(monkeypatch)
     # PyTorch's config module needs its own patch context: pytest's setattr
     # undo deletes the proxied setting and breaks later in-process tests.
     # vLLM's CPU sampler's precompiled-header build can fail with macOS clang.
@@ -104,8 +103,7 @@ def vllm_test_environment(
         with torch._inductor.config.patch(cpp_cache_precompile_headers=False):
             yield
     finally:
-        if clear_after:
-            VLLM_SPY.clear()
+        VLLM_SPY.clear()
 
 
 def fill_weights(model, *, seed, scale, norm_scale=None):

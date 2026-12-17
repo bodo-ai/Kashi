@@ -151,6 +151,28 @@ def test_compiled_driver_preserves_keyword_inputs_and_nested_results(tmp_path):
     assert result["pair"][0] is result["again"]
 
 
+def test_dead_cast_chain_is_not_a_live_segment_output(tmp_path):
+    from kashi.iree_backend import compile_iree_fx
+
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    value = graph.call_function(torch.ops.aten.relu.default, (x,))
+    cast = graph.call_method("to", (value, torch.bfloat16))
+    unused = graph.call_method("view", (cast, -1))
+    result = graph.call_function(torch.ops.aten.neg.default, (value,))
+    graph.output(result)
+    with FakeTensorMode():
+        for node in (x, value, result):
+            node.meta["val"] = torch.empty(4)
+        for node in (cast, unused):
+            node.meta["val"] = torch.empty(4, dtype=torch.bfloat16)
+    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+    compiled = compile_iree_fx(gm, output_dir=tmp_path)
+    data = torch.tensor([-2.0, 0.0, 1.0, 4.0])
+    torch.testing.assert_close(compiled.graph(data), gm(data))
+    assert cast in value.users
+
+
 def test_mixed_driver_preserves_mutation_and_source_metadata(tmp_path):
     from kashi.iree_backend import compile_iree_fx
 

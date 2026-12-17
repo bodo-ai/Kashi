@@ -1,11 +1,8 @@
-"""FX -> MLIR -> FX round trips: the rebuilt graph must compute what the
-original computes, with the same output structure."""
-
 import operator
 
 import pytest
 import torch
-from fx_test_utils import META_KEYS, assert_tree_close, round_trip
+from fx_test_utils import META_KEYS, assert_tree_close, compile_graph
 
 # Each CASES entry is a zero-argument callable returning ``(graph, inputs)``.
 # Factories such as ``_linear(target)`` build one entry per FX spelling.
@@ -120,19 +117,18 @@ UNINITIALIZED = {"aten.empty.memory_format", "torch.empty", "torch.Size-feeding-
 
 @pytest.mark.parametrize("meta_key", META_KEYS)
 @pytest.mark.parametrize("case", CASES)
-def test_round_trip_matches_original(case, meta_key):
-    """Each case round-trips from both export-style and Dynamo-style metadata."""
+def test_iree_matches_original(case, meta_key):
     graph, inputs = CASES[case]()
-    original, rebuilt = round_trip(graph, *inputs, meta_key=meta_key)
+    original, compiled = compile_graph(graph, *inputs, meta_key=meta_key)
 
     assert_tree_close(
-        rebuilt(*inputs),
+        compiled(*inputs),
         original(*inputs),
         uninitialized={0} if case in UNINITIALIZED else (),
     )
 
 
-def test_data_attr_and_long_round_trip_detach_and_convert():
+def test_data_attr_and_long_detach_and_convert():
     """Data access detaches gradients and long conversion preserves values."""
     graph = torch.fx.Graph()
     x = graph.placeholder("x")
@@ -140,9 +136,9 @@ def test_data_attr_and_long_round_trip_detach_and_convert():
     converted = graph.call_method("long", (data,))
     graph.output((data, converted))
     x_value = torch.tensor([[1.5, -2.3]], requires_grad=True)
-    original, rebuilt = round_trip(graph, x_value)
+    original, compiled = compile_graph(graph, x_value)
 
-    actual = rebuilt(x_value)
+    actual = compiled(x_value)
     assert_tree_close(actual, original(x_value))
     actual_data, actual_long = actual
     assert not actual_data.requires_grad
@@ -157,7 +153,7 @@ def test_data_attr_and_long_round_trip_detach_and_convert():
         (torch.float16, False, False),
     ],
 )
-def test_to_dtype_round_trip(dtype, keyword, copy):
+def test_to_dtype(dtype, keyword, copy):
     """Dtype conversion retains values and requested copy semantics."""
     graph = torch.fx.Graph()
     x = graph.placeholder("x")
@@ -168,26 +164,26 @@ def test_to_dtype_round_trip(dtype, keyword, copy):
     converted = graph.call_method("to", args, kwargs)
     graph.output((converted, x))
     x_value = torch.tensor([1.25, -2.5], dtype=torch.float32)
-    _, rebuilt = round_trip(graph, x_value)
+    _, compiled = compile_graph(graph, x_value)
 
-    result, original_input = rebuilt(x_value)
+    result, original_input = compiled(x_value)
     torch.testing.assert_close(result, torch.tensor([1.25, -2.5], dtype=dtype))
     assert original_input is x_value
     assert (result.data_ptr() != x_value.data_ptr()) == (copy or dtype != x_value.dtype)
 
 
 @pytest.mark.parametrize("dim,keyword", [(0, False), (-1, True)])
-def test_size_dim_round_trip(dim, keyword):
+def test_size_dim(dim, keyword):
     """Dimension-specific size queries use the runtime input shape."""
     graph = torch.fx.Graph()
     x = graph.placeholder("x")
     args, kwargs = ((x,), {"dim": dim}) if keyword else ((x, dim), {})
     size = graph.call_method("size", args, kwargs)
     graph.output(size)
-    original, rebuilt = round_trip(graph, torch.randn(2, 3))
+    original, compiled = compile_graph(graph, torch.randn(2, 3))
 
     for x_value in (torch.randn(2, 3), torch.randn(4, 5)):
-        assert rebuilt(x_value) == original(x_value)
+        assert compiled(x_value) == original(x_value)
 
 
 @pytest.mark.parametrize("shape_source", ["method", "aten"])
@@ -202,11 +198,11 @@ def test_view_consumes_runtime_size_list(shape_source, shape):
         size = graph.call_function(torch.ops.aten.size.default, (x,))
     viewed = graph.call_method("view", (x, size))
     graph.output(viewed)
-    original, rebuilt = round_trip(graph, torch.randn(shape))
+    original, compiled = compile_graph(graph, torch.randn(shape))
 
     inputs = (torch.randn(shape), torch.randn(3, 2)) if shape else (torch.randn(()),)
     for x_value in inputs:
-        torch.testing.assert_close(rebuilt(x_value), original(x_value))
+        torch.testing.assert_close(compiled(x_value), original(x_value))
 
 
 def test_view_single_runtime_dimension_is_not_treated_as_shape_list():
@@ -215,10 +211,10 @@ def test_view_single_runtime_dimension_is_not_treated_as_shape_list():
     x = graph.placeholder("x")
     size = graph.call_method("size", (x, 0))
     graph.output(graph.call_method("view", (x, size)))
-    original, rebuilt = round_trip(graph, torch.arange(5))
+    original, compiled = compile_graph(graph, torch.arange(5))
 
     for x_value in (torch.arange(5), torch.arange(8)):
-        torch.testing.assert_close(rebuilt(x_value), original(x_value))
+        torch.testing.assert_close(compiled(x_value), original(x_value))
 
 
 @pytest.mark.parametrize("whole_shape", [True, False])
@@ -228,10 +224,10 @@ def test_empty_consumes_runtime_size(whole_shape):
     x = graph.placeholder("x")
     size = graph.call_method("size", (x,) if whole_shape else (x, 0))
     graph.output(graph.call_function(torch.empty, (size,), {"dtype": torch.float32}))
-    original, rebuilt = round_trip(graph, torch.randn(2, 3))
+    original, compiled = compile_graph(graph, torch.randn(2, 3))
 
     for x_value in (torch.randn(2, 3), torch.randn(5, 7)):
-        assert_tree_close(rebuilt(x_value), original(x_value), uninitialized={0})
+        assert_tree_close(compiled(x_value), original(x_value), uninitialized={0})
 
 
 def test_torch_size_constructor_feeding_view():
@@ -241,22 +237,21 @@ def test_torch_size_constructor_feeding_view():
     size = graph.call_function(torch.Size, ([3, 2],))
     graph.output(graph.call_method("view", (x, size)))
     x_value = torch.arange(6).reshape(2, 3)
-    original, rebuilt = round_trip(graph, x_value)
+    original, compiled = compile_graph(graph, x_value)
 
-    torch.testing.assert_close(rebuilt(x_value), original(x_value))
+    torch.testing.assert_close(compiled(x_value), original(x_value))
 
 
 @pytest.mark.parametrize("shape", [(2, 3), ()])
-def test_size_result_round_trip_including_scalar_shape(shape):
+def test_size_result_including_scalar_shape(shape):
     """Returned size values retain all dimensions, including zero dimensions."""
     graph = torch.fx.Graph()
     x = graph.placeholder("x")
     graph.output(graph.call_method("size", (x,)))
     x_value = torch.randn(shape)
-    original, rebuilt = round_trip(graph, x_value)
+    original, compiled = compile_graph(graph, x_value)
 
-    # ATen represents the Torch Size result as a list in the rebuilt graph.
-    assert tuple(rebuilt(x_value)) == tuple(original(x_value))
+    assert_tree_close(compiled(x_value), original(x_value))
 
 
 @pytest.mark.parametrize(
@@ -268,7 +263,7 @@ def test_size_result_round_trip_including_scalar_shape(shape):
         ([0, 4], -1, True),
     ],
 )
-def test_split_elementsround_trip(sections, dim, keyword):
+def test_split_elements(sections, dim, keyword):
     """Scalar and section-based splits retain their element values."""
     graph = torch.fx.Graph()
     x = graph.placeholder("x")
@@ -279,9 +274,9 @@ def test_split_elementsround_trip(sections, dim, keyword):
         tuple(graph.call_function(operator.getitem, (chunks, i)) for i in range(count))
     )
     x_value = torch.arange(8).reshape(2, 4)
-    original, rebuilt = round_trip(graph, x_value)
+    original, compiled = compile_graph(graph, x_value)
 
-    assert_tree_close(rebuilt(x_value), original(x_value))
+    assert_tree_close(compiled(x_value), original(x_value))
 
 
 def test_split_default_dim_consumed_by_getitem():
@@ -291,10 +286,10 @@ def test_split_default_dim_consumed_by_getitem():
     chunks = graph.call_method("split", (x, 2))
     graph.output(graph.call_function(operator.getitem, (chunks, 1)))
     x_value = torch.arange(15).reshape(5, 3)
-    original, rebuilt = round_trip(graph, x_value)
+    original, compiled = compile_graph(graph, x_value)
 
     for x_value in (torch.arange(15).reshape(5, 3), torch.arange(12).reshape(4, 3)):
-        torch.testing.assert_close(rebuilt(x_value), original(x_value))
+        torch.testing.assert_close(compiled(x_value), original(x_value))
 
 
 def test_split_keyword_sections_and_default_dim():
@@ -304,9 +299,9 @@ def test_split_keyword_sections_and_default_dim():
     chunks = graph.call_method("split", (x,), {"split_size": [1, 3]})
     graph.output(graph.call_function(operator.getitem, (chunks, 1)))
     x_value = torch.arange(8).reshape(4, 2)
-    original, rebuilt = round_trip(graph, x_value)
+    original, compiled = compile_graph(graph, x_value)
 
-    torch.testing.assert_close(rebuilt(x_value), original(x_value))
+    torch.testing.assert_close(compiled(x_value), original(x_value))
 
 
 def test_native_aten_split_output_remains_a_list():
@@ -315,9 +310,9 @@ def test_native_aten_split_output_remains_a_list():
     x = graph.placeholder("x")
     graph.output(graph.call_function(torch.ops.aten.split.Tensor, (x, 2, 0)))
     x_value = torch.arange(15).reshape(5, 3)
-    original, rebuilt = round_trip(graph, x_value)
+    original, compiled = compile_graph(graph, x_value)
 
     for x_value in (torch.arange(15).reshape(5, 3), torch.arange(12).reshape(4, 3)):
         expected = original(x_value)
         assert isinstance(expected, list)
-        assert_tree_close(rebuilt(x_value), expected)
+        assert_tree_close(compiled(x_value), expected)

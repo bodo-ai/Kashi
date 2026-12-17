@@ -2,7 +2,6 @@
 
 import operator
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass
 
 import torch
 from iree.compiler import ir
@@ -90,18 +89,9 @@ def _(positions, query, key, *args):
     return torch.empty_like(query), torch.empty_like(key)
 
 
-@dataclass(frozen=True)
-class ImportedModule:
-    """A Torch-dialect module and the pytree structure of the graph output,
-    which the importer flattens into ``func.return`` operands."""
-
-    module: ir.Module
-    out_spec: pytree.TreeSpec
-
-
 def import_fx(
     gm: torch.fx.GraphModule, *, decompose_custom_ops: bool = False
-) -> ImportedModule:
+) -> ir.Module:
     """Import ``gm`` as a Torch-dialect MLIR module.
 
     The input graph is not modified; normalization runs on a structural copy.
@@ -145,7 +135,7 @@ def _import_fx(
     decompose_custom_ops: bool = False,
     promote_iree_sigmoid: bool = False,
     track_sources: bool = False,
-) -> ImportedModule:
+) -> ir.Module:
     """Import a graph, optionally correcting IREE's low-precision sigmoid lowering."""
     normalized = _normalize(
         gm,
@@ -154,20 +144,13 @@ def _import_fx(
         track_sources=track_sources,
     )
     (output,) = normalized.graph.find_nodes(op="output")
-    # FxImporter represents FX graph outputs as a sequence of MLIR function results.
-    # For example: x, (x,), and [x] all lower to the same `return %x` in MLIR.
-    # We preserve the original output structure as a TreeSpec so it can be
-    # restored during FX graph reconstruction.
-    leaves, out_spec = pytree.tree_flatten(output.args[0])
-    # IREE's graph importer flattens only the outermost container. Flatten all
-    # output pytrees here so reconstruction can restore nested structures.
-    output.args = (tuple(leaves),)
+    output.args = (tuple(pytree.tree_leaves(output.args[0])),)
     importer = FxImporter(
         graph_node_importer_cls=_SourceImporter if track_sources else None
     )
     _use_opaque_types(importer)
     importer.import_graph_module(normalized)
-    return ImportedModule(importer.module, out_spec)
+    return importer.module
 
 
 class _OpaqueContextCache(ContextCache):
@@ -312,6 +295,10 @@ def _is_impure(node: torch.fx.Node) -> bool:
     have side effects their schemas do not declare, e.g. vLLM's KV-cache update
     and the attention that consumes its dependency."""
     target = node.target
+    if isinstance(
+        target, (torch._ops.OpOverloadPacket, torch._ops.HigherOrderOperator)
+    ):
+        return True
     if isinstance(target, torch._ops.OpOverload) and target.namespace != "aten":
         return True
     return node.is_impure()

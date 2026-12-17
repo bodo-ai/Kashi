@@ -69,7 +69,7 @@ def _bind_region(plan, symbol, inputs, outputs, members):
             raise RuntimeError(f"@{symbol} crosses effect at {node.name}")
         node = node.next
     for node in members:
-        external = node.users.keys() - members
+        external = node.users.keys() - members - plan.keys()
         if external and node not in outputs:
             raise RuntimeError(f"@{symbol} omits live FX result {node.name}")
         if any(user < anchor for user in external):
@@ -86,6 +86,9 @@ def _plan(gm, driver, functions, handlers):
         raise RuntimeError("Driver argument count does not match source FX inputs")
     sources = dict(zip(block.arguments, placeholders, strict=True))
     plan = {}
+    for node in reversed(nodes):
+        if all(user in plan for user in node.users) and not _is_impure(node):
+            plan[node] = None
     for op in block.operations:
         if op.operation.name != "func.call":
             sources.update(_bindings(op, nodes))

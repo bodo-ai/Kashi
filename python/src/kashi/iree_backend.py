@@ -257,10 +257,8 @@ def compile_iree_fx(
         raise ValueError(f"Invalid KASHI_IREE_EXECUTION: {mode!r}")
     source = _prepare_source(gm, decompose_custom_ops)
     imported = _import_fx(source, track_sources=True)
-    if not imported.module.operation.verify():
-        raise RuntimeError(
-            f"Verification failed for imported module:\n{imported.module}"
-        )
+    if not imported.operation.verify():
+        raise RuntimeError(f"Verification failed for imported module:\n{imported}")
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -269,7 +267,7 @@ def compile_iree_fx(
     target = None
     device_hint = None
     try:
-        device_hint = _source_device(gm, _imported_device(imported.module))
+        device_hint = _source_device(gm, _imported_device(imported))
     except (ValueError, NotImplementedError) as error:
         # A driver-only graph need not have a unique device.
         target_error = error
@@ -301,7 +299,7 @@ def compile_iree_fx(
     try:
         with _rocm_linker_path(rocm):
             partition_device = _native.compile_iree(
-                imported.module.operation.get_asm(enable_debug_info=True),
+                imported.operation.get_asm(enable_debug_info=True),
                 artifact_dir,
                 **(
                     {"target": "llvm-cpu"}

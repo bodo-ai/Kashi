@@ -8,9 +8,8 @@ import vllm.model_executor.layers.attention.attention
 import vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn
 import vllm.model_executor.layers.rotary_embedding.mrope  # noqa: F401
 from kashi.importer import import_fx
-from mlir_to_fx import rebuild_fx
+from kashi.iree_backend import compile_iree_backend
 from torch._subclasses.fake_tensor import FakeTensorMode
-from torch.utils import _pytree as pytree
 from vllm.model_executor.layers.mamba.ops.cpu.gdn_attention import (
     register_cpu_gdn_attention_ops,
 )
@@ -43,8 +42,8 @@ def test_import_fx_preserves_aten_linear(linear, meta_key):
 
     result = import_fx(gm)
 
-    assert result.module.operation.verify()
-    assert "torch.aten.linear" in str(result.module)
+    assert result.operation.verify()
+    assert "torch.aten.linear" in str(result)
 
 
 @pytest.mark.parametrize(
@@ -81,8 +80,8 @@ def test_import_fx_preserves_aten_embedding(embedding, indices_first, kwargs):
 
     result = import_fx(gm)
 
-    assert result.module.operation.verify()
-    assert "torch.aten.embedding" in str(result.module)
+    assert result.operation.verify()
+    assert "torch.aten.embedding" in str(result)
 
 
 @pytest.mark.parametrize(
@@ -107,8 +106,8 @@ def test_import_fx_preserves_aten_view(op, target, shape):
 
     result = import_fx(gm)
 
-    assert result.module.operation.verify()
-    assert "torch.aten.view" in str(result.module)
+    assert result.operation.verify()
+    assert "torch.aten.view" in str(result)
 
 
 def test_import_fx_rewrites_tensor_t():
@@ -124,8 +123,8 @@ def test_import_fx_rewrites_tensor_t():
 
     result = import_fx(gm)
 
-    assert result.module.operation.verify()
-    assert "torch.aten.t " in str(result.module)
+    assert result.operation.verify()
+    assert "torch.aten.t " in str(result)
 
 
 def test_import_fx_rejects_tensor_t_with_extra_arguments():
@@ -165,8 +164,8 @@ def test_import_fx_preserves_chunk_with_getitem(op, target):
 
     result = import_fx(gm)
 
-    assert result.module.operation.verify()
-    assert "torch.aten.chunk" in str(result.module)
+    assert result.operation.verify()
+    assert "torch.aten.chunk" in str(result)
 
 
 @pytest.mark.parametrize(
@@ -187,8 +186,8 @@ def test_import_fx_preserves_aten_empty(empty):
 
     result = import_fx(gm)
 
-    assert result.module.operation.verify()
-    module = str(result.module)
+    assert result.operation.verify()
+    module = str(result)
     assert "torch.aten.empty.memory_format" in module
     assert "f16" in module
 
@@ -202,7 +201,7 @@ def test_import_fx_preserves_aten_empty(empty):
         ((), {"size": (4,), "dtype": torch.float16}, (4,), torch.float16),
     ],
 )
-def test_import_fx_roundtrips_tensor_new_empty(args, kwargs, shape, dtype):
+def test_iree_tensor_new_empty(args, kwargs, shape, dtype):
     graph = torch.fx.Graph()
     x = graph.placeholder("x")
     out = graph.call_method("new_empty", (x, *args), kwargs)
@@ -212,9 +211,7 @@ def test_import_fx_roundtrips_tensor_new_empty(args, kwargs, shape, dtype):
         x.meta["val"] = torch.zeros(2)
         out.meta["val"] = x.meta["val"].new_empty(*args, **kwargs)
 
-    result = import_fx(gm)
-    rebuilt = rebuild_fx(result.module, result.out_spec)
-    value = rebuilt(torch.zeros(2))
+    value = compile_iree_backend(gm, [])(torch.zeros(2))
     assert (value.shape, value.dtype, value.device.type) == (shape, dtype, "cpu")
 
 
@@ -233,30 +230,8 @@ def test_import_fx_preserves_torch_size_feeding_empty():
 
     result = import_fx(gm)
 
-    assert result.module.operation.verify()
-    assert "torch.aten.empty.memory_format" in str(result.module)
-
-
-def _view_graph(output):
-    graph = torch.fx.Graph()
-    x = graph.placeholder("x")
-    y = graph.call_function(torch.ops.aten.view.default, (x, [6]))
-    graph.output(output(y))
-    with FakeTensorMode():
-        x.meta["val"] = torch.randn(2, 3)
-        y.meta["val"] = torch.randn(6)
-    return torch.fx.GraphModule(torch.nn.Module(), graph)
-
-
-@pytest.mark.parametrize(
-    "output",
-    [lambda y: y, lambda y: (y,), lambda y: (y, y)],
-    ids=["bare", "one-tuple", "two-tuple"],
-)
-def test_import_fx_records_out_spec(output):
-    result = import_fx(_view_graph(output))
-
-    assert result.out_spec == pytree.tree_flatten(output(0))[1]
+    assert result.operation.verify()
+    assert "torch.aten.empty.memory_format" in str(result)
 
 
 # --- Symbolic sizes, custom operators and opaque inputs. --------------------
@@ -279,7 +254,7 @@ def test_import_fx_symbolic_size_feeding_empty():
     gm, _ = _captured_ops_model()
     assert gm.graph.find_nodes(op="call_function", target=torch.Size)
 
-    text = str(import_fx(gm).module)
+    text = str(import_fx(gm))
 
     signature = _main_signature(text)
     assert "!torch.int" in signature
@@ -297,9 +272,9 @@ def test_import_fx_custom_ops_and_opaque_inputs():
     gm, _ = _captured_ops_model()
 
     result = import_fx(gm)
-    text = str(result.module)
+    text = str(result)
 
-    assert result.module.operation.verify()
+    assert result.operation.verify()
     assert _main_signature(text).count("!torch.any") == 2
     assert 'torch.operator "torch.kashi_test.scale"' in text
     write = next(l for l in text.splitlines() if '"torch.kashi_test.write"' in l)
@@ -437,9 +412,9 @@ def test_iree_retains_attention_buffer_between_segments(tmp_path):
 def test_import_fx_functionalizes_vllm_attention():
     gm = _capture_attention(_vllm_attention)
     result = import_fx(gm)
-    text = str(result.module)
+    text = str(result)
 
-    assert result.module.operation.verify()
+    assert result.operation.verify()
     assert "unified_attention_with_output" not in text
     (line,) = _attention_lines(text)
     assert line.rstrip().endswith("-> !torch.vtensor<[3,2,4],f32>")
@@ -453,7 +428,7 @@ def test_import_fx_functionalizes_vllm_attention():
 
 
 def test_import_fx_removes_dead_attention_buffer():
-    text = str(import_fx(_capture_attention(_vllm_attention)).module)
+    text = str(import_fx(_capture_attention(_vllm_attention)))
 
     # The empty/view that fed output are dead once attention returns its result.
     assert "torch.aten.empty.memory_format" not in text
@@ -466,7 +441,7 @@ def _unused_kv_update(q, k, v, name):
 
 
 def test_import_fx_keeps_unused_custom_ops():
-    text = str(import_fx(_capture_attention(_unused_kv_update)).module)
+    text = str(import_fx(_capture_attention(_unused_kv_update)))
 
     # The KV-cache write is a side effect its schema does not declare.
     assert 'torch.operator "torch.vllm.unified_kv_cache_update"' in text
@@ -482,7 +457,7 @@ def _two_layers(q, k, v, name):
 
 
 def test_import_fx_functionalizes_each_attention_call():
-    text = str(import_fx(_capture_attention(_two_layers)).module)
+    text = str(import_fx(_capture_attention(_two_layers)))
 
     first, second = _attention_lines(text)
     operands = _ssa_operands(second)
@@ -497,7 +472,7 @@ def _output_as_dep(q, k, v, name):
 
 
 def test_import_fx_functionalizes_attention_with_output_as_dep():
-    text = str(import_fx(_capture_attention(_output_as_dep)).module)
+    text = str(import_fx(_capture_attention(_output_as_dep)))
 
     (line,) = _attention_lines(text)
     empty = next(l for l in text.splitlines() if "torch.aten.empty.memory_format" in l)
@@ -585,9 +560,9 @@ def _gdn(op, qkv, b, a, name):
 def test_import_fx_functionalizes_gdn_attention(op_name, dynamic):
     gm = _capture_gdn(op_name, _gdn, dynamic=dynamic)
     result = import_fx(gm)
-    text = str(result.module)
+    text = str(result)
 
-    assert result.module.operation.verify()
+    assert result.operation.verify()
     (line,) = _gdn_lines(text)
     assert f'"torch.kashi.{op_name}"' in line
     rows = "?" if dynamic else "3"
@@ -614,9 +589,7 @@ def _gdn_empty(op, qkv, b, a, name):
 
 @pytest.mark.parametrize("op_name", GDN_OPS)
 def test_import_fx_functionalizes_gdn_attention_into_empty_buffer(op_name):
-    """vLLM's CUDA path leaves the buffer uninitialized; the op records that so
-    ``rebuild_fx`` allocates the same way."""
-    text = str(import_fx(_capture_gdn(op_name, _gdn_empty)).module)
+    text = str(import_fx(_capture_gdn(op_name, _gdn_empty)))
 
     (line,) = _gdn_lines(text)
     assert f'"torch.kashi.{op_name}"' in line
@@ -636,7 +609,7 @@ def _two_gdn_layers(op, qkv, b, a, name):
 
 @pytest.mark.parametrize("op_name", GDN_OPS)
 def test_import_fx_functionalizes_each_gdn_call(op_name):
-    text = str(import_fx(_capture_gdn(op_name, _two_gdn_layers)).module)
+    text = str(import_fx(_capture_gdn(op_name, _two_gdn_layers)))
 
     first, second = _gdn_lines(text)
     assert _ssa_operands(second)[0] == _result(first)
@@ -650,7 +623,7 @@ def _unused_gdn(op, qkv, b, a, name):
 
 @pytest.mark.parametrize("op_name", GDN_OPS)
 def test_import_fx_keeps_unused_gdn_call(op_name):
-    text = str(import_fx(_capture_gdn(op_name, _unused_gdn)).module)
+    text = str(import_fx(_capture_gdn(op_name, _unused_gdn)))
 
     # The op also updates the layer's recurrent state.
     (line,) = _gdn_lines(text)
@@ -720,24 +693,21 @@ def _qwen_gdn_aiter(op, qkvz, ba, unused, name):
 
 
 def test_import_fx_keeps_aiter_qwen_gdn_attention():
-    """With ``use_aiter`` the op writes two buffers. It is not functionalized,
-    and is rebuilt as the same call."""
     gm = _capture_gdn("qwen_gdn_attention_core", _qwen_gdn_aiter)
     result = import_fx(gm)
-    assert result.module.operation.verify()
-    (line,) = _gdn_lines(str(result.module))
+    assert result.operation.verify()
+    (line,) = _gdn_lines(str(result))
     assert '"torch.vllm.qwen_gdn_attention_core"' in line
     assert line.rstrip().endswith("-> ()")
 
-    rebuilt = rebuild_fx(result.module, result.out_spec)
-    (gdn,) = rebuilt.graph.find_nodes(
-        op="call_function", target=torch.ops.vllm.qwen_gdn_attention_core.default
+    compiled = compile_iree_backend(gm, []).compilation.graph
+    (gdn,) = compiled.graph.find_nodes(
+        op="call_function", target=torch.ops.vllm.qwen_gdn_attention_core
     )
-    _, _, z, out, _, use_aiter = gdn.args
-    assert use_aiter is True
-    empty = torch.ops.aten.empty.memory_format
-    assert z is not out and z.target is out.target is empty
-    (output,) = rebuilt.graph.find_nodes(op="output")
+    assert gdn.kwargs["use_aiter"] is True
+    z, out = gdn.args[2:4]
+    assert z is not out
+    (output,) = compiled.graph.find_nodes(op="output")
     assert tuple(output.args[0]) == (out, z)
 
 
@@ -770,9 +740,9 @@ def _silu_new_empty(x):
 def test_import_fx_functionalizes_silu_and_mul(body, dynamic):
     gm = _capture(body, torch.randn(3, 8), dynamic=dynamic)
     result = import_fx(gm)
-    text = str(result.module)
+    text = str(result)
 
-    assert result.module.operation.verify()
+    assert result.operation.verify()
     assert "_C.silu_and_mul" not in text
     (line,) = (l for l in text.splitlines() if '"torch.kashi.silu_and_mul"' in l)
     rows = "?" if dynamic else "3"
@@ -856,9 +826,9 @@ def _mrope(positions, q, k, cache):
 def test_import_fx_functionalizes_mrope(dynamic):
     gm = _capture(_mrope, *_mrope_inputs(), dynamic=dynamic)
     result = import_fx(gm)
-    text = str(result.module)
+    text = str(result)
 
-    assert result.module.operation.verify()
+    assert result.operation.verify()
     assert '"torch.vllm.mrope"' not in text
     (line,) = _mrope_lines(text)
     query, key = ("?,?", "?,?") if dynamic else ("3,16", "3,8")
@@ -893,7 +863,7 @@ def _mrope_query_only(positions, q, k, cache):
 
 @pytest.mark.parametrize("body", [_mrope_unused, _mrope_query_only])
 def test_import_fx_keeps_mrope_with_unused_results(body):
-    text = str(import_fx(_capture(body, *_mrope_inputs())).module)
+    text = str(import_fx(_capture(body, *_mrope_inputs())))
 
     (line,) = _mrope_lines(text)
     assert _result(line).endswith(":2")
@@ -939,19 +909,18 @@ def _mrope_chunk_views(positions, q, k, cache):
 @pytest.mark.parametrize("body", [_mrope_split, _mrope_chunk_views])
 @pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
 def test_import_fx_keeps_mrope_of_split_pieces(body, dynamic):
-    """Different pieces of one split: the call is not functionalized, and is
-    rebuilt as the same call."""
-    result = import_fx(_capture(body, *_mrope_inputs(), dynamic=dynamic))
-    text = str(result.module)
+    gm = _capture(body, *_mrope_inputs(), dynamic=dynamic)
+    result = import_fx(gm)
+    text = str(result)
 
-    assert result.module.operation.verify()
+    assert result.operation.verify()
     assert not _mrope_lines(text)
     (line,) = (l for l in text.splitlines() if '"torch.vllm.mrope"' in l)
     assert line.rstrip().endswith("-> ()")
 
-    rebuilt = rebuild_fx(result.module, result.out_spec)
-    (mrope,) = rebuilt.graph.find_nodes(op="call_function", target=MROPE.default)
-    (output,) = rebuilt.graph.find_nodes(op="output")
+    compiled = compile_iree_backend(gm, []).compilation.graph
+    (mrope,) = compiled.graph.find_nodes(op="call_function", target=MROPE)
+    (output,) = compiled.graph.find_nodes(op="output")
     assert tuple(output.args[0]) == mrope.args[1:3]
 
 

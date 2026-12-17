@@ -213,7 +213,7 @@ def test_native_compiler_collapses_symbolic_view_chain_on_cpu(tmp_path, case):
         clone.args = ()
         graph.recompile()
     imported = _import_fx(graph, track_sources=True)
-    _native.compile_iree(str(imported.module), str(tmp_path), target="vmvx")
+    _native.compile_iree(str(imported), str(tmp_path), target="vmvx")
     driver = (tmp_path / "driver.mlir").read_text()
     partitioned = (tmp_path / "partitioned.mlir").read_text()
     assert ("!torch.vtensor<[?,128,32],f32>" not in driver + partitioned) == (

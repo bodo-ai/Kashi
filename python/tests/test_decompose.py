@@ -295,7 +295,7 @@ def test_graph_without_custom_ops_is_unchanged():
 
 def _import(decompose):
     gm = _trace(_two_norms_then_silu, torch.randn(3, 8), torch.randn(8))
-    return import_fx(gm, decompose_custom_ops=decompose).module
+    return import_fx(gm, decompose_custom_ops=decompose)
 
 
 def test_import_turns_tags_into_name_locations():
