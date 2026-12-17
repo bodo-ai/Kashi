@@ -3,6 +3,8 @@ if(NOT DEFINED CMAKE_LINKER_TYPE AND DEFINED ENV{CMAKE_LINKER_TYPE})
   set(CMAKE_LINKER_TYPE "$ENV{CMAKE_LINKER_TYPE}")
 endif()
 project(kashi LANGUAGES C CXX)
+# Export compile_commands.json for ClangD
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 include(cmake/KashiBuildOptions.cmake)
 

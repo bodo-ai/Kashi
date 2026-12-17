@@ -35,7 +35,7 @@ Symbolic shapes, custom operators, opaque objects, vLLM integration, Inductor de
 
 Backend selection: a plain callable (chosen by the user). In-process registration under a name mutates Dynamo's global registry on import and belongs with the out-of-scope packaging work.
 
-## Interface (`python/src/kashi/backend.py`)
+## Test interface (`python/tests/fx_test_utils.py`)
 
 ```python
 def compile_fx(gm: torch.fx.GraphModule, example_inputs) -> Callable:
