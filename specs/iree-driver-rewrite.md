@@ -8,7 +8,7 @@ Keep partitioning in MLIR. Keep the MLIR driver as a compiler artifact, but use 
 
 Today `compile_iree_fx` calls `rebuild_fx` even when there are no compiled functions. For a mixed graph, that makes reassembly responsible for recovering PyTorch semantics that the importer deliberately simplified. Instead, the source FX graph should supply every operation that still runs in PyTorch, including its arguments, mutations and output structure. The compiler should supply only the boundaries and calling convention of compiled work.
 
-This does not move support decisions into Python, change IREE code generation, introduce a new runtime, or remove the separate `compile_fx` round trip. Flow dispatch reconstruction inside a segment remains necessary. See the [IREE backend](../python/src/kashi/iree_backend.py).
+This does not move support decisions into Python, change IREE code generation or introduce a new runtime. Flow dispatch reconstruction inside a segment remains necessary. The separate eager `compile_fx` round trip belongs in test utilities, including its MLIR translator. It must not handle compiled segments. See the [IREE backend](../python/src/kashi/iree_backend.py).
 
 ## Example: attention with an output buffer
 
@@ -65,7 +65,7 @@ Keep retained targets, positional and keyword arguments, metadata and output con
 
 ## Delivery and acceptance
 
-First establish provenance and validate plans against current partition outputs without changing execution. Then switch the IREE assembly paths together, including the zero-segment path. Remove driver translation dependencies from the IREE backend, not from other consumers. Do not ship two selectable reassembly implementations.
+Use one production FX assembly path, including the empty plan for zero segments. Do not ship the reverse translator in `kashi`. The change should reduce total production source lines under `python/src/kashi` relative to the base branch; count files moved to tests separately from code deleted outright.
 
 Use the original eager graph as the behavioral oracle. Compare values, structure, observable writes and storage relationships, not just generated graph text.
 

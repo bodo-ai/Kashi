@@ -5,7 +5,7 @@ from typing import Any
 
 import torch
 from kashi.importer import import_fx
-from kashi.mlir_to_fx import rebuild_fx
+from mlir_to_fx import rebuild_fx
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.utils import _pytree as pytree
 

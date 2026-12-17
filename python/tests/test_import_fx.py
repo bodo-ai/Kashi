@@ -8,7 +8,7 @@ import vllm.model_executor.layers.attention.attention
 import vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn
 import vllm.model_executor.layers.rotary_embedding.mrope  # noqa: F401
 from kashi.importer import import_fx
-from kashi.mlir_to_fx import rebuild_fx
+from mlir_to_fx import rebuild_fx
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.utils import _pytree as pytree
 from vllm.model_executor.layers.mamba.ops.cpu.gdn_attention import (

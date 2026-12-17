@@ -10,9 +10,7 @@ import pytest
 import torch
 from gpu_test_utils import cuda_codegen_only
 from iree.compiler import ir
-from kashi.mlir_to_fx import rebuild_fx
 from torch._subclasses.fake_tensor import FakeTensorMode
-from torch.utils import _pytree as pytree
 
 # This operator marks a real mutable boundary without depending on vLLM's GPU
 # extensions; its input and destination must remain correctly ordered in FX.
@@ -222,7 +220,7 @@ module {{
             block.arguments[0].set_type(ir.Type.parse("!torch.vtensor<[4],f32>"))
         handlers = {} if fault == "handler" else {"segment_0": torch.neg}
         with pytest.raises(RuntimeError, match=message):
-            _plan(gm, block, functions, handlers)
+            _plan(gm, module, functions, handlers)
     x = torch.arange(4.0)
     torch.testing.assert_close(gm(x), -x.view(2, 2))
 
@@ -257,18 +255,17 @@ def test_plan_binds_second_result_of_multi_result_op(tmp_path, monkeypatch):
 
 
 def test_plan_rejects_region_crossing_a_write():
-    from kashi.iree_plan import _insertion_point, _Invocation
+    from kashi.iree_plan import _bind_region
 
     gm = _graph_with_mutating_boundary()
     nodes = list(gm.graph.nodes)
     x, out, before, _, after, _ = nodes
-    call = _Invocation("mixed", (x, out), (before, after), frozenset((before, after)))
     with pytest.raises(RuntimeError, match="@mixed crosses effect at write"):
-        _insertion_point(call, nodes, {node: i for i, node in enumerate(nodes)})
+        _bind_region({}, "mixed", (x, out), (before, after), {before, after})
 
 
 def test_repeated_handler_preserves_result_slots():
-    from kashi.iree_plan import _apply_plan, _Invocation
+    from kashi.iree_plan import _apply_plan, _bind_region
 
     graph = torch.fx.Graph()
     x = graph.placeholder("x")
@@ -285,10 +282,9 @@ def test_repeated_handler_preserves_result_slots():
             for target in (torch.neg, torch.relu)
         ]
 
-    schedule = {
-        a: _Invocation("pair", (arg,), (a, b), frozenset((a, b)))
-        for arg, a, b in ((x, first, unused), (first, second, last))
-    }
+    schedule = {}
+    for arg, a, b in ((x, first, unused), (first, second, last)):
+        _bind_region(schedule, "pair", (arg,), (a, b), {a, b})
     with pytest.raises(RuntimeError, match="@pair returned 1 values for 2 results"):
         _apply_plan(gm, schedule, {"pair": lambda graph, args: args})
     rebuilt = _apply_plan(gm, schedule, {"pair": pair})
@@ -645,53 +641,3 @@ def test_compile_iree_fx_rejects_float_crossing_custom_boundary(tmp_path):
     assert "unsupported live-out for segment_0" in log
     assert "!torch.float" in log
     assert not (artifact_dir / "driver.mlir").exists()
-
-
-DRIVER = """
-module {
-  func.func private @segment_0(!torch.vtensor<[2],f32>) -> !torch.vtensor<[2],f32>
-  func.func private @segment_1(!torch.vtensor<[2],f32>) -> !torch.vtensor<[2],f32>
-  func.func @main(%x: !torch.vtensor<[2],f32>) -> !torch.vtensor<[2],f32> {
-    %a = func.call @segment_0(%x) : (!torch.vtensor<[2],f32>) -> !torch.vtensor<[2],f32>
-    %b = func.call @segment_1(%a) : (!torch.vtensor<[2],f32>) -> !torch.vtensor<[2],f32>
-    return %b : !torch.vtensor<[2],f32>
-  }
-}
-"""
-
-
-def test_rebuild_splices_segment_calls_and_restores_output_structure():
-    """Segment results feed later segments and retain the original output tree."""
-    with ir.Context():
-        module = ir.Module.parse(DRIVER)
-    handlers = {
-        "segment_0": lambda graph, args: [
-            graph.call_function(torch.ops.aten.add.Scalar, (args[0], 2))
-        ],
-        "segment_1": lambda graph, args: [
-            graph.call_function(torch.ops.aten.neg.default, (args[0],))
-        ],
-    }
-    out_spec = pytree.tree_flatten({"answer": (0,)})[1]
-    rebuilt = rebuild_fx(module, out_spec, segment_handlers=handlers)
-
-    result = rebuilt(torch.tensor([1.0, -4.0]))
-    assert isinstance(result, dict) and isinstance(result["answer"], tuple)
-    torch.testing.assert_close(result["answer"][0], torch.tensor([-3.0, 2.0]))
-
-
-def test_rebuild_rejects_missing_segment_handler():
-    """An unresolved driver call must never be dropped during reconstruction."""
-    with ir.Context():
-        module = ir.Module.parse(DRIVER)
-    handlers = {"segment_0": lambda graph, args: [args[0]]}
-    with pytest.raises(NotImplementedError, match="segment_1"):
-        rebuild_fx(module, segment_handlers=handlers)
-
-
-def test_rebuild_rejects_wrong_segment_result_count():
-    """A handler cannot silently substitute a mismatched segment signature."""
-    with ir.Context():
-        module = ir.Module.parse(DRIVER)
-    with pytest.raises(NotImplementedError, match="returned 0 values for 1 results"):
-        rebuild_fx(module, segment_handlers={"segment_0": lambda graph, args: []})

@@ -9,7 +9,7 @@ import vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn
 import vllm.model_executor.layers.rotary_embedding.mrope  # noqa: F401
 from fx_test_utils import call_targets
 from iree.compiler import ir
-from kashi.mlir_to_fx import rebuild_fx
+from mlir_to_fx import rebuild_fx
 from torch.utils import _pytree as pytree
 from vllm.forward_context import override_forward_context
 from vllm.model_executor.layers.mamba.ops.cpu.gdn_attention import (

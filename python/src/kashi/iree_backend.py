@@ -5,7 +5,6 @@ import os
 import tempfile
 import threading
 from contextlib import contextmanager
-from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -330,7 +329,7 @@ def compile_iree_fx(
     )
     functions = _segment_functions(partitioned)
     if not functions:
-        graph = torch.fx.GraphModule(gm, deepcopy(gm.graph))
+        graph = _apply_plan(gm, {}, {})
         return IreeCompilation(
             graph, artifact_dir, None, (), None, None, native_mode, None
         )
@@ -369,9 +368,8 @@ def compile_iree_fx(
     driver = ir.Module.parse(
         (artifact_dir / "driver.mlir").read_text(), partitioned.context
     )
-    block = _segment_functions(driver)["main"].regions[0].blocks[0]
-    schedule = _plan(source, block, functions, handlers)
-    graph = _apply_plan(source, schedule, handlers)
+    plan = _plan(source, driver, functions, handlers)
+    graph = _apply_plan(source, plan, handlers)
     _annotate_kernel_metadata(
         graph,
         artifact_dir,

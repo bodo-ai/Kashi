@@ -22,16 +22,14 @@ from kashi.aliasing import check_in_place, shares_graph_input, view_sources
 
 # vLLM's attention writes its result into ``output`` and returns nothing, which
 # value-semantic MLIR cannot express. ``import_fx`` replaces it with the
-# functional ``kashi::unified_attention``, which returns the result, and
-# ``rebuild_fx`` expands that back into the vLLM op writing a fresh buffer.
+# functional ``kashi::unified_attention``, which returns the result.
 # vLLM's GDN attention ops, which write ``core_attn_out``, are handled the same
 # way through ``kashi`` ops of the same name. Their result shape cannot be
 # derived from their other operands, so the functional ops take it as ``size``,
 # and ``zeroed`` records whether the buffer was zeros or uninitialized.
 # vLLM's ``silu_and_mul``, which writes its first argument, is handled like them.
 # vLLM's ``mrope`` rotates its inputs ``query`` and ``key`` in place. The
-# functional ``kashi::mrope`` returns them, and ``rebuild_fx`` restores the
-# in-place call, without copies, after checking that nothing reads the old ones.
+# functional ``kashi::mrope`` returns them.
 # Triton launches are handled like ``mrope`` (see ``kashi.triton``).
 _VLLM_ATTENTION = "vllm::unified_attention_with_output"
 _GDN_OPS = frozenset({"vllm::cpu_gdn_attention_core", "vllm::qwen_gdn_attention_core"})
@@ -856,7 +854,7 @@ def _functionalize_gdn(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
     The kernel can leave all or part of its output buffer unwritten (e.g. it
     returns early during profiling), so the buffer's initial contents are
     observable. Only safe for a fresh zeros or uninitialized (vLLM's CUDA
-    path) buffer, which ``rebuild_fx`` recreates as recorded in ``zeroed``.
+    path) buffer.
 
     Calls with ``use_aiter``, which write a second buffer, are left unchanged:
     the MLIR does not model their writes.

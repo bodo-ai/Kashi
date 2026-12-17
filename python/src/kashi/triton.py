@@ -8,8 +8,7 @@ when the reconstructed FX graph executes.
 The importer replaces a launch with the functional ``triton_launch_functional``,
 which returns the tensors the kernel writes, when nothing else can observe the
 writes. Written buffers that are only allocated for the launch are not its
-operands: the functional op allocates them. ``rebuild_fx`` restores the
-allocations and the in-place ``triton_launch``, without copies. Other launches
+operands: the functional op allocates them. Other launches
 stay ``triton_launch``, whose writes the MLIR does not model.
 """
 
@@ -175,7 +174,7 @@ def _allocate(size, dtype, device, zero):
 
 def _launch_functional(tensors, integers, sizes, template, allocations, written):
     """Launch on new buffers and copies of the written tensors, and return
-    them. ``rebuild_fx`` restores the in-place launch instead of calling this."""
+    them."""
     from torch._prims_common import clone_preserve_strides
 
     allocated = {index for index, *_ in decode_allocations(sizes, allocations)}

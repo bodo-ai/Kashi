@@ -11,7 +11,7 @@ from fx_test_utils import (
 )
 from kashi import triton as kashi_triton
 from kashi.importer import import_fx
-from kashi.mlir_to_fx import rebuild_fx
+from mlir_to_fx import rebuild_fx
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 triton = pytest.importorskip("triton")

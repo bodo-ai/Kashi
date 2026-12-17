@@ -1,5 +1,4 @@
 from copy import deepcopy
-from dataclasses import dataclass
 
 import torch
 from iree.compiler import ir
@@ -13,6 +12,7 @@ from kashi.importer import (
     _normalize_meta,
     _promote_iree_op,
 )
+from kashi.iree_reassembly import _segment_functions
 
 
 def _prepare_source(gm, decompose_custom_ops):
@@ -36,14 +36,6 @@ def _prepare_source(gm, decompose_custom_ops):
     return torch.fx.GraphModule(gm, graph)
 
 
-@dataclass(frozen=True)
-class _Invocation:
-    symbol: str
-    inputs: tuple[torch.fx.Node, ...]
-    outputs: tuple[torch.fx.Node, ...]
-    members: frozenset[torch.fx.Node]
-
-
 def _source_node(op, nodes, index):
     if not 0 <= index < len(nodes) or nodes[index].op in ("output", "placeholder"):
         raise RuntimeError(f"Invalid FX source ID {index} on {op.operation.name}")
@@ -54,47 +46,46 @@ def _bindings(op, nodes):
     if _SOURCE_ID not in op.attributes:
         return {}
     indices = ir.DenseI64ArrayAttr(op.attributes[_SOURCE_ID])
-    result = {}
-    for value, index in zip(op.results, indices, strict=True):
-        if index == -1:
-            continue
-        result[value] = _source_node(op, nodes, index)
-    return result
+    return {
+        value: _source_node(op, nodes, index)
+        for value, index in zip(op.results, indices, strict=True)
+        if index != -1
+    }
 
 
-def _insertion_point(call, nodes, positions):
-    first = min(positions[node] for node in call.members)
-    last = max(positions[node] for node in call.members)
-    start = max((positions[node] + 1 for node in call.inputs), default=first)
-    start = max(start, first)
-    if start > last:
-        raise RuntimeError(
-            f"Unscheduled input for @{call.symbol} at {nodes[first].name}"
-        )
-    for node in nodes[first:last]:
-        if node not in call.members and _is_impure(node):
-            raise RuntimeError(f"@{call.symbol} crosses effect at {node.name}")
-    anchor = next(node for node in nodes[start : last + 1] if node in call.members)
-    for node in call.members:
-        for user in node.users:
-            if user in call.members:
-                continue
-            if node not in call.outputs:
-                raise RuntimeError(f"@{call.symbol} omits live FX result {node.name}")
-            if positions[user] <= positions[anchor]:
-                raise RuntimeError(f"@{call.symbol} runs after consumer {user.name}")
-    return anchor
+def _bind_region(plan, symbol, inputs, outputs, members):
+    if not members or not members.isdisjoint(plan):
+        raise RuntimeError(f"Missing or overlapping FX region for @{symbol}")
+    first, last = min(members), max(members)
+    anchor = first
+    if inputs:
+        latest = max(inputs)
+        if latest >= last:
+            raise RuntimeError(f"Unscheduled input for @{symbol} at {first.name}")
+        anchor = min(node for node in members if node > latest)
+    node = first
+    while node < last:
+        if node not in members and _is_impure(node):
+            raise RuntimeError(f"@{symbol} crosses effect at {node.name}")
+        node = node.next
+    for node in members:
+        external = node.users.keys() - members
+        if external and node not in outputs:
+            raise RuntimeError(f"@{symbol} omits live FX result {node.name}")
+        if any(user < anchor for user in external):
+            raise RuntimeError(f"@{symbol} runs after a consumer of {node.name}")
+    plan.update(dict.fromkeys(members))
+    plan[anchor] = symbol, inputs, outputs
 
 
-def _plan(gm, block, functions, handlers):
+def _plan(gm, driver, functions, handlers):
+    block = _segment_functions(driver)["main"].regions[0].blocks[0]
     nodes = list(gm.graph.nodes)
-    positions = {node: i for i, node in enumerate(nodes)}
     placeholders = gm.graph.find_nodes(op="placeholder")
     if len(block.arguments) != len(placeholders):
         raise RuntimeError("Driver argument count does not match source FX inputs")
     sources = dict(zip(block.arguments, placeholders, strict=True))
-    schedule = {}
-    covered = set()
+    plan = {}
     for op in block.operations:
         if op.operation.name != "func.call":
             sources.update(_bindings(op, nodes))
@@ -124,46 +115,39 @@ def _plan(gm, block, functions, handlers):
         members = frozenset(
             node for node in owners.union(local.values()) if node.op != "get_attr"
         )
-        if not members or members & covered:
-            raise RuntimeError(f"Missing or overlapping FX region for @{symbol}")
-        call = _Invocation(symbol, inputs, outputs, members)
-        schedule[_insertion_point(call, nodes, positions)] = call
+        _bind_region(plan, symbol, inputs, outputs, members)
         sources.update(zip(op.results, outputs, strict=True))
-        covered.update(members)
     (output,) = gm.graph.find_nodes(op="output")
     expected = [
         node
         for node in pytree.tree_leaves(output.args[0])
-        if isinstance(node, torch.fx.Node) and node in covered
+        if isinstance(node, torch.fx.Node) and node in plan
     ]
     actual = [
         sources[value]
         for value in block.operations[-1].operands
-        if sources.get(value) in covered
+        if sources.get(value) in plan
     ]
     if actual != expected:
         raise RuntimeError(
             f"Driver result {actual} does not match FX output {expected}"
         )
-    return schedule
+    return plan
 
 
-def _apply_plan(gm, schedule, handlers):
-    covered = {node for call in schedule.values() for node in call.members}
+def _apply_plan(gm, plan, handlers):
     graph = torch.fx.Graph()
     values = {}
     for node in gm.graph.nodes:
-        if node in schedule:
-            call = schedule[node]
-            args = [values[source] for source in call.inputs]
-            results = handlers[call.symbol](graph, args)
-            if len(results) != len(call.outputs):
-                raise RuntimeError(
-                    f"@{call.symbol} returned {len(results)} values for "
-                    f"{len(call.outputs)} results"
-                )
-            values.update(zip(call.outputs, results, strict=True))
-        elif node not in covered:
+        if node not in plan:
             values[node] = graph.node_copy(node, values.__getitem__)
+        elif plan[node] is not None:
+            symbol, inputs, outputs = plan[node]
+            results = handlers[symbol](graph, [values[source] for source in inputs])
+            if len(results) != len(outputs):
+                raise RuntimeError(
+                    f"@{symbol} returned {len(results)} values for {len(outputs)} results"
+                )
+            values.update(zip(outputs, results, strict=True))
     graph.lint()
     return torch.fx.GraphModule(gm, graph)
