@@ -1,3 +1,5 @@
+// Partitions a FX graph into segments for compilation with IREE.
+//
 // A segment is one computation compiled by IREE. The Python driver calls these
 // segments and executes operations left between them in their original order.
 // A boundary ends a compiled run, keeping storage-sensitive work in PyTorch.
@@ -139,17 +141,9 @@ bool isExplicitBoundary(StringRef name) {
 }
 
 /// Recognize a dtype change that must produce storage separate from its input.
-/// Dtype means each tensor element's representation. A known f32-to-si32
-/// conversion (32-bit float to signed integer), with no requested layout
-/// change and a matching dtype literal, qualifies. Same-dtype `to` can return
-/// its input when copy=false, so it does not qualify; unknown or nonnumeric
-/// dtypes, conflicting dtype literals, and explicit layout changes also fail.
-///
-/// A real integer/float dtype change needs fresh storage even with copy=false.
-/// This rules out input aliasing, not arbitrary strides. The FX graph importer
-/// rewrites conversions of noncontiguous inputs as `aten._to_copy`, which stays
-/// in the driver because the dense segment interface cannot carry their
-/// strides.
+/// Generally, real dtype changes like float to int get new storage.
+/// Casts to the same dtype with copy=false don't get new storage.
+/// Layout changes also generate new storage.
 bool isValueDtypeConversion(Operation &op) {
   auto cast = dyn_cast<Torch::AtenToDtypeOp>(&op);
   if (!cast) {
@@ -210,8 +204,7 @@ FailureOr<bool> isDriverBoundary(
 /// example, adjacent columns are one element apart and adjacent rows are three
 /// apart. An arbitrary-stride tensor can instead have gaps or a different axis
 /// order. Torch tensor types alone do not retain this information. The marker
-/// proves layout, not safe alias use; constant parameters and reader checks
-/// follow.
+/// proves layout, not safe alias use.
 bool isDenseView(Operation &op) {
   return isa<Torch::AtenViewOp, Torch::AtenReshapeOp, Torch::AtenSelectIntOp,
              Torch::AtenUnsqueezeOp>(op) &&
@@ -244,14 +237,6 @@ bool hasConstantViewParameters(Operation &op, const PartitionPlan &plan) {
 //   %v = torch.aten.view %x, %shape {kashi.dense_view}
 //   %out = torch.aten.relu %v
 //   return %out
-//
-// Here T is the number of rows; the constant %shape = [-1,2,4] splits each
-// row's eight consecutive elements into two groups of four. -1 asks view to
-// infer T from the unchanged element count. The view still executes, but its
-// shared storage is visible only inside the segment; only the fresh relu result
-// crosses the segment interface. Returning %v would instead expose that storage
-// alias. The same reasoning applies to marked reshape, select, and unsqueeze
-// operations with constant parameters.
 //
 /// Remove a view boundary only when ALL its users are safe within one run.
 /// `body` is the original block and `plan` contains its tentative boundaries
@@ -305,10 +290,9 @@ SmallVector<Value> mapped(ValueRange values, const IRMapping &mapping) {
 //   %out = torch.aten.relu %int
 //   return %out
 //
-// %si32 names signed 32-bit integers. The conversion still executes; only the
-// boundary disappears because an actual dtype change cannot alias its input.
-// Unlike the view exception, this does not need all result readers to be local:
-// its fresh storage may safely leave the segment.
+// The boundary can disappear for an actual dtype change since the output
+// cannot alias the input. Unlike the view exception, this does not need all
+// result readers to be local: its fresh storage may safely leave the segment.
 //
 /// Plan runs without changing `body`, rejecting unsupported source operations.
 /// Populate `plan` with constants and tentative driver boundaries first, then

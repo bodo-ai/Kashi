@@ -1,4 +1,4 @@
-// Kashi embeds IREE to compile partitioned Torch MLIR in process. Only the
+// Kashi uses IREE to compile partitioned Torch MLIR. Only the
 // segment module enters IREE's standard pipeline; the driver stays available
 // for Python to rebuild FX. At selected phase boundaries we run registered
 // Kashi passes and capture artifacts, then resume on the same invocation
@@ -163,9 +163,7 @@ constexpr BackendConfig backendConfigs[] = {
      std::nullopt, cpuExtraFlags},
 };
 
-// Used only with StringLiteral flags and IREE's literal phase names. The
-// embedding API accepts nul-terminated strings, not pointer/length pairs.
-/// Expose the backing data of a null-terminated flag or phase name.
+/// The embedding API accepts only nul-terminated strings.
 const char *terminatedData(llvm::StringRef literal) {
   assert(literal.data()[literal.size()] == '\0');
   return literal.data();
@@ -348,12 +346,8 @@ struct PartitionResult {
 };
 
 /// Return the pass pipeline that must run before splitting the original graph.
-/// Inverse shape views and same-dtype casts can be identities even though their
-/// operators may share storage and would otherwise force driver boundaries.
-/// Resolve those identities while their producers and consumers are still in
-/// one graph; after outlining, separate segment functions would hide those
-/// relationships and unnecessary calls would already have been introduced.
-/// Actual dtype changes are not identities and remain for partition planning.
+/// See cpp/plugin directory and search for these strings to see what the
+/// pass does.
 StringLiteral prePartitionPasses() {
   return "kashi-fold-inverse-views,kashi-eliminate-redundant-resize,"
          "kashi-fold-identity-dtype-casts";

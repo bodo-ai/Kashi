@@ -1,24 +1,4 @@
-// A tensor's dtype is the representation of each element, such as a 32-bit
-// float or signed integer. A memory format is a PyTorch storage-order option,
-// such as Contiguous (last index varies fastest) or ChannelsLast (the index
-// representing per-item features varies fastest).
-//
-// "Shared operand checks" means validating a literal destination dtype against
-// the caller's element type and accepting only an absent or Preserve format.
-// Two callers reuse the checks below for different decisions:
-// - Dtype-cast folding removes casts proven to return the input unchanged.
-// - Segment classification decides whether an operation stays in the PyTorch
-//   driver or joins a run of operations compiled together by IREE.
-// See [partitioning](../../specs/partitioning.md) for the algorithm and the
-// separate identity-cast and dtype-change proofs.
-//
-// The checks do not prove contiguity: Preserve can retain a strided layout.
-// This matters for segment classification because the compiled tensor interface
-// carries shapes and element types, not arbitrary strides. The importer keeps
-// known noncontiguous dtype changes in the driver; see
-// [ABI](../../specs/partitioning.md#tensor-layout-and-storage-semantics).
-// Removing an identity cast does not require contiguity because it forwards
-// the exact same tensor, including its layout and storage relationships.
+// Utility functions relating to IREE dtype casting.
 
 #pragma once
 
@@ -32,25 +12,27 @@
 #include "torch-mlir/Dialect/Torch/Utils/Utils.h"
 #include "llvm/Support/MathExtras.h"
 
+// See [partitioning](../../specs/partitioning.md) and 
+// [dtype conversions](../../specs/partitioning.md#dtype-conversions)
+// for the context in which dtype-related optimizations are performed.
+
 namespace kashi {
 
-/// Return whether `cast` requests `elementType` without an explicit layout
-/// change. `cast` is a Torch to.dtype operation; `elementType` is the required
-/// destination MLIR element type. Its dtype operand must be a supported
-/// constant ID, and its memory format must be None or Preserve
-/// (`torch.preserve_format`). For example, Float with `elementType` f32 is
-/// accepted with either format; Long with f32 is rejected because it requests
-/// 64-bit integers instead. Explicit Contiguous or ChannelsLast formats,
-/// runtime dtype/format operands, and unknown IDs are rejected rather than
-/// guessed from the result type.
+/// Returns whether a cast is to the given `elementType` is without an explicit
+/// layout change. 
 ///
-/// This checks the destination operands, not whether the entire cast is safe to
-/// remove or compile. Callers must separately prove identity (including the
-/// input dtype and copy=false) or a genuine dtype change. Preserve does not
-/// establish contiguous storage; the importer and segment interface enforce the
-/// separate layout policy.
+/// `cast` comes from a Torch to.dtype operation;
+/// `elementType` is the required destination MLIR element type. Its dtype
+///   operand must be a supported constant ID, and its memory format must be
+///   None or Preserve (`torch.preserve_format`).
+///   A memory format is a PyTorch storage-order option,
+///   such as Contiguous (last index varies fastest) or ChannelsLast (the index
+///   representing per-item features varies fastest).
 ///
-/// See [dtype conversions](../../specs/partitioning.md#dtype-conversions).
+/// For example, Float with `elementType` f32 is accepted with either format;
+/// Long with f32 is rejected because it requests 64-bit integers instead.
+/// Explicit Contiguous or ChannelsLast formats, runtime dtype/format operands,
+/// and unknown IDs are rejected rather than guessed from the result type.
 static inline bool
 isLayoutPreservingDtypeCast(mlir::torch::Torch::AtenToDtypeOp cast,
                             mlir::Type elementType) {

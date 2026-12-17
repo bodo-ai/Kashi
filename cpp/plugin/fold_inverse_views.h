@@ -8,13 +8,11 @@ class Pass;
 }
 
 namespace kashi {
-/// Return an owning pass instance that removes inverse Torch view pairs before
-/// partitioning the graph into compiled functions. Only straight-line functions
-/// without nested regions are analyzed. Both views must have importer-proven
-/// contiguous layouts and immutable literal shape lists with positive explicit
-/// dimensions and at most one -1 inferred dimension. A pair is retained when
-/// tensor identity, alias mutations, or returned tensor metadata could expose
-/// the difference between the final view and the original tensor.
+/// Create a Kashi pass that uses an original tensor instead of inverse Torch
+/// view pairs.  If nothing uses the intermediate view then the pair is completely
+/// removed.
+/// Both views must have proven contiguous layouts and immutable literal shape
+/// lists and at most one inferred dimension.  
 std::unique_ptr<mlir::Pass> createFoldInverseViewsPass();
 } // namespace kashi
 
