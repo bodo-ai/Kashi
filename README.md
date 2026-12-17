@@ -141,7 +141,7 @@ Set `KASHI_LINT_BUILD_DIR` to reuse an existing compatible Ninja build.
 
 ## Qwen3 with vLLM
 
-Use the FX-to-MLIR-to-FX backend with vLLM's Qwen3 models. This example uses
+Use the experimental IREE backend with vLLM's Qwen3 models. This example uses
 dummy weights.
 
 ```sh
@@ -157,14 +157,13 @@ llm = LLM(
     kv_cache_memory_bytes=256 * 1024 * 1024,
     compilation_config=CompilationConfig(
         mode=CompilationMode.DYNAMO_TRACE_ONCE,
-        backend="kashi.backend.compile_fx",
+        backend="kashi.iree_backend.compile_iree_backend",
     ),
 )
 print(llm.generate(["Hello, my name is"], SamplingParams(max_tokens=4, temperature=0))[0].outputs[0].text)
 PY
 ```
 
-The backend runs the rebuilt FX graph in PyTorch.
 The importer supports dtype-only `Tensor.to(dtype)` conversions, including the
 casts captured in CPU Qwen3 graphs; device and tensor overloads are not supported.
 CPU RMS normalization and gated-activation operations are also normalized to ATen.
@@ -178,8 +177,7 @@ indices.
 imports an FX graph as Torch MLIR and sends the unpartitioned module to the
 embedded native compiler. C++ outlines IREE segments and a driver that retains
 custom operations and alias-sensitive PyTorch operations. The reconstructed
-graph executes on CPU, CUDA, or ROCm. The existing `kashi.backend.compile_fx`
-continues to provide the direct FX-to-MLIR-to-FX round trip.
+graph executes on CPU, CUDA, or ROCm.
 
 Set `KASHI_IREE_EXECUTION` before compilation to select the execution mode.
 CPU graphs use LLVM CPU code for the host and require a system linker.

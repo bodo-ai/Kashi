@@ -8,7 +8,7 @@ vLLM loads backends by qualified name, so a module-level instance is exposed
 through :func:`spy_compile_fx`; pass :data:`VLLM_BACKEND` as the backend name.
 """
 
-from kashi.backend import compile_fx
+from fx_test_utils import compile_fx
 from kashi.importer import import_fx
 
 

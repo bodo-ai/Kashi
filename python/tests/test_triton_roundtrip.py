@@ -2,7 +2,13 @@
 
 import pytest
 import torch
-from fx_test_utils import META_KEYS, RecordExamples, call_targets, round_trip
+from fx_test_utils import (
+    META_KEYS,
+    RecordExamples,
+    call_targets,
+    compile_fx,
+    round_trip,
+)
 from kashi import triton as kashi_triton
 from kashi.importer import import_fx
 from kashi.mlir_to_fx import rebuild_fx
@@ -275,7 +281,6 @@ def test_triton_launch_with_alias_read_after_call_is_rejected(monkeypatch):
 @pytest.mark.parametrize("mode", ["fx", "hip" if torch.version.hip else "cuda", "iree"])
 def test_triton_launch_preserves_mutation_and_dynamic_grid(tmp_path, monkeypatch, mode):
     """A later compiled operation must consume the values written by Triton."""
-    from kashi.backend import compile_fx
     from kashi.iree_backend import compile_iree_fx
 
     monkeypatch.setenv(
