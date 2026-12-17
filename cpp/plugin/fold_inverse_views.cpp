@@ -33,9 +33,6 @@ using kashi::torch_ir::getStraightLineBody;
 /// just the result type: lists are mutable, so their construction operands are
 /// not reliable if another operation can change the list before the view uses
 /// it.
-/// `sizes` is this view result's declared shape. `hasDynamicExtent` comes from
-/// the original/restored tensor type: both view lists must infer one dimension
-/// if that type contains '?', or neither may infer a dimension otherwise.
 ///
 /// Every explicit dimension must be a positive integer literal matching the
 /// type. At most one dimension may be unknown in the type, and its list entry
@@ -148,13 +145,12 @@ struct FoldInverseViews final
   ///
   /// T is the number of tokens (input sequence items) processed, H the number
   /// of independent attention groups ("heads"), and D the number of features in
-  /// each head; here the program supplies H=4 and D=256, not pass-specific
-  /// constants. Each token has 4 consecutive groups of 256 elements. The shape
-  /// operands %flat_shape = [-1,1024] and %head_shape = [-1,4,256] join those
-  /// groups into a row and split the same row back without reordering elements.
-  /// Both -1 entries infer T as the element count divided by 1024, even when T
-  /// is zero. Matching '?' type dimensions without this arithmetic would not
-  /// establish a round trip.
+  /// each head; here H=4 and D=256. Each token has 4 consecutive groups of 256
+  /// elements. Flattening joins those groups into a row of 1024 elements;
+  /// unflattening splits the same row back into the same groups. Both -1
+  /// entries infer T as the element count divided by 1024, even when T is zero.
+  /// Matching '?' type dimensions without this arithmetic would not establish a
+  /// round trip.
   ///
   /// Keep the final view if its identity or a mutation through
   /// an alias is observable, or if it can reach a return: a returned view can
