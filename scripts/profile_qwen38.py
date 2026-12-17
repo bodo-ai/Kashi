@@ -51,6 +51,11 @@ def parse_args():
         help="IREE execution mode. Defaults to KASHI_IREE_EXECUTION "
         "if set, otherwise lets Kashi select its default.",
     )
+    parser.add_argument(
+        "--decompose-custom-op",
+        action="store_true",
+        help="decompose_custom_op flag for Kashi IREE backend",
+    )
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--input-len", type=int, default=128)
     parser.add_argument("--output-len", type=int, default=32)
@@ -67,7 +72,7 @@ def main():
         iree_backend_str = (
             args.iree_backend or os.environ.get("KASHI_IREE_EXECUTION") or "default"
         )
-        backend_prefix = f"kashi-iree-backend-{iree_backend_str}_"
+        backend_prefix = f"kashi-iree-backend-{iree_backend_str}_decompose-{int(args.decompose_custom_op)}_"
     elif args.use_eager_vllm:
         backend_prefix = "vllm-eager_"
     else:
@@ -117,6 +122,7 @@ def main():
             result = compile_iree_fx(
                 gm,
                 output_dir=out / "iree_artifacts",
+                decompose_custom_op=args.decompose_custom_op,
             )
 
             return result.graph.forward
