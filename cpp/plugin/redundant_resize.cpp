@@ -209,10 +209,17 @@ bool isFullSlice(AtenSliceTensorOp slice, ValueTensorType type) {
                   rank);
 }
 
-/// Replace an identity operation with its first operand.
-void forwardInput(Operation *op) {
-  op->getResult(0).replaceAllUsesWith(op->getOperand(0));
+void eraseResize(Operation *op, llvm::SmallVectorImpl<int64_t> &elided) {
+  if (auto ids = op->getAttrOfType<DenseI64ArrayAttr>("kashi.fx_source")) {
+    llvm::append_range(elided, ids.asArrayRef());
+  }
   op->erase();
+}
+
+/// Replace an identity operation with its first operand.
+void forwardInput(Operation *op, llvm::SmallVectorImpl<int64_t> &elided) {
+  op->getResult(0).replaceAllUsesWith(op->getOperand(0));
+  eraseResize(op, elided);
 }
 
 /// Find values whose aliases can reach a mutation or identity observer.
@@ -357,6 +364,7 @@ struct EliminateRedundantResize final
     const auto escaped = findEscapes(body);
     llvm::DenseSet<Value> canonicalResizes;
     llvm::SmallVector<Operation *> dead;
+    llvm::SmallVector<int64_t> elided;
     for (Operation &operation :
          llvm::make_early_inc_range(body.without_terminator())) {
       Operation *op = &operation;
@@ -384,7 +392,7 @@ struct EliminateRedundantResize final
         // strides and storage offset, even for a noncontiguous input.
         if (source == target && !escaped.contains(result) &&
             isFullSlice(slice, source)) {
-          forwardInput(op);
+          forwardInput(op, elided);
         }
         continue;
       }
@@ -400,7 +408,7 @@ struct EliminateRedundantResize final
       ValueRange dims = shape->getOperands();
       if (source == target && !escaped.contains(result) &&
           matchesInputShape(dims, input, source.getSizes())) {
-        forwardInput(op);
+        forwardInput(op, elided);
         continue;
       }
       if (!proveResize(dims, input, result, shapes, observed)) {
@@ -411,7 +419,23 @@ struct EliminateRedundantResize final
         bypassResize(op, input, dead);
       }
     }
-    llvm::for_each(dead, [](Operation *op) { op->erase(); });
+    for (Operation *op : dead) {
+      eraseResize(op, elided);
+    }
+    recordElisions(body.getParentOp(), elided);
+  }
+
+  static void recordElisions(Operation *function,
+                             llvm::SmallVectorImpl<int64_t> &elided) {
+    if (elided.empty()) {
+      return;
+    }
+    if (auto prior =
+            function->getAttrOfType<DenseI64ArrayAttr>("kashi.fx_elided")) {
+      llvm::append_range(elided, prior.asArrayRef());
+    }
+    function->setAttr("kashi.fx_elided",
+                      DenseI64ArrayAttr::get(function->getContext(), elided));
   }
 };
 } // namespace

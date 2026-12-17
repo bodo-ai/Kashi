@@ -7,7 +7,6 @@ from torch.utils import _pytree as pytree
 from kashi import decompose
 from kashi.importer import (
     _SOURCE_ID,
-    _SOURCE_OWNER,
     _is_impure,
     _normalize_meta,
     _promote_iree_op,
@@ -96,28 +95,27 @@ def _plan(gm, driver, functions, handlers):
         symbol = ir.FlatSymbolRefAttr(op.attributes["callee"]).value
         if symbol not in functions or symbol not in handlers:
             raise RuntimeError(f"Missing compiled segment or handler for @{symbol}")
-        body = functions[symbol].regions[0].blocks[0]
-        returned = body.operations[-1].operands
-        for actual, formal in ((op.operands, body.arguments), (op.results, returned)):
-            if [v.type for v in actual] != [v.type for v in formal]:
+        signature = ir.FunctionType(
+            ir.TypeAttr(functions[symbol].attributes["function_type"]).value
+        )
+        for actual, formal in (
+            (op.operands, signature.inputs),
+            (op.results, signature.results),
+        ):
+            if [v.type for v in actual] != list(formal):
                 raise RuntimeError(f"Segment ABI mismatch for @{symbol}")
-        local = {}
-        owners = set()
-        for member in body.operations:
-            local.update(_bindings(member, nodes))
-            if _SOURCE_OWNER in member.attributes:
-                index = ir.IntegerAttr(member.attributes[_SOURCE_OWNER]).value
-                owners.add(_source_node(member, nodes, index))
         try:
             inputs = tuple(sources[v] for v in op.operands)
-            outputs = tuple(local[v] for v in returned)
+            bindings = _bindings(op, nodes)
+            outputs = tuple(bindings[v] for v in op.results)
+            indices = ir.DenseI64ArrayAttr(op.attributes["kashi.fx_members"])
         except KeyError as error:
             raise RuntimeError(
                 f"Missing FX provenance for @{symbol}: {error}"
             ) from error
-        members = frozenset(
-            node for node in owners.union(local.values()) if node.op != "get_attr"
-        )
+        members = frozenset(_source_node(op, nodes, index) for index in indices)
+        if not members.issuperset(outputs):
+            raise RuntimeError(f"Unowned FX result for @{symbol}")
         _bind_region(plan, symbol, inputs, outputs, members)
         sources.update(zip(op.results, outputs, strict=True))
     (output,) = gm.graph.find_nodes(op="output")

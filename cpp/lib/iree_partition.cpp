@@ -284,6 +284,39 @@ LogicalResult computeSegmentABI(const PartitionPlan &plan, size_t index,
   return success();
 }
 
+void collectSources(Operation *op, SmallVectorImpl<int64_t> &ids) {
+  if (auto owner = op->getAttrOfType<IntegerAttr>("kashi.fx_owner")) {
+    ids.push_back(owner.getInt());
+  }
+  if (auto sources = op->getAttrOfType<DenseI64ArrayAttr>("kashi.fx_source")) {
+    for (int64_t id : sources.asArrayRef()) {
+      if (id >= 0) {
+        ids.push_back(id);
+      }
+    }
+  }
+}
+
+LogicalResult verifySources(func::FuncOp main) {
+  auto expected = main->getAttrOfType<DenseI64ArrayAttr>("kashi.fx_expected");
+  if (!expected) {
+    return success();
+  }
+  SmallVector<int64_t> actual;
+  for (Operation &op : main.front().without_terminator()) {
+    collectSources(&op, actual);
+  }
+  if (auto removed =
+          main->getAttrOfType<DenseI64ArrayAttr>("kashi.fx_elided")) {
+    llvm::append_range(actual, removed.asArrayRef());
+  }
+  llvm::sort(actual);
+  if (expected.asArrayRef() != ArrayRef<int64_t>(actual)) {
+    return main.emitError("pre-partition rewrite changed FX provenance");
+  }
+  return success();
+}
+
 /// Clone a segment body and return its live outputs.
 void populateSegmentBody(Segment &segment, const ConstantOps &constants,
                          const llvm::DenseSet<Operation *> &neededConstants,
@@ -351,6 +384,23 @@ void callSegment(OpBuilder &builder, Location loc, const Segment &segment,
   }
   auto call = func::CallOp::create(builder, loc, segment.function,
                                    mapped(segment.inputs, mapping));
+  SmallVector<int64_t> members;
+  for (Operation *op : segment.ops) {
+    collectSources(op, members);
+  }
+  if (!members.empty()) {
+    SmallVector<int64_t> outputs;
+    for (Value value : segment.outputs) {
+      auto result = cast<OpResult>(value);
+      auto sources = result.getOwner()->getAttrOfType<DenseI64ArrayAttr>(
+          "kashi.fx_source");
+      int64_t index = result.getResultNumber();
+      outputs.push_back(sources && index < sources.size() ? sources[index]
+                                                          : -1);
+    }
+    call->setAttr("kashi.fx_members", builder.getDenseI64ArrayAttr(members));
+    call->setAttr("kashi.fx_source", builder.getDenseI64ArrayAttr(outputs));
+  }
   // The same ABI order binds return operand i to call result i and restores
   // its source SSA identity for custom ops and later segment calls.
   mapping.map(segment.outputs, call.getResults());
@@ -403,7 +453,8 @@ FailureOr<Partition> partitionTorchModule(
   }
 
   PartitionPlan plan;
-  if (failed(classifySourceOps(body, plan, schema))) {
+  if (failed(verifySources(main)) ||
+      failed(classifySourceOps(body, plan, schema))) {
     return failure();
   }
 
@@ -415,6 +466,10 @@ FailureOr<Partition> partitionTorchModule(
   }
 
   buildDriver(*result.driver, plan, main, ret);
+  result.segments->walk([](Operation *op) {
+    op->removeAttr("kashi.fx_source");
+    op->removeAttr("kashi.fx_owner");
+  });
   if (failed(verify(*result.driver))) {
     return failure();
   }

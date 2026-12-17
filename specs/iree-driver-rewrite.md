@@ -49,6 +49,12 @@ Distinguish a call from its callee: two calls to one function have separate resu
 
 The importer owns the source map. Propagate IDs through normalization, decomposition and outlining; record membership while outlining rather than inferring it from optimized kernels. Python resolves IDs against the exact graph that was imported. Do not annotate or mutate the caller's graph. Driver returns provide a consistency check on value bindings; the original FX output node determines Python nesting.
 
+## Pre-partition pass contract
+
+Only rewrites that account for their FX bindings can run before outlining. Import records the sorted multiset of tracked result and owner IDs on `@main`. A rewrite that preserves a result must preserve its ID. Redundant-resize elimination records erased IDs separately, including identity forwarding and dead intermediates in view chains. A bypassed view with a side user is still live and must not be counted as erased. Before outlining, compare the surviving IDs plus the explicitly elided IDs with the import inventory. Reject a mismatch before emitting artifacts. This checks coverage, not semantic equivalence: preserving the right ID on the right result is still the rewrite author's responsibility.
+
+The driver call freezes region membership and the source ID for each result, in ABI order. Its SSA operands bind the inputs. Python checks the callee signature but never scans its body. Strip FX attributes from the compiled module before lowering. Put fusion, CSE and other many-to-one rewrites after this boundary unless they implement and test a complete source mapping. Source locations are diagnostics only.
+
 ## Planning and validation
 
 1. Resolve each driver call to its handler and source region. Classify every other live driver value as a source value, a segment result or a supported literal. Compiler-only helpers must be internal to a segment or resolve to an existing binding. Never synthesize arbitrary Torch operations from the driver.

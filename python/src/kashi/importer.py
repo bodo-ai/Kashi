@@ -119,14 +119,20 @@ class _SourceImporter(GraphNodeImporter):
             else:
                 bindings[value] = node.meta[_SOURCE_ID]
         with self._c:
+            expected = []
             for op in self._b.operations:
                 if op.results and op.results[0] in owners:
+                    expected.append(owners[op.results[0]])
                     op.attributes[_SOURCE_OWNER] = ir.IntegerAttr.get(
                         ir.IntegerType.get_signless(64), owners[op.results[0]]
                     )
                 sources = [bindings.get(result, -1) for result in op.results]
                 if any(index >= 0 for index in sources):
                     op.attributes[_SOURCE_ID] = ir.DenseI64ArrayAttr.get(sources)
+                    expected.extend(index for index in sources if index >= 0)
+            self._b.owner.attributes["kashi.fx_expected"] = ir.DenseI64ArrayAttr.get(
+                sorted(expected)
+            )
 
 
 def _import_fx(

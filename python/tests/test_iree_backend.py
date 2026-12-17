@@ -201,6 +201,8 @@ def test_mixed_driver_preserves_mutation_and_source_metadata(tmp_path):
     [
         ("handler", "handler for @segment_0"),
         ("source", "Missing FX provenance for @segment_0"),
+        ("members", "Missing FX provenance for @segment_0"),
+        ("owner", "Unowned FX result for @segment_0"),
         ("input", "Missing FX provenance for @segment_0"),
         ("abi", "ABI mismatch for @segment_0"),
         ("result", "does not match FX output"),
@@ -218,28 +220,33 @@ def test_invalid_plan_leaves_source_intact(fault, message):
     output.args = (neg,)
     gm.recompile()
     tensor = "!torch.vtensor<[2,2],f32>"
-    source = "" if fault == "source" else "{kashi.fx_source = array<i64: 2>}"
+    attrs = []
+    if fault != "source":
+        attrs.append("kashi.fx_source = array<i64: 2>")
+    if fault != "members":
+        attrs.append(f"kashi.fx_members = array<i64: {1 if fault == 'owner' else 2}>")
+    call_attrs = "{" + ", ".join(attrs) + "}"
     view = "" if fault == "input" else "{kashi.fx_source = array<i64: 1>}"
     returned = "%v" if fault == "result" else "%y"
     with ir.Context():
         module = ir.Module.parse(f"""
 module {{
   func.func @segment_0(%x: {tensor}) -> {tensor} {{
-    %n = torch.aten.neg %x {source} : {tensor} -> {tensor}
+    %n = torch.aten.neg %x : {tensor} -> {tensor}
     return %n : {tensor}
   }}
   func.func @main(%x: {tensor}) -> {tensor} {{
     %v = torch.aten.relu %x {view} : {tensor} -> {tensor}
-    %y = call @segment_0(%v) : ({tensor}) -> {tensor}
+    %y = call @segment_0(%v) {call_attrs} : ({tensor}) -> {tensor}
     return {returned} : {tensor}
   }}
 }}
 """)
         functions = _segment_functions(module)
-        block = functions["main"].regions[0].blocks[0]
         if fault == "abi":
-            functions["segment_0"] = functions["main"]
-            block.arguments[0].set_type(ir.Type.parse("!torch.vtensor<[4],f32>"))
+            functions["segment_0"].attributes["function_type"] = ir.TypeAttr.get(
+                ir.FunctionType.get([], [])
+            )
         handlers = {} if fault == "handler" else {"segment_0": torch.neg}
         with pytest.raises(RuntimeError, match=message):
             _plan(gm, module, functions, handlers)
