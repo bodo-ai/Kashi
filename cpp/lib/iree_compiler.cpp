@@ -213,6 +213,14 @@ void configureBackend(const Session &session, const BackendConfig &backend,
 #endif
   llvm::SmallVector<const char *, 4> flags = {
       terminatedData(backend.deviceFlag)};
+  if (backend.backend != IreeBackend::VMVX) {
+    // Direct launches never run VM module initializers. Keep constant
+    // expressions in their segments unless ordinary folding removes them.
+    flags.push_back("--iree-opt-const-expr-hoisting=false");
+    // The VM can bind subranges of a shared allocation. FX instead passes
+    // each logical tensor's own pointer; keep those bindings independent.
+    flags.push_back("--iree-scheduling-optimize-bindings=false");
+  }
   llvm::SmallString<32> archFlag;
   if (backend.architectureFlag && architecture) {
     archFlag += *backend.architectureFlag;
