@@ -194,13 +194,17 @@ def decompose_custom_ops(graph: torch.fx.Graph) -> None:
     The graph must already contain ATen ``OpOverload`` targets with ``meta["val"]`` on
     every value node, as produced by the importer's normalization.
     """
+    _decompose(graph, _DECOMPOSITIONS)
+
+
+def _decompose(graph, rules):
     position = {node: i for i, node in enumerate(graph.nodes)}
     counts = Counter()
     for op in list(graph.nodes):
         if op.op != "call_function" or not isinstance(op.target, torch._ops.OpOverload):
             continue
         name = op.target.name()
-        rule = _DECOMPOSITIONS.get(name)
+        rule = rules.get(name)
         if rule is None:
             continue
         # Add tag to decomposed nodes indicating the operator they originated from, for

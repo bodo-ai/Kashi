@@ -6,7 +6,12 @@ from dataclasses import dataclass
 
 import torch
 from iree.compiler import ir
-from iree.compiler.extras.fx_importer import ContextCache, FxImporter, IrType
+from iree.compiler.extras.fx_importer import (
+    ContextCache,
+    FxImporter,
+    GraphNodeImporter,
+    IrType,
+)
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import get_opaque_type_name, register_opaque_type
 from torch._opaque_base import OpaqueBase
@@ -109,17 +114,46 @@ def import_fx(
     return _import_fx(gm, decompose_custom_ops=decompose_custom_ops)
 
 
+_SOURCE_ID = "kashi.fx_source"
+_SOURCE_OWNER = "kashi.fx_owner"
+
+
+class _SourceImporter(GraphNodeImporter):
+    def import_nodes(self, nodes, **kwargs):
+        super().import_nodes(nodes, **kwargs)
+        bindings = {}
+        owners = {}
+        for (node, _), value in self._v.items():
+            if _SOURCE_ID not in node.meta or not isinstance(value, ir.Value):
+                continue
+            if node in self._multi_result_nodes:
+                owners[value] = node.meta[_SOURCE_ID]
+            else:
+                bindings[value] = node.meta[_SOURCE_ID]
+        with self._c:
+            for op in self._b.operations:
+                if op.results and op.results[0] in owners:
+                    op.attributes[_SOURCE_OWNER] = ir.IntegerAttr.get(
+                        ir.IntegerType.get_signless(64), owners[op.results[0]]
+                    )
+                sources = [bindings.get(result, -1) for result in op.results]
+                if any(index >= 0 for index in sources):
+                    op.attributes[_SOURCE_ID] = ir.DenseI64ArrayAttr.get(sources)
+
+
 def _import_fx(
     gm: torch.fx.GraphModule,
     *,
     decompose_custom_ops: bool = False,
     promote_iree_sigmoid: bool = False,
+    track_sources: bool = False,
 ) -> ImportedModule:
     """Import a graph, optionally correcting IREE's low-precision sigmoid lowering."""
     normalized = _normalize(
         gm,
         decompose_custom_ops=decompose_custom_ops,
         promote_iree_sigmoid=promote_iree_sigmoid,
+        track_sources=track_sources,
     )
     (output,) = normalized.graph.find_nodes(op="output")
     # FxImporter represents FX graph outputs as a sequence of MLIR function results.
@@ -130,7 +164,9 @@ def _import_fx(
     # IREE's graph importer flattens only the outermost container. Flatten all
     # output pytrees here so reconstruction can restore nested structures.
     output.args = (tuple(leaves),)
-    importer = FxImporter()
+    importer = FxImporter(
+        graph_node_importer_cls=_SourceImporter if track_sources else None
+    )
     _use_opaque_types(importer)
     importer.import_graph_module(normalized)
     return ImportedModule(importer.module, out_spec)
@@ -178,6 +214,7 @@ def _normalize(
     *,
     decompose_custom_ops: bool = False,
     promote_iree_sigmoid: bool = False,
+    track_sources: bool = False,
 ) -> torch.fx.GraphModule:
     """Normalize a raw Dynamo FX graph into a form supported by FxImporter.
 
@@ -191,7 +228,12 @@ def _normalize(
     specific vLLM ones, before any decomposition.
     """
     graph = torch.fx.Graph()
-    output = graph.graph_copy(gm.graph, {})
+    copied = {}
+    output = graph.graph_copy(gm.graph, copied)
+    if track_sources:
+        for index, original in enumerate(gm.graph.nodes):
+            if original in copied:
+                copied[original].meta[_SOURCE_ID] = index
     graph.output(output)
     _expand_split_outputs(graph)
 

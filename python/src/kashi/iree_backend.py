@@ -5,6 +5,7 @@ import os
 import tempfile
 import threading
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from iree.compiler import ir
 
 from kashi import _native
 from kashi.importer import _import_fx
+from kashi.iree_plan import _apply_plan, _plan, _prepare_source
 from kashi.iree_reassembly import (
     IreeKernel,
     _segment_functions,
@@ -21,7 +23,6 @@ from kashi.iree_reassembly import (
     _view_root,
     flow_segment_handlers,
 )
-from kashi.mlir_to_fx import rebuild_fx
 
 _ROCM_LINKER_LOCK = threading.Lock()
 
@@ -255,9 +256,8 @@ def compile_iree_fx(
     mode = os.environ.get("KASHI_IREE_EXECUTION")
     if mode is not None and mode not in ("native", "cuda", "hip"):
         raise ValueError(f"Invalid KASHI_IREE_EXECUTION: {mode!r}")
-    imported = _import_fx(
-        gm, decompose_custom_ops=decompose_custom_ops, promote_iree_sigmoid=True
-    )
+    source = _prepare_source(gm, decompose_custom_ops)
+    imported = _import_fx(source, track_sources=True)
     if not imported.module.operation.verify():
         raise RuntimeError(
             f"Verification failed for imported module:\n{imported.module}"
@@ -328,10 +328,9 @@ def compile_iree_fx(
     partitioned = ir.Module.parse(
         (artifact_dir / "partitioned.mlir").read_text(), ir.Context()
     )
-    driver = ir.Module.parse((artifact_dir / "driver.mlir").read_text(), ir.Context())
     functions = _segment_functions(partitioned)
     if not functions:
-        graph = rebuild_fx(driver, imported.out_spec, segment_handlers={})
+        graph = torch.fx.GraphModule(gm, deepcopy(gm.graph))
         return IreeCompilation(
             graph, artifact_dir, None, (), None, None, native_mode, None
         )
@@ -367,7 +366,12 @@ def compile_iree_fx(
         flow_ir.read_text(), device=device, kernel_factory=kernel_factory
     )
     handlers = _preserve_segment_results(handlers, functions)
-    graph = rebuild_fx(driver, imported.out_spec, segment_handlers=handlers)
+    driver = ir.Module.parse(
+        (artifact_dir / "driver.mlir").read_text(), partitioned.context
+    )
+    block = _segment_functions(driver)["main"].regions[0].blocks[0]
+    schedule = _plan(source, block, functions, handlers)
+    graph = _apply_plan(source, schedule, handlers)
     _annotate_kernel_metadata(
         graph,
         artifact_dir,

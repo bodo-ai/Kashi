@@ -401,6 +401,39 @@ def _vllm_attention(q, k, v, name):
     return out.view(3, 8)
 
 
+def test_iree_retains_attention_buffer_between_segments(tmp_path):
+    from kashi.iree_backend import compile_iree_fx
+
+    def body(q, k, v, name):
+        projected = torch.ops.aten.neg.default(q)
+        out = torch.empty(3, 2, 4)
+        ATTENTION(projected, k, v, out, name)
+        return torch.ops.aten.relu.default(out), out
+
+    gm = _capture_attention(body, dynamic=False)
+    compiled = compile_iree_fx(gm, output_dir=tmp_path)
+    assert compiled.kernel_manifest is not None
+
+    class Run(torch.fx.Interpreter):
+        def call_function(self, target, args, kwargs):
+            if target is ATTENTION or target is ATTENTION.default:
+                self.buffer = args[3]
+                self.buffer.copy_(args[0])
+                return None
+            return super().call_function(target, args, kwargs)
+
+    x = torch.arange(-12.0, 12.0).reshape(3, 2, 4)
+    args = [
+        x if isinstance(node.meta.get("example_value"), torch.Tensor) else None
+        for node in gm.graph.find_nodes(op="placeholder")
+    ]
+    run = Run(compiled.graph)
+    result, buffer = run.run(*args)
+    assert buffer is run.buffer
+    torch.testing.assert_close(buffer, -x)
+    torch.testing.assert_close(result, (-x).relu())
+
+
 def test_import_fx_functionalizes_vllm_attention():
     gm = _capture_attention(_vllm_attention)
     result = import_fx(gm)
