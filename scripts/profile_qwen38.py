@@ -122,7 +122,7 @@ def main():
             result = compile_iree_fx(
                 gm,
                 output_dir=out / "iree_artifacts",
-                decompose_custom_op=args.decompose_custom_op,
+                decompose_custom_ops=args.decompose_custom_op,
             )
 
             return result.graph.forward
