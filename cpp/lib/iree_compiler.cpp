@@ -346,15 +346,8 @@ struct PartitionResult {
 };
 
 /// Return the pass pipeline that must run before splitting the original graph.
-/// Inverse shape views and same-dtype casts can be identities even though their
-/// operators may share storage and would otherwise force driver boundaries.
-/// Resolve those identities while their producers and consumers are still in
-/// one graph; after outlining, separate segment functions would hide those
-/// relationships and unnecessary calls would already have been introduced.
-/// Actual dtype changes are not identities and remain for partition planning.
-/// Normalization sinking only reorders Torch operations, so its alias and
-/// use-order proofs apply equally to CPU, CUDA, ROCm, and VMVX targets.
-/// See specs/partitioning.md for pass order and the boundary/storage contract.
+/// See cpp/plugin directory and search for these strings to see what the
+/// pass does.
 StringLiteral prePartitionPasses() {
   return "kashi-fold-inverse-views,kashi-eliminate-redundant-resize,"
          "kashi-fold-identity-dtype-casts,kashi-sink-rotary-normalization";
@@ -396,8 +389,6 @@ checkpointPasses(Phase phase, IreeBackend backend,
     }
     return StringLiteral("kashi-verify-segments");
   case Phase::GlobalOptimization:
-    // Rewrite tensor dataflow before IREE groups it into kernel dispatches.
-    // Device-specific scheduling remains IREE's job on every target backend.
     return StringLiteral("kashi-fuse-whole-head-rope");
   case Phase::Flow:
     if (testPipeline == IreeTestPipeline::FailAtFlow) {
