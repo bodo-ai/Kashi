@@ -1,3 +1,6 @@
+// Create PassWrappers for Kashi passes and register them 
+// so MLIR can use them.
+
 #include "../lib/iree_dtype_cast.h"
 #include "fold_inverse_views.h"
 #include "fuse_whole_head_rope.h"
@@ -35,40 +38,12 @@ struct FoldIdentityDtypeCasts final
   StringRef getDescription() const override {
     return "Fold Torch dtype casts that return their input";
   }
-  /// Remove proven identity casts before graph partitioning, which groups
-  /// arithmetic into separately compiled functions. ATen's operation schema
-  /// must describe to.dtype as potentially aliasing because its options
-  /// determine whether it returns the input or allocates storage. Leaving even
-  /// an identity cast in place can therefore split adjacent arithmetic into
-  /// separate groups; removing it after partitioning would not rejoin the
-  /// resulting functions.
-  ///
-  /// Before (Torch IR; types, scalar definitions and default operands
-  /// abbreviated):
-  /// \code
-  ///   %x = torch.aten.neg %input                    // tensor<[?,256],f32>
-  ///   %cast = torch.aten.to.dtype %x, %f32, %false, %false, %none
-  ///       // dtype literal 6 (f32), non_blocking=false, copy=false, no format.
-  ///   %out = torch.aten.mul.Tensor %cast, %weight   // tensor<[?,256],f32>
-  ///
-  /// After:
-  ///   %x = torch.aten.neg %input
-  ///   %out = torch.aten.mul.Tensor %x, %weight
-  /// \endcode
-  ///
-  /// Here '?' is an unknown runtime row count, each row has 256 elements, and
-  /// f32 means 32-bit floating-point elements. Require identical input/result
-  /// Torch tensor types with a known element type, a recognized literal dtype
-  /// naming that same element type, and literal copy=false. The memory format
-  /// must be absent or literal Preserve, meaning keep the existing storage
-  /// ordering rather than request a new layout. Unknown dtype, copy, or format
-  /// operands do not establish an identity, even if result types match.
+  /// Remove proven identity casts before graph partitioning.
+  /// ATen's operation schema describes to.dtype as potentially aliasing and
+  /// therefore would cause a partition.
   ///
   /// copy=true must remain because allocation creates a distinct tensor whose
-  /// identity and response to later mutations differ. A layout request may also
-  /// require reordered storage. In the accepted case no new object or storage
-  /// is created at all, so forwarding remains safe even for returned tensors,
-  /// identity tests, and mutations; no unobserved-alias assumption is needed.
+  /// identity and response to later mutations differ.
   void runOnOperation() override {
     namespace Torch = torch::Torch;
     getOperation().walk([](Torch::AtenToDtypeOp cast) {

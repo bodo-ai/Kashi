@@ -6,3 +6,5 @@ dist/
 __pycache__/
 # roborev snapshots
 /.roborev/
+/.cache/
+/.vscode/

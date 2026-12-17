@@ -1,3 +1,5 @@
+// Partitions a FX graph into segments for compilation with IREE.
+//
 // A segment is one computation compiled by IREE. The Python driver calls these
 // segments and executes operations left between them in their original order.
 // A boundary ends a compiled run, keeping storage-sensitive work in PyTorch.
@@ -139,17 +141,9 @@ bool isExplicitBoundary(StringRef name) {
 }
 
 /// Recognize a dtype change that must produce storage separate from its input.
-/// Dtype means each tensor element's representation. A known f32-to-si32
-/// conversion (32-bit float to signed integer), with no requested layout
-/// change and a matching dtype literal, qualifies. Same-dtype `to` can return
-/// its input when copy=false, so it does not qualify; unknown or nonnumeric
-/// dtypes, conflicting dtype literals, and explicit layout changes also fail.
-///
-/// A real integer/float dtype change needs fresh storage even with copy=false.
-/// This rules out input aliasing, not arbitrary strides. The FX graph importer
-/// rewrites conversions of noncontiguous inputs as `aten._to_copy`, which stays
-/// in the driver because the dense segment interface cannot carry their
-/// strides.
+/// Generally, real dtype changes like float to int get new storage.
+/// Casts to the same dtype with copy=false don't get new storage.
+/// Layout changes also generate new storage.
 bool isValueDtypeConversion(Operation &op) {
   auto cast = dyn_cast<Torch::AtenToDtypeOp>(&op);
   if (!cast) {
@@ -210,8 +204,7 @@ FailureOr<bool> isDriverBoundary(
 /// example, adjacent columns are one element apart and adjacent rows are three
 /// apart. An arbitrary-stride tensor can instead have gaps or a different axis
 /// order. Torch tensor types alone do not retain this information. The marker
-/// proves layout, not safe alias use; constant parameters and reader checks
-/// follow.
+/// proves layout, not safe alias use.
 bool isDenseView(Operation &op) {
   return isa<Torch::AtenViewOp, Torch::AtenReshapeOp, Torch::AtenSelectIntOp,
              Torch::AtenUnsqueezeOp>(op) &&

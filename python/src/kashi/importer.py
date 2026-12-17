@@ -305,18 +305,13 @@ def _normalize(
 def _keep_strided_dtype_changes_in_driver(graph: torch.fx.Graph) -> None:
     """Keep conversions of noncontiguous inputs in the PyTorch driver.
 
-    A dtype is the representation of each tensor element, such as 16-bit
-    bfloat16 versus 32-bit float. A real dtype change needs new storage, so
+    A real dtype change needs new storage, so
     the C++ partitioner can normally keep it with neighboring arithmetic
-    instead of cutting the graph because ``to.dtype`` might return an alias.
+    instead of partitioning the graph because ``to.dtype`` might return an alias.
 
     That storage-independence proof says nothing about the INPUT layout.
-    A transpose or a slice can leave noncontiguous data: logical neighbors
-    need not occupy adjacent addresses. Here "compiled segment interface" means
-    the input/output contract between the Python driver and a function created
-    by the C++ partitioner for IREE compilation. It carries tensor shapes and
-    element types, but not arbitrary strides (the memory steps along each
-    dimension). Passing noncontiguous storage as ordinary dense storage would
+    A transpose or a slice can leave noncontiguous data.
+    Passing noncontiguous storage as ordinary dense storage would
     give a kernel the wrong element addresses unless it were explicitly repacked.
     See [partitioning](../../../specs/partitioning.md), sections "Tensor layout
     and storage semantics" and "Noncontiguous dtype changes".

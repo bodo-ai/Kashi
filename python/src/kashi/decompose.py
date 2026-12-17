@@ -356,9 +356,7 @@ def _vllm_rotary_embedding(emit: _Emitter, args: list) -> dict:
 def _mrope(emit: _Emitter, args: list) -> dict:
     """Expose multimodal rotary position encoding (MRoPE) as tensor operations.
 
-    Attention compares a query vector for an input item, or token, with key
-    vectors for other tokens. Each vector is divided into independently used
-    groups called heads. Rotary position encoding adds location information by
+    Rotary position encoding adds location information by
     rotating pairs of numeric components (channels) within each head. MRoPE
     chooses a time, image-row, or image-column position for each rotated pair,
     allowing a token to represent a location in text, an image, or a video.

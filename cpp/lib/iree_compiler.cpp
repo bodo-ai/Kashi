@@ -1,4 +1,4 @@
-// Kashi embeds IREE to compile partitioned Torch MLIR in process. Only the
+// Kashi uses IREE to compile partitioned Torch MLIR. Only the
 // segment module enters IREE's standard pipeline; the driver stays available
 // for Python to rebuild FX. At selected phase boundaries we run registered
 // Kashi passes and capture artifacts, then resume on the same invocation
@@ -163,9 +163,7 @@ constexpr BackendConfig backendConfigs[] = {
      std::nullopt, cpuExtraFlags},
 };
 
-// Used only with StringLiteral flags and IREE's literal phase names. The
-// embedding API accepts nul-terminated strings, not pointer/length pairs.
-/// Expose the backing data of a null-terminated flag or phase name.
+/// The embedding API accepts only nul-terminated strings.
 const char *terminatedData(llvm::StringRef literal) {
   assert(literal.data()[literal.size()] == '\0');
   return literal.data();
