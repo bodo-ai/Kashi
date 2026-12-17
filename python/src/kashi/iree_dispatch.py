@@ -201,7 +201,18 @@ def _offset_constants(body, binding_args, constant_indices, export):
                 expressions[result] = source
             continue
         if count:
-            _unsupported(export, f"multi-result stream operation {op}")
+            # Other multi-result operations (e.g. a fused linalg.generic that
+            # writes several outputs) are payload computation. Conservatively
+            # make every result depend on all operands, so any push constant
+            # they read counts as used and cannot be zeroed as an offset.
+            if op == "stream.binding.subspan":
+                _unsupported(export, f"multi-result stream operation {op}")
+            refs = re.findall(_SSA, rhs)
+            for index in range(int(count)):
+                definitions[f"{name}#{index}"] = refs
+                expressions[f"{name}#{index}"] = rhs
+            operations.append((op, rhs))
+            continue
         if op == "stream.binding.subspan":
             # The resulting dispatch tensor represents the whole binding, not
             # a use of the allocator offset by the payload computation.
@@ -693,9 +704,14 @@ def _create_kernel(executable, export, metadata, launch, backend, module):
         # device from; a GPU export needs a tensor to pick the CUDA device.
         if not tensors and backend == "cpu":
             device = torch.device("cpu")
-        elif not tensors or tensors[0].device.type != (
-            "cpu" if backend == "cpu" else "cuda"
-        ):
+        elif not tensors:
+            # Generator kernels (e.g. arange from a decomposed op) take no
+            # tensors. The driver launch uses the current context, so place
+            # the outputs on the current device to match it.
+            if not torch.cuda.is_available():
+                _unsupported(export, f"missing {backend.upper()} tensor device")
+            device = torch.device("cuda", torch.cuda.current_device())
+        elif tensors[0].device.type != ("cpu" if backend == "cpu" else "cuda"):
             _unsupported(export, f"missing {backend.upper()} tensor device")
         else:
             device = tensors[0].device
@@ -703,13 +719,14 @@ def _create_kernel(executable, export, metadata, launch, backend, module):
             _unsupported(export, "mixed input devices")
         if any(not tensor.is_contiguous() for tensor in tensors):
             _unsupported(export, "non-contiguous tensor binding")
-        inputs, scalars, dynamic_dims = [], [], []
-        for arg, specification in zip(args, flow_args):
+        inputs, input_positions, scalars, dynamic_dims = [], [], [], []
+        for position, (arg, specification) in enumerate(zip(args, flow_args)):
             if "!iree_tensor_ext.dispatch.tensor<" in specification:
                 if not isinstance(arg, torch.Tensor):
                     _unsupported(export, f"non-tensor binding {specification}")
                 dynamic_dims.extend(_validate_tensor(arg, specification, export))
                 inputs.append(arg)
+                input_positions.append(position)
             else:
                 scalars.extend(
                     _pack_scalar(arg, _scalar_type(specification, export), export)
@@ -776,6 +793,23 @@ def _create_kernel(executable, export, metadata, launch, backend, module):
                 _unsupported(export, "unmapped flow scalar constants")
             grid = _grid(count_args, count_body, maps, workload, export)
             if all(grid):
+                # Views such as one row of a [3, N] positions tensor can start
+                # below the alignment the kernel was compiled to assume. Copy
+                # such read-only inputs into an aligned buffer; a tied input is
+                # updated in place, so it cannot be replaced by a copy.
+                tied_positions = set(tied_operands) - {-1}
+                for index, (position, alignment) in enumerate(
+                    zip(input_positions, aligns)
+                ):
+                    tensor = bindings[index]
+                    if (
+                        position not in tied_positions
+                        and tensor.data_ptr()
+                        and tensor.data_ptr() % alignment
+                    ):
+                        bindings[index] = _empty_aligned(
+                            tensor.shape, tensor.dtype, device, alignment
+                        ).copy_(tensor)
                 for tensor, alignment in zip(bindings, aligns):
                     if not tensor.data_ptr():
                         _unsupported(export, "null tensor binding in nonempty launch")

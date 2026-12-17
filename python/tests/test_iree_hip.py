@@ -345,13 +345,8 @@ def test_hip_launch_passes_grid_stream_and_parameters(monkeypatch):
     )
 
 
-@pytest.mark.rocm
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.version.hip is None,
-    reason="PyTorch ROCm device required",
-)
-def test_direct_hsaco_on_current_stream_and_graph(tmp_path):
-    """A real IREE HSACO runs on the caller's stream, including graph replay."""
+def _compile_hip_kernel(tmp_path, source):
+    """Compile one-dispatch MLIR with IREE and bind it as a direct HIP kernel."""
     import iree.compiler
 
     phases = tmp_path / "phases"
@@ -360,12 +355,7 @@ def test_direct_hsaco_on_current_stream_and_graph(tmp_path):
     binaries.mkdir()
     arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
     iree.compiler.compile_str(
-        """module {
-          func.func @add(%x: tensor<4xf32>) -> tensor<4xf32> {
-            %r = arith.addf %x, %x : tensor<4xf32>
-            return %r : tensor<4xf32>
-          }
-        }""",
+        source,
         input_type="none",
         target_backends=["rocm"],
         extra_args=[
@@ -393,7 +383,25 @@ def test_direct_hsaco_on_current_stream_and_graph(tmp_path):
             }
         )
     )
-    kernel = create_hip_kernel(executable, export, artifact_dir=tmp_path)
+    return create_hip_kernel(executable, export, artifact_dir=tmp_path)
+
+
+@pytest.mark.rocm
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is None,
+    reason="PyTorch ROCm device required",
+)
+def test_direct_hsaco_on_current_stream_and_graph(tmp_path):
+    """A real IREE HSACO runs on the caller's stream, including graph replay."""
+    kernel = _compile_hip_kernel(
+        tmp_path,
+        """module {
+          func.func @add(%x: tensor<4xf32>) -> tensor<4xf32> {
+            %r = arith.addf %x, %x : tensor<4xf32>
+            return %r : tensor<4xf32>
+          }
+        }""",
+    )
     options = {
         "workload": [],
         "argument_dims": [],
@@ -401,9 +409,14 @@ def test_direct_hsaco_on_current_stream_and_graph(tmp_path):
         "result_dtypes": [torch.float32],
         "tied_operands": [-1],
     }
-    misaligned = torch.empty(5, device="cuda", dtype=torch.float32)[1:]
-    with pytest.raises(NotImplementedError, match="alignment"):
-        kernel(misaligned, **options)
+    # A read-only view below the compiled alignment is staged through an
+    # aligned copy, as for a row of vLLM's [3, N] mrope positions.
+    misaligned = torch.arange(5, device="cuda", dtype=torch.float32)[1:]
+    assert misaligned.data_ptr() % 64
+    torch.testing.assert_close(
+        kernel(misaligned, **options).cpu(),
+        torch.arange(1, 5, dtype=torch.float32) * 2,
+    )
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
         x = torch.arange(4, device="cuda", dtype=torch.float32)
@@ -419,3 +432,42 @@ def test_direct_hsaco_on_current_stream_and_graph(tmp_path):
     graph.replay()
     torch.cuda.synchronize()
     torch.testing.assert_close(captured.cpu(), torch.full((4,), 6.0))
+
+
+@pytest.mark.rocm
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is None,
+    reason="PyTorch ROCm device required",
+)
+def test_direct_hsaco_without_tensor_inputs(tmp_path):
+    """A generator kernel with no tensor inputs writes on the current device.
+
+    Decomposed vllm.mrope produces an arange-style dispatch taking no operands,
+    so there is no input tensor to choose the output device from.
+    """
+    kernel = _compile_hip_kernel(
+        tmp_path,
+        """#map = affine_map<(d0) -> (d0)>
+        module {
+          func.func @iota() -> tensor<32xi64> {
+            %e = tensor.empty() : tensor<32xi64>
+            %r = linalg.generic {indexing_maps = [#map], iterator_types = ["parallel"]} outs(%e : tensor<32xi64>) {
+            ^bb0(%out: i64):
+              %i = linalg.index 0 : index
+              %v = arith.index_cast %i : index to i64
+              linalg.yield %v : i64
+            } -> tensor<32xi64>
+            return %r : tensor<32xi64>
+          }
+        }""",
+    )
+    result = kernel(
+        workload=[],
+        argument_dims=[],
+        result_shapes=[[32]],
+        result_dtypes=[torch.int64],
+        tied_operands=[-1],
+    )
+    assert result.device == torch.device("cuda", torch.cuda.current_device())
+    torch.cuda.synchronize()
+    torch.testing.assert_close(result.cpu(), torch.arange(32))

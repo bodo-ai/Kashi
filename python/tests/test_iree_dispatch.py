@@ -54,6 +54,38 @@ def test_stream_assumptions_preserve_offset_and_payload_roles(
         _offset_constants(invalid, binding_args, constant_indices, "test")
 
 
+def test_stream_multi_result_payload_operation():
+    """A fused kernel with several outputs still yields its offset constants.
+
+    Decomposed vllm.mrope fuses into one linalg.generic producing both the
+    selected positions and the gathered cos/sin values. Its results are
+    computation, so a constant feeding it must not be treated as an offset.
+    """
+    body = """
+      %offset = arith.index_castui %arg2 : i32 to index
+      %size = arith.index_castui %arg3 : i32 to index
+      %in = stream.binding.subspan %arg0[%c0] : !stream.binding -> !iree_tensor_ext.dispatch.tensor<readonly:tensor<?xi64>>{%size}
+      %out = stream.binding.subspan %arg1[%offset] : !stream.binding -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<?xi64>>{%size}
+      %src = iree_tensor_ext.dispatch.tensor.load %in, offsets = [0], sizes = [%size], strides = [1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<?xi64>>{%size} -> tensor<?xi64>
+      %e0 = tensor.empty(%size) : tensor<?xi64>
+      %e1 = tensor.empty(%size) : tensor<?xi64>
+      %r:2 = linalg.generic {indexing_maps = [#map, #map, #map], iterator_types = ["parallel"]} ins(%src : tensor<?xi64>) outs(%e0, %e1 : tensor<?xi64>, tensor<?xi64>) {
+      ^bb0(%a: i64, %b: i64, %c: i64):
+        linalg.yield %a, %a : i64, i64
+      } -> (tensor<?xi64>, tensor<?xi64>)
+      iree_tensor_ext.dispatch.tensor.store %r#0, %out, offsets = [0], sizes = [%size], strides = [1] : tensor<?xi64> -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<?xi64>>{%size}
+      iree_tensor_ext.dispatch.tensor.store %r#1, %out, offsets = [0], sizes = [%size], strides = [1] : tensor<?xi64> -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<?xi64>>{%size}
+      return
+    """
+    body = "%c0 = arith.constant 0 : index\n" + body
+    binding_args, constant_indices = {0, 1}, {2: 0, 3: 1}
+    assert _offset_constants(body, binding_args, constant_indices, "test") == {0}
+
+    shared = body.replace("ins(%src ", "ins(%offset ")
+    with pytest.raises(NotImplementedError, match="stream offset also used"):
+        _offset_constants(shared, binding_args, constant_indices, "test")
+
+
 @pytest.mark.parametrize(
     ("op", "lhs", "rhs", "flags", "expected"),
     [
