@@ -106,8 +106,7 @@ Also, add these settings to `.vscode/settings.json`:
 imports an FX graph as Torch MLIR and sends the unpartitioned module to the
 embedded native compiler. C++ outlines IREE segments and a driver that retains
 custom operations and alias-sensitive PyTorch operations. The reconstructed
-graph executes on CPU, CUDA, or ROCm. The existing `kashi.backend.compile_fx`
-continues to provide the direct FX-to-MLIR-to-FX round trip.
+graph executes on CPU, CUDA, or ROCm.
 
 The execution mode follows the target device. If set, `KASHI_IREE_EXECUTION`
 must match the selected mode.
