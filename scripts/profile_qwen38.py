@@ -45,11 +45,9 @@ def parse_args():
         help="Use vLLM's native model implementation with breakable CUDA graphs.",
     )
     parser.add_argument(
-        "--iree-backend",
-        type=str,
-        default=None,
-        help="IREE execution mode. Defaults to KASHI_IREE_EXECUTION "
-        "if set, otherwise lets Kashi select its default.",
+        "--decompose-custom-ops",
+        action="store_true",
+        help="Decompose custom vLLM ops (e.g. mrope) during FX import.",
     )
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--input-len", type=int, default=128)
@@ -64,10 +62,7 @@ def main():
 
     prefix = f"{args.platform}_" if args.platform else ""
     if args.use_kashi:
-        iree_backend_str = (
-            args.iree_backend or os.environ.get("KASHI_IREE_EXECUTION") or "default"
-        )
-        backend_prefix = f"kashi-iree-backend-{iree_backend_str}_"
+        backend_prefix = f"kashi-decompose-custom-ops-{args.decompose_custom_ops}_"
     elif args.use_eager_vllm:
         backend_prefix = "vllm-eager_"
     else:
@@ -97,10 +92,6 @@ def main():
     os.environ["TORCHINDUCTOR_UNIQUE_KERNEL_NAMES"] = "1"
     os.environ["TORCHINDUCTOR_PROVENANCE_PROFILER_MARKERS"] = "1"
 
-    # Configure Kashi IREE execution mode.
-    if args.use_kashi and args.iree_backend is not None:
-        os.environ["KASHI_IREE_EXECUTION"] = args.iree_backend
-
     from vllm import LLM, SamplingParams
     from vllm.config.compilation import (
         CompilationConfig,
@@ -117,6 +108,7 @@ def main():
             result = compile_iree_fx(
                 gm,
                 output_dir=out / "iree_artifacts",
+                decompose_custom_ops=args.decompose_custom_ops,
             )
 
             return result.graph.forward
