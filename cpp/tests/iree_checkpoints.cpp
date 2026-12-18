@@ -246,6 +246,72 @@ TEST_CASE("VMVX checkpoints produce a Flow snapshot without CUDA artifacts") {
   REQUIRE(!artifacts.read("phases/module.executable-targets.mlir").empty());
 }
 
+TEST_CASE("Residual add and RMSNorm compile to one dispatch",
+          "[fuse-sibling-epilogue]") {
+  constexpr auto residualRmsNorm = R"mlir(
+module {
+  func.func @main(%arg0: !torch.vtensor<[5120],bf16>, %arg1: !torch.vtensor<[?,5120],bf16>, %arg2: !torch.vtensor<[?,5120],bf16>) -> (!torch.vtensor<[?,5120],bf16>, !torch.vtensor<[?,5120],bf16>) {
+    %int6 = torch.constant.int 6
+    %false = torch.constant.bool false
+    %false_0 = torch.constant.bool false
+    %none = torch.constant.none
+    %float1.000000e00 = torch.constant.float 1.000000e+00
+    %int1 = torch.constant.int 1
+    %int6_1 = torch.constant.int 6
+    %false_2 = torch.constant.bool false
+    %false_3 = torch.constant.bool false
+    %none_4 = torch.constant.none
+    %int6_5 = torch.constant.int 6
+    %false_6 = torch.constant.bool false
+    %false_7 = torch.constant.bool false
+    %none_8 = torch.constant.none
+    %int1_9 = torch.constant.int 1
+    %int15 = torch.constant.int 15
+    %false_10 = torch.constant.bool false
+    %false_11 = torch.constant.bool false
+    %none_12 = torch.constant.none
+    %int2 = torch.constant.int 2
+    %int-1 = torch.constant.int -1
+    %0 = torch.prim.ListConstruct %int-1 : (!torch.int) -> !torch.list<int>
+    %true = torch.constant.bool true
+    %none_13 = torch.constant.none
+    %float9.999990e-07 = torch.constant.float 9.9999999999999995E-7
+    %int1_14 = torch.constant.int 1
+    %int15_15 = torch.constant.int 15
+    %false_16 = torch.constant.bool false
+    %false_17 = torch.constant.bool false
+    %none_18 = torch.constant.none
+    %1 = torch.aten.to.dtype %arg0, %int6, %false, %false_0, %none : !torch.vtensor<[5120],bf16>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[5120],f32>
+    %2 = torch.aten.add.Scalar %1, %float1.000000e00, %int1 : !torch.vtensor<[5120],f32>, !torch.float, !torch.int -> !torch.vtensor<[5120],f32>
+    %3 = torch.aten.to.dtype %arg1, %int6_1, %false_2, %false_3, %none_4 : !torch.vtensor<[?,5120],bf16>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[?,5120],f32>
+    %4 = torch.aten.to.dtype %arg2, %int6_5, %false_6, %false_7, %none_8 : !torch.vtensor<[?,5120],bf16>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[?,5120],f32>
+    %5 = torch.aten.add.Tensor %3, %4, %int1_9 : !torch.vtensor<[?,5120],f32>, !torch.vtensor<[?,5120],f32>, !torch.int -> !torch.vtensor<[?,5120],f32>
+    %6 = torch.aten.to.dtype %5, %int15, %false_10, %false_11, %none_12 : !torch.vtensor<[?,5120],f32>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[?,5120],bf16>
+    %7 = torch.aten.pow.Tensor_Scalar %5, %int2 : !torch.vtensor<[?,5120],f32>, !torch.int -> !torch.vtensor<[?,5120],f32>
+    %8 = torch.aten.mean.dim %7, %0, %true, %none_13 : !torch.vtensor<[?,5120],f32>, !torch.list<int>, !torch.bool, !torch.none -> !torch.vtensor<[?,1],f32>
+    %9 = torch.aten.add.Scalar %8, %float9.999990e-07, %int1_14 : !torch.vtensor<[?,1],f32>, !torch.float, !torch.int -> !torch.vtensor<[?,1],f32>
+    %10 = torch.aten.rsqrt %9 : !torch.vtensor<[?,1],f32> -> !torch.vtensor<[?,1],f32>
+    %11 = torch.aten.mul.Tensor %5, %10 : !torch.vtensor<[?,5120],f32>, !torch.vtensor<[?,1],f32> -> !torch.vtensor<[?,5120],f32>
+    %12 = torch.aten.mul.Tensor %11, %2 : !torch.vtensor<[?,5120],f32>, !torch.vtensor<[5120],f32> -> !torch.vtensor<[?,5120],f32>
+    %13 = torch.aten.to.dtype %12, %int15_15, %false_16, %false_17, %none_18 : !torch.vtensor<[?,5120],f32>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[?,5120],bf16>
+    return %6, %13 : !torch.vtensor<[?,5120],bf16>, !torch.vtensor<[?,5120],bf16>
+  }
+}
+)mlir";
+  Artifacts artifacts;
+  kashi::compileIree(residualRmsNorm,
+                     {artifacts.directory, IreeBackend::VMVX, {}});
+  const auto flow = artifacts.read("flow.mlir");
+  INFO(flow);
+  constexpr std::string_view executable = "flow.executable private";
+  int executables = 0;
+  for (auto offset = flow.find(executable); offset != std::string::npos;
+       offset = flow.find(executable, offset + executable.size())) {
+    ++executables;
+  }
+  CHECK(executables == 1);
+}
+
 TEST_CASE("Only VMVX hoists computed constants out of segments") {
   // This mask has no runtime inputs, but unlike a splat it takes a computation
   // to produce. A direct launch must compute it without a VM initializer.

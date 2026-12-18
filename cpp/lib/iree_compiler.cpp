@@ -391,6 +391,8 @@ checkpointPasses(Phase phase, IreeBackend backend,
       return StringLiteral("kashi-verify-segments,kashi-probe-torch");
     }
     return StringLiteral("kashi-verify-segments");
+  case Phase::GlobalOptimization:
+    return StringLiteral("kashi-fuse-sibling-epilogue");
   case Phase::Flow:
     if (testPipeline == IreeTestPipeline::FailAtFlow) {
       return StringLiteral("kashi-fail-flow-probe");
