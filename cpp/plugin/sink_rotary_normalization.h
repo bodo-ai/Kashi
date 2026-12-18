@@ -9,8 +9,9 @@ class Pass;
 
 namespace kashi {
 /// Construct a pass that delays normalization to rotary reads.
-/// Move only chains whose storage aliases and existing users permit delaying
-/// execution.
+/// Move factors before norm and rope operations to make sure
+/// the factors operation doesn't partition the graph making
+/// whole head rope fusion pattern match split between partitions.
 std::unique_ptr<mlir::Pass> createSinkRotaryNormalizationPass();
 } // namespace kashi
 

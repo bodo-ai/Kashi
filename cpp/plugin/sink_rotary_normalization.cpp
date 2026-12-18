@@ -79,11 +79,7 @@ SmallVector<Operation *, 10> normChain(Value normalized) {
 
 /// Move normalization to the first rotary read without delaying another user.
 ///
-/// A token is one input item, a head is an independent vector for that item,
-/// and a channel is one numeric component of a head. Root-mean-square (RMS)
-/// normalization scales a head using its mean squared component. Rotary
-/// position encoding then mixes channel pairs using position-dependent
-/// factors. Computing normalization before an unrelated factor lookup can
+/// Computing normalization before an unrelated factor lookup can
 /// put it in a different compiled segment: the lookup can remain in the
 /// Python driver and split the graph. Move the matched producers next to
 /// their rotary readers before partitioning; see specs/partitioning.md.
