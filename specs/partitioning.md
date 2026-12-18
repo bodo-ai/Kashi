@@ -84,7 +84,18 @@ A tensor's **strides** specify the storage step for advancing one index along ea
 
 Here **dense** or **contiguous** means accepted by PyTorch's default `is_contiguous()` check. All ordinary PyTorch tensors have strides, even contiguous ones. The informal distinction between “non-strided” and “strided” conversions means contiguous versus noncontiguous inputs here; it does not mean `torch.strided` versus sparse tensors. A channels-last tensor may be dense in another sense while failing this default-contiguous requirement.
 
-The compiled tensor interface carries shapes and element types, not arbitrary PyTorch stride vectors. [`_SegmentConverter._tensor_import`](../python/src/kashi/iree_reassembly.py) inserts `aten.contiguous` for executable segment imports: this is a no-op on contiguous inputs and packs noncontiguous inputs when needed. [`_create_kernel`](../python/src/kashi/iree_dispatch.py) rejects noncontiguous dispatch bindings. A contiguous view can begin at a nonzero storage offset; pointer alignment is a separate launch requirement.
+The compiled tensor interface carries shapes and element types, not arbitrary PyTorch stride vectors. [`_SegmentConverter._tensor_import`](../python/src/kashi/iree_reassembly.py) inserts `aten.contiguous` for executable segment imports: this is a no-op on contiguous inputs and packs noncontiguous inputs when needed. A contiguous view can still begin at an offset that violates a compiled binding's pointer alignment. Dispatch reassembly uses the launcher's per-binding alignment requirements to copy only inputs needing realignment; already-aligned tensors are reused. [`_create_kernel`](../python/src/kashi/iree_dispatch.py) still rejects noncontiguous or misaligned bindings from callers that invoke the lower-level launcher directly.
+
+Input-free dispatches use the imported graph's source device because no tensor argument exists to infer it.
+
+For example, dispatch reassembly preserves an already aligned view and packs a misaligned one before launch:
+
+```python
+# Before binding alignment is applied:
+kernel(contiguous_view)
+# After binding alignment is applied:
+kernel(_aligned_binding(contiguous_view, required_alignment))
+```
 
 There are two independent obligations:
 

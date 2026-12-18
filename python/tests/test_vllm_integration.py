@@ -46,7 +46,7 @@ def test_vllm_matches_uncompiled_vllm(simple_vllm_model_dir, vllm_device):
             "gpu_memory_utilization": 0.5,
             "seed": 0,
         },
-        "sampling_options": {"max_tokens": 4, "temperature": 0, "logprobs": 5},
+        "sampling_options": {"max_tokens": 4, "temperature": 0},
     }
     compiled = generate(
         simple_vllm_model_dir,
@@ -84,8 +84,4 @@ def test_vllm_matches_uncompiled_vllm(simple_vllm_model_dir, vllm_device):
         vllm_ops.unified_attention_with_output.default,
     ]
 
-    assert_outputs_match(
-        compiled,
-        reference,
-        near_tie_message="near tie: comparison cannot discriminate",
-    )
+    assert_outputs_match(compiled, reference, num_prompts=len(PROMPTS), max_tokens=4)
