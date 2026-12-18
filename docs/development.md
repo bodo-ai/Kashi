@@ -108,11 +108,6 @@ embedded native compiler. C++ outlines IREE segments. Kashi replaces those
 regions in a copy of the FX graph, leaving custom operations, views and
 mutations in PyTorch. The resulting graph executes on CPU, CUDA, or ROCm.
 
-For inspection, `kashi.importer.import_fx(gm)` returns an MLIR module directly.
-Use `module.operation.verify()` or `str(module)`. The FX graph retains the
-Python output structure; there is no separate output specification or reverse
-translator.
-
 The execution mode follows the target device. If set, `KASHI_IREE_EXECUTION`
 must match the selected mode.
 CPU graphs use LLVM CPU code for the host and require a system linker.

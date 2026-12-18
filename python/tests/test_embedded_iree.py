@@ -174,7 +174,7 @@ def test_symbolic_views_preserve_independent_inputs(tmp_path):
 def test_native_compiler_collapses_symbolic_view_chain_on_cpu(tmp_path, case):
     import iree.runtime as rt
     from kashi.importer import _import_fx
-    from kashi.iree_plan import _apply_plan, _plan
+    from kashi.iree_plan import apply_plan, plan
     from kashi.iree_reassembly import _segment_functions
 
     class Model(torch.nn.Module):
@@ -216,7 +216,7 @@ def test_native_compiler_collapses_symbolic_view_chain_on_cpu(tmp_path, case):
         clone.kwargs = {**clone.kwargs, "self": source}
         clone.args = ()
         graph.recompile()
-    imported = _import_fx(graph, track_sources=True)
+    imported = _import_fx(graph)
     _native.compile_iree(str(imported), str(tmp_path), target="vmvx")
     driver = (tmp_path / "driver.mlir").read_text()
     partitioned = (tmp_path / "partitioned.mlir").read_text()
@@ -244,10 +244,10 @@ def test_native_compiler_collapses_symbolic_view_chain_on_cpu(tmp_path, case):
     with ir.Context():
         segments = ir.Module.parse(partitioned)
         handlers = {segment: bind_segment}
-        plan = _plan(
+        segment_plan = plan(
             graph, ir.Module.parse(driver), _segment_functions(segments), handlers
         )
-        run = _apply_plan(graph, plan, handlers)
+        run = apply_plan(graph, segment_plan, handlers)
     for n in (0, 1, 3):
         x = torch.arange(n * 4096, dtype=torch.float32).reshape(n, 4096)
         args = (x, n) if case == "independent" else (x,)

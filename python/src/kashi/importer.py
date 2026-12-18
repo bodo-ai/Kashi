@@ -108,6 +108,7 @@ _SOURCE_OWNER = "kashi.fx_owner"
 
 class _SourceImporter(GraphNodeImporter):
     def import_nodes(self, nodes, **kwargs):
+        """Import nodes and record their source indices in the MLIR module."""
         super().import_nodes(nodes, **kwargs)
         bindings = {}
         owners = {}
@@ -140,20 +141,16 @@ def _import_fx(
     *,
     decompose_custom_ops: bool = False,
     promote_iree_sigmoid: bool = False,
-    track_sources: bool = False,
 ) -> ir.Module:
     """Import a graph, optionally correcting IREE's low-precision sigmoid lowering."""
     normalized = _normalize(
         gm,
         decompose_custom_ops=decompose_custom_ops,
         promote_iree_sigmoid=promote_iree_sigmoid,
-        track_sources=track_sources,
     )
     (output,) = normalized.graph.find_nodes(op="output")
     output.args = (tuple(pytree.tree_leaves(output.args[0])),)
-    importer = FxImporter(
-        graph_node_importer_cls=_SourceImporter if track_sources else None
-    )
+    importer = FxImporter(graph_node_importer_cls=_SourceImporter)
     _use_opaque_types(importer)
     importer.import_graph_module(normalized)
     return importer.module
@@ -201,7 +198,6 @@ def _normalize(
     *,
     decompose_custom_ops: bool = False,
     promote_iree_sigmoid: bool = False,
-    track_sources: bool = False,
 ) -> torch.fx.GraphModule:
     """Normalize a raw Dynamo FX graph into a form supported by FxImporter.
 
@@ -217,10 +213,9 @@ def _normalize(
     graph = torch.fx.Graph()
     copied = {}
     output = graph.graph_copy(gm.graph, copied)
-    if track_sources:
-        for index, original in enumerate(gm.graph.nodes):
-            if original in copied:
-                copied[original].meta[_SOURCE_ID] = index
+    for index, original in enumerate(gm.graph.nodes):
+        if original in copied:
+            copied[original].meta[_SOURCE_ID] = index
     graph.output(output)
     _expand_split_outputs(graph)
 

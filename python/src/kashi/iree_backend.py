@@ -13,7 +13,7 @@ from iree.compiler import ir
 
 from kashi import _native
 from kashi.importer import _import_fx
-from kashi.iree_plan import _apply_plan, _plan, _prepare_source
+from kashi.iree_plan import _prepare_source, apply_plan, plan
 from kashi.iree_reassembly import (
     IreeKernel,
     _segment_functions,
@@ -256,7 +256,7 @@ def compile_iree_fx(
     if mode is not None and mode not in ("native", "cuda", "hip"):
         raise ValueError(f"Invalid KASHI_IREE_EXECUTION: {mode!r}")
     source = _prepare_source(gm, decompose_custom_ops)
-    imported = _import_fx(source, track_sources=True)
+    imported = _import_fx(source)
     if not imported.operation.verify():
         raise RuntimeError(f"Verification failed for imported module:\n{imported}")
 
@@ -327,7 +327,7 @@ def compile_iree_fx(
     )
     functions = _segment_functions(partitioned)
     if not functions:
-        graph = _apply_plan(gm, {}, {})
+        graph = apply_plan(gm, {}, {})
         return IreeCompilation(
             graph, artifact_dir, None, (), None, None, native_mode, None
         )
@@ -366,8 +366,8 @@ def compile_iree_fx(
     driver = ir.Module.parse(
         (artifact_dir / "driver.mlir").read_text(), partitioned.context
     )
-    plan = _plan(source, driver, functions, handlers)
-    graph = _apply_plan(source, plan, handlers)
+    segment_plan = plan(source, driver, functions, handlers)
+    graph = apply_plan(source, segment_plan, handlers)
     _annotate_kernel_metadata(
         graph,
         artifact_dir,

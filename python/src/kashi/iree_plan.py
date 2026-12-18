@@ -77,7 +77,8 @@ def _bind_region(plan, symbol, inputs, outputs, members):
     plan[anchor] = symbol, inputs, outputs
 
 
-def _plan(gm, driver, functions, handlers):
+def plan(gm, driver, functions, handlers):
+    """Construct a plan for rebuilding the FX graph. The plan is a mapping from FX nodes to either None (if the node is copied as-is) or a tuple of (symbol, inputs, outputs) if the node is replaced by a handler call."""
     block = _segment_functions(driver)["main"].regions[0].blocks[0]
     nodes = list(gm.graph.nodes)
     placeholders = gm.graph.find_nodes(op="placeholder")
@@ -136,7 +137,8 @@ def _plan(gm, driver, functions, handlers):
     return plan
 
 
-def _apply_plan(gm, plan, handlers):
+def apply_plan(gm, plan, handlers):
+    """Rebuild the FX graph according to the given plan and handlers. If a node isn't in the plan, it is copied as-is. If a node is in the plan, it is replaced by the corresponding handler call."""
     graph = torch.fx.Graph()
     values = {}
     for node in gm.graph.nodes:

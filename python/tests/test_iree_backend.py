@@ -209,7 +209,7 @@ def test_mixed_driver_preserves_mutation_and_source_metadata(tmp_path):
     ],
 )
 def test_invalid_plan_leaves_source_intact(fault, message):
-    from kashi.iree_plan import _plan
+    from kashi.iree_plan import plan
     from kashi.iree_reassembly import _segment_functions
 
     gm = _alias_only_graph()
@@ -249,7 +249,7 @@ module {{
             )
         handlers = {} if fault == "handler" else {"segment_0": torch.neg}
         with pytest.raises(RuntimeError, match=message):
-            _plan(gm, module, functions, handlers)
+            plan(gm, module, functions, handlers)
     x = torch.arange(4.0)
     torch.testing.assert_close(gm(x), -x.view(2, 2))
 
@@ -294,7 +294,7 @@ def test_plan_rejects_region_crossing_a_write():
 
 
 def test_repeated_handler_preserves_result_slots():
-    from kashi.iree_plan import _apply_plan, _bind_region
+    from kashi.iree_plan import _bind_region, apply_plan
 
     graph = torch.fx.Graph()
     x = graph.placeholder("x")
@@ -315,8 +315,8 @@ def test_repeated_handler_preserves_result_slots():
     for arg, a, b in ((x, first, unused), (first, second, last)):
         _bind_region(schedule, "pair", (arg,), (a, b), {a, b})
     with pytest.raises(RuntimeError, match="@pair returned 1 values for 2 results"):
-        _apply_plan(gm, schedule, {"pair": lambda graph, args: args})
-    rebuilt = _apply_plan(gm, schedule, {"pair": pair})
+        apply_plan(gm, schedule, {"pair": lambda graph, args: args})
+    rebuilt = apply_plan(gm, schedule, {"pair": pair})
     data = torch.tensor([-2.0, 3.0])
     actual = rebuilt(data)
     torch.testing.assert_close(actual, gm(data))
