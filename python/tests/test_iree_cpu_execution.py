@@ -89,6 +89,150 @@ def test_cpu_custom_op_boundary_preserves_mutation(tmp_path):
     torch.testing.assert_close(actual, -torch.relu(x))
 
 
+def test_cpu_dense_internal_views_fuse_across_shape_changes(tmp_path):
+    """Keep contiguous shape-only changes with arithmetic in one computation.
+
+    Selecting a row, adding a length-one dimension, and regrouping consecutive
+    elements do not require new storage here. Changing the runtime row count
+    checks that those layout proofs do not specialize the compiled graph to
+    the first input size.
+    """
+    from kashi.iree_backend import compile_iree_fx
+
+    compilations = []
+
+    def backend(gm, example_inputs):
+        compiled = compile_iree_fx(gm, output_dir=tmp_path)
+        compilations.append(compiled)
+        return compiled.graph.forward
+
+    def model(x, rows):
+        columns = torch.ops.aten.select.int(rows, 0, 0)
+        columns = torch.ops.aten.unsqueeze.default(columns, -1)
+        features = torch.ops.aten.neg.default(x).view(-1, 2, 4).reshape(-1, 8)
+        return columns + features
+
+    compiled = torch.compile(model, backend=backend, dynamic=False, fullgraph=True)
+    for n in (5, 9):
+        x = torch.arange(n * 8, dtype=torch.float32).view(n, 8)
+        rows = torch.arange(n * 3, dtype=torch.float32).view(3, n)
+        torch._dynamo.mark_dynamic(x, 0)
+        torch._dynamo.mark_dynamic(rows, 1)
+        torch.testing.assert_close(compiled(x, rows), model(x, rows))
+    [compilation] = compilations
+    driver = (compilation.artifact_dir / "driver.mlir").read_text()
+    assert driver.count("call @segment_") == 1
+    assert not any(
+        f"torch.aten.{op}" in driver
+        for op in ("view", "reshape", "select", "unsqueeze")
+    )
+
+
+@pytest.mark.parametrize("returns_view", [False, True], ids=["internal", "escaping"])
+def test_cpu_view_keeps_alias_across_driver_write(tmp_path, returns_view):
+    """A view must observe a later write through another handle to its storage.
+
+    Moving the view into a compiled segment that returns an independent copy
+    would make it miss the driver's write to base. The escaping case also
+    returns both handles and checks that the caller can still observe sharing.
+    """
+    from kashi.iree_backend import compile_iree_fx
+
+    def backend(gm, example_inputs):
+        return compile_iree_fx(gm, output_dir=tmp_path).graph.forward
+
+    def model(x, replacement):
+        base = torch.ops.aten.neg.default(x)
+        view = base.view(2, 4)
+        torch.ops.kashi_iree_cpu_execution.write.default(base, replacement)
+        result = view + 1
+        return (result, base, view) if returns_view else result
+
+    x = torch.arange(8, dtype=torch.float32)
+    replacement = x + 20
+    actual = torch.compile(model, backend=backend, fullgraph=True)(x, replacement)
+    expected = replacement.view(2, 4) + 1
+    if returns_view:
+        actual, base, view = actual
+        base[3] = 123
+        assert view[0, 3].item() == 123
+    torch.testing.assert_close(actual, expected)
+
+
+def test_cpu_strided_select_stays_in_driver(tmp_path):
+    """Selecting a matrix column leaves gaps; it is not a contiguous row.
+
+    The [4,6] input has strides [6,1], so this result advances six elements
+    between logical neighbors. A shape alone cannot describe that layout to
+    the dense compiled interface; PyTorch must retain the selection.
+    """
+    from kashi.iree_backend import compile_iree_fx
+
+    compilations = []
+
+    def backend(gm, example_inputs):
+        compiled = compile_iree_fx(gm, output_dir=tmp_path)
+        compilations.append(compiled)
+        return compiled.graph.forward
+
+    def model(x):
+        return torch.ops.aten.neg.default(torch.ops.aten.select.int(x, 1, 1))
+
+    x = torch.arange(24, dtype=torch.float32).view(4, 6)
+    torch.testing.assert_close(
+        torch.compile(model, backend=backend, fullgraph=True)(x), model(x)
+    )
+    [compilation] = compilations
+    driver = (compilation.artifact_dir / "driver.mlir").read_text()
+    assert "torch.aten.select.int" in driver
+
+
+@pytest.mark.parametrize("strided", [False, True], ids=["dense", "strided"])
+def test_cpu_dtype_changes_preserve_rounding(tmp_path, strided):
+    """Preserve the intentional loss of precision in a float32 -> bfloat16 cast.
+
+    Converting back to float32 does not recover discarded bits, so replacing
+    the pair with the input would change the later addition. Slicing every
+    other column also checks the driver path for noncontiguous source data.
+    """
+    from kashi.iree_backend import compile_iree_fx
+
+    torch._dynamo.reset()
+
+    def backend(gm, example_inputs):
+        return compile_iree_fx(gm, output_dir=tmp_path).graph.forward
+
+    def model(x):
+        return x.to(torch.bfloat16).float() + 1.0
+
+    x = torch.linspace(-3.1, 3.2, 80).reshape(10, 8)
+    if strided:
+        x = x[:, ::2]
+    compiled = torch.compile(model, backend=backend, fullgraph=True)
+    torch.testing.assert_close(compiled(x), model(x), rtol=0, atol=0)
+
+
+def test_cpu_accepts_noncontiguous_input(tmp_path):
+    """Packing transposed CPU input must preserve its logical values and shape.
+
+    Adjacent columns in this input are not adjacent in memory. Direct dispatch
+    must repack that layout, not reinterpret the original storage as row-major.
+    """
+    from kashi.iree_backend import compile_iree_fx
+
+    torch._dynamo.reset()
+
+    def backend(gm, example_inputs):
+        return compile_iree_fx(gm, output_dir=tmp_path).graph.forward
+
+    def model(x):
+        return torch.ops.aten.relu.default(x)
+
+    x = torch.linspace(-2, 2, 80).reshape(10, 8).t()
+    actual = torch.compile(model, backend=backend, fullgraph=True)(x)
+    torch.testing.assert_close(actual, model(x))
+
+
 def test_cpu_runs_aligned_slice(tmp_path):
     """A view that starts mid-allocation still runs when its address is aligned."""
     from kashi.iree_backend import compile_iree_fx

@@ -1,4 +1,4 @@
-// Kashi embeds IREE to compile partitioned Torch MLIR in process. Only the
+// Kashi uses IREE to compile partitioned Torch MLIR. Only the
 // segment module enters IREE's standard pipeline; the driver stays available
 // for Python to rebuild FX. At selected phase boundaries we run registered
 // Kashi passes and capture artifacts, then resume on the same invocation
@@ -163,9 +163,7 @@ constexpr BackendConfig backendConfigs[] = {
      std::nullopt, cpuExtraFlags},
 };
 
-// Used only with StringLiteral flags and IREE's literal phase names. The
-// embedding API accepts nul-terminated strings, not pointer/length pairs.
-/// Expose the backing data of a null-terminated flag or phase name.
+/// The embedding API accepts only nul-terminated strings.
 const char *terminatedData(llvm::StringRef literal) {
   assert(literal.data()[literal.size()] == '\0');
   return literal.data();
@@ -347,9 +345,12 @@ struct PartitionResult {
   bool empty;
 };
 
-/// Select passes that need the original Torch IR before outlining.
+/// Return the pass pipeline that must run before splitting the original graph.
+/// See cpp/plugin directory and search for these strings to see what the
+/// pass does.
 StringLiteral prePartitionPasses() {
-  return "kashi-eliminate-redundant-resize";
+  return "kashi-fold-inverse-views,kashi-eliminate-redundant-resize,"
+         "kashi-fold-identity-dtype-casts";
 }
 
 /// Outline and write driver and segment artifacts before lowering.

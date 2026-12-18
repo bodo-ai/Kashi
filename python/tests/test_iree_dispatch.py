@@ -1,7 +1,57 @@
-"""The shared IREE dispatch ABI interprets launch metadata from MLIR."""
+"""Interpret shared IREE launch metadata from Flow, Stream, and HAL."""
 
 import pytest
 from kashi.iree_dispatch import _grid, _offset_constants
+
+
+@pytest.mark.parametrize(
+    ("assumption", "offset", "payload"),
+    [
+        (
+            "%pair:2 = util.assume.int %offset<udiv = 16>, %size<umin = 0> : index, index",
+            "%pair#0",
+            "%pair#1",
+        ),
+        (
+            """%pair:2 = util.assume.int
+          %offset[<udiv = 16>, <udiv = 32>],
+          %size<umin = 0>
+          : index, index""",
+            "%pair#0",
+            "%pair#1",
+        ),
+        ("%assumed = util.assume.int %offset[] : index", "%assumed", "%size"),
+        ("%assumed = util.assume.int %offset<udiv = 16> : index", "%assumed", "%size"),
+    ],
+    ids=["single-case", "case-list", "empty-list", "single-result"],
+)
+def test_stream_assumptions_preserve_offset_and_payload_roles(
+    assumption, offset, payload
+):
+    """Reset an independent buffer's byte offset without changing its extent.
+
+    IREE's util.assume.int forwards values while attaching compiler promises;
+    it can forward both an allocation offset and a tensor element count in
+    one operation. Only the offset becomes zero when Kashi allocates the output
+    separately. Zeroing the count too would change the tensor shape and the
+    number of GPU thread groups launched.
+    """
+    body = f"""
+      %offset = arith.index_castui %arg1 : i32 to index
+      %size = arith.index_castui %arg2 : i32 to index
+      {assumption}
+      %out = stream.binding.subspan %arg0[{offset}] : !stream.binding -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<?xf32>>{{{payload}}}
+      %workload = iree_tensor_ext.dispatch.workload.ordinal {payload}, 0 : index
+      return
+    """
+    binding_args, constant_indices = {0}, {1: 0, 2: 1}
+    assert _offset_constants(body, binding_args, constant_indices, "test") == {0}
+
+    invalid = body.replace(f"ordinal {payload}", f"ordinal {offset}")
+    with pytest.raises(
+        NotImplementedError, match="stream offset also used in computation"
+    ):
+        _offset_constants(invalid, binding_args, constant_indices, "test")
 
 
 @pytest.mark.parametrize(
@@ -26,6 +76,24 @@ def test_workgroup_grid_arithmetic(op, lhs, rhs, flags, expected):
     """
     args = ["%device: !hal.device", "%lhs: index", "%rhs: index"]
     assert _grid(args, body, {}, [lhs, rhs], "test") == (expected, 1, 1)
+
+
+@pytest.mark.parametrize("flags", ["nsw", "nuw", "nsw, nuw"])
+def test_workgroup_grid_arithmetic_with_overflow_flags(flags):
+    """Signed/unsigned no-overflow promises must not change valid launch counts.
+
+    nsw and nuw mean the result fits the corresponding integer representation.
+    For the valid input here, multiplying by two still launches fourteen
+    workgroups, the GPU's groups of threads, regardless of those annotations.
+    """
+    body = f"""
+      %one = arith.constant 1 : index
+      %two = arith.constant 2 : index
+      %result = arith.muli %size, %two overflow<{flags}> : index
+      hal.return %result, %one, %one : index, index, index
+    """
+    args = ["%device: !hal.device", "%size: index"]
+    assert _grid(args, body, {}, [7], "test") == (14, 1, 1)
 
 
 @pytest.mark.parametrize(("predicate", "expected"), [("slt", 1), ("ult", 2)])

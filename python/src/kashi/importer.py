@@ -6,7 +6,12 @@ from dataclasses import dataclass
 
 import torch
 from iree.compiler import ir
-from iree.compiler.extras.fx_importer import ContextCache, FxImporter, IrType
+from iree.compiler.extras.fx_importer import (
+    ContextCache,
+    FxImporter,
+    GraphNodeImporter,
+    IrType,
+)
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import get_opaque_type_name, register_opaque_type
 from torch._opaque_base import OpaqueBase
@@ -130,10 +135,52 @@ def _import_fx(
     # IREE's graph importer flattens only the outermost container. Flatten all
     # output pytrees here so reconstruction can restore nested structures.
     output.args = (tuple(leaves),)
-    importer = FxImporter()
+    importer = FxImporter(graph_node_importer_cls=_LayoutNodeImporter)
     _use_opaque_types(importer)
     importer.import_graph_module(normalized)
     return ImportedModule(importer.module, out_spec)
+
+
+class _LayoutNodeImporter(GraphNodeImporter):
+    """Preserve storage-layout evidence when FX nodes become Torch MLIR.
+
+    Torch tensor types retain shapes and element types but not strides.
+    The tensor interface between driver and partitioned segments is dense
+    so needs an explicit layout marker so it can prove compliance.
+    See [partitioning](../../../specs/partitioning.md), sections "Tensor layout
+    and storage semantics" and "Internal dense views".
+    Mark only supported operations whose input AND output are contiguous.
+    """
+
+    _VIEWS = frozenset(
+        {
+            torch.ops.aten.view.default,
+            torch.ops.aten.reshape.default,
+            torch.ops.aten.select.int,
+            torch.ops.aten.unsqueeze.default,
+        }
+    )
+
+    def bind_node_value(self, node, value, result_index=0):
+        """Bind FX ``node`` to MLIR ``value``, then attach any dense-view proof.
+
+        ``result_index`` is forwarded to the base importer's result binding.
+        Missing tensor metadata is not evidence of contiguity, so such nodes
+        remain unmarked and retain the conservative partitioning behavior.
+        """
+        super().bind_node_value(node, value, result_index)
+        if node.op != "call_function" or node.target not in self._VIEWS:
+            return
+        source = node.args[0] if node.args else node.kwargs["self"]
+        if all(
+            isinstance(tensor, torch.Tensor)
+            and tensor.layout == torch.strided
+            and tensor.is_contiguous()
+            for tensor in (source.meta.get("val"), node.meta.get("val"))
+        ):
+            value.owner.attributes["kashi.dense_view"] = ir.UnitAttr.get(
+                context=value.type.context
+            )
 
 
 class _OpaqueContextCache(ContextCache):
@@ -203,10 +250,66 @@ def _normalize(
         decompose.decompose_custom_ops(graph)
     if promote_iree_sigmoid:
         _promote_iree_op(graph)
+    # Decomposition and precision promotion can introduce new dtype conversions.
+    # Check them before MLIR import discards the input strides needed below.
+    _keep_strided_dtype_changes_in_driver(graph)
 
     graph.eliminate_dead_code(is_impure_node=_is_impure)
     graph.lint()
     return torch.fx.GraphModule(gm, graph)
+
+
+def _keep_strided_dtype_changes_in_driver(graph: torch.fx.Graph) -> None:
+    """Keep conversions of noncontiguous inputs in the PyTorch driver.
+
+    A real dtype change needs new storage, so
+    the C++ partitioner can normally keep it with neighboring arithmetic
+    instead of partitioning the graph because ``to.dtype`` might return an alias.
+
+    That storage-independence proof says nothing about the INPUT layout.
+    A transpose or a slice can leave noncontiguous data.
+    Passing noncontiguous storage as ordinary dense storage would
+    give a kernel the wrong element addresses unless it were explicitly repacked.
+    See [partitioning](../../../specs/partitioning.md), sections "Tensor layout
+    and storage semantics" and "Noncontiguous dtype changes".
+
+    Rewrite the conversion itself as ``_to_copy``, an operation the partitioner
+    keeps in the Python driver. PyTorch then performs the existing conversion
+    with the original layout semantics.
+
+    Example (abridged FX; a transposed [2,3] tensor is [3,2] with strides [1,3],
+    rather than the dense row-major strides [2,1]):
+
+        Before: wide = aten.to.dtype(transposed_bf16, torch.float32)
+        After:  wide = aten._to_copy(transposed_bf16, dtype=torch.float32)
+
+    Mutate ``graph`` in place and return None. Contiguous inputs, same-dtype
+    calls, and calls without enough tensor/dtype metadata are left unchanged;
+    this function does not infer a layout proof from missing information.
+    """
+    for node in graph.find_nodes(op="call_function", target=torch.ops.aten.to.dtype):
+        source, dtype, non_blocking, _, memory_format = decompose.bind_arguments(node)
+        value = source.meta.get("val")
+        if (
+            not isinstance(value, torch.Tensor)
+            or not isinstance(dtype, torch.dtype)
+            or value.dtype == dtype
+            or value.is_contiguous()
+        ):
+            continue
+        # Replace the existing allocation/conversion; do not insert an extra
+        # contiguous() call, which would add another full tensor copy.
+        _replace(
+            graph,
+            node,
+            torch.ops.aten._to_copy.default,
+            (source,),
+            {
+                "dtype": dtype,
+                "non_blocking": non_blocking,
+                "memory_format": memory_format,
+            },
+        )
 
 
 def _promote_iree_op(

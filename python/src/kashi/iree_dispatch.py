@@ -421,9 +421,14 @@ def _grid(count_args, body, maps, workload, export):
         if match:
             values[match.group(1)] = int(match.group(2))
             continue
-        # No-wrap flags describe valid inputs, not a different calculation.
+        # nsw/nuw promise that arithmetic fits the signed/unsigned index type
+        # without wrapping. They do not request saturation or different math.
+        # For inputs satisfying that promise, Python's unbounded integer result
+        # is the same workgroup count (the number of thread groups to launch).
+        # Accept the annotation without treating it as another operation.
         match = re.fullmatch(
-            rf"({_SSA})\s*=\s*arith\.(addi|subi|muli|divui|divsi|ceildivui|minui|maxui)\s+({_SSA})\s*,\s*({_SSA})(?:\s+overflow<(?:nsw|nuw)(?:,\s*(?:nsw|nuw))?>)?\s*:\s*index",
+            rf"({_SSA})\s*=\s*arith\.(addi|subi|muli|divui|divsi|ceildivui|minui|maxui)\s+"
+            rf"({_SSA})\s*,\s*({_SSA})(?:\s+overflow<(?:nsw|nuw)(?:,\s*(?:nsw|nuw))?>)?\s*:\s*index",
             line,
         )
         if match:

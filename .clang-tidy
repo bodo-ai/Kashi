@@ -3,4 +3,6 @@ WarningsAsErrors: '*'
 HeaderFilterRegex: '(^|/)cpp/'
 CheckOptions:
   misc-include-cleaner.MissingIncludes: false
-  readability-function-size.LineThreshold: 65
+  # Count statements rather than lines so comments and whitespace do not
+  # consume the function-size budget.
+  readability-function-size.StatementThreshold: 150

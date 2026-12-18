@@ -160,7 +160,13 @@ def test_cuda_kernel_rejects_malformed_compilation_artifacts(
 
 @cuda_gpu_required
 def test_direct_ptx_uses_independent_output_offset_and_current_stream(tmp_path):
-    """An offset inserted by stream allocation must not shift a new output buffer."""
+    """Do not shift a separately allocated output by IREE's old buffer offset.
+
+    The Stream IR below wraps both offset and element count in util.assume.int,
+    which adds compiler promises without changing those values. Multiple
+    alignment promises on the offset must not make it interchangeable with
+    the count, which still determines the output shape and GPU launch size.
+    """
     phases = tmp_path / "phases"
     phases.mkdir()
     (tmp_path / "kernel_manifest.json").write_text(
@@ -203,7 +209,10 @@ stream.executable private @example {
       %7 = arith.shli %6, %c32_i64 : i64
       %8 = arith.ori %5, %7 : i64
       %9 = arith.index_castui %8 : i64 to index
-      %10:2 = util.assume.int %4<udiv = 16>, %9<umin = 0> : index, index
+      %10:2 = util.assume.int
+          %4[<udiv = 16>, <udiv = 32>],
+          %9<umin = 0>
+        : index, index
       %11 = iree_tensor_ext.dispatch.workload.ordinal %10#1, 0 : index
       %12 = stream.binding.subspan %arg0[%c0] : !stream.binding -> !iree_tensor_ext.dispatch.tensor<readonly:tensor<?xf32>>{%11}
       %13 = stream.binding.subspan %arg1[%10#0] : !stream.binding -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<?xf32>>{%11}

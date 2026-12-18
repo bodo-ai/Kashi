@@ -97,6 +97,81 @@ def test_mutating_boundary_keeps_wiring_and_source_allocation_device(tmp_path):
     assert list(ops[-1].operands) == [calls[1].results[0]]
 
 
+@pytest.mark.parametrize(
+    "dtype, output_dtype, copy, memory_format, non_blocking, placement",
+    [
+        ("6", "f32", "false", "%none", "false", "folded"),
+        ("6", "f32", "false", "%preserve", "true", "folded"),
+        ("3", "si32", "false", "%none", "false", "segment"),
+        ("3", "si32", "false", "%preserve", "false", "segment"),
+        ("6", "f32", "true", "%none", "false", "driver"),
+        ("6", "f32", "false", "%channels_last", "false", "driver"),
+        ("3", "si32", "false", "%channels_last", "false", "driver"),
+        (None, "f32", "false", "%none", "false", "driver"),
+    ],
+    ids=[
+        "identity",
+        "preserve-format",
+        "conversion",
+        "conversion-preserve-format",
+        "copy",
+        "reformat",
+        "conversion-reformat",
+        "dynamic-dtype",
+    ],
+)
+def test_dtype_cast_placement(
+    tmp_path, dtype, output_dtype, copy, memory_format, non_blocking, placement
+):
+    """Distinguish removable casts, real numeric conversions, and driver work.
+
+    Here dtype IDs 6 and 3 mean float32 and int32. A proven same-type no-copy
+    cast can disappear; a real conversion stays inside the compiled segment.
+    An explicit same-type copy, a requested storage reordering, or an unknown
+    dtype must not be mistaken for either case. All cases retain the intended
+    relationship between the surrounding relu and neg operations.
+    """
+    input_type = "!torch.vtensor<[1,2,2,2],f32>"
+    output_type = f"!torch.vtensor<[1,2,2,2],{output_dtype}>"
+    dtype_arg = ", %dtype: !torch.int" if dtype is None else ""
+    dtype_def = "" if dtype is None else f"%dtype = torch.constant.int {dtype}"
+    format_type = "!torch.none" if memory_format == "%none" else "!torch.int"
+    source = _parse(f"""
+module {{
+  func.func @main(%x: {input_type}{dtype_arg}) -> {output_type} {{
+    {dtype_def}
+    %copy = torch.constant.bool {copy}
+    %non_blocking = torch.constant.bool {non_blocking}
+    %none = torch.constant.none
+    %preserve = torch.constant.int 1
+    %channels_last = torch.constant.int 2
+    %before = torch.aten.relu %x : {input_type} -> {input_type}
+    %cast = torch.aten.to.dtype %before, %dtype, %non_blocking, %copy, {memory_format}
+        : {input_type}, !torch.int, !torch.bool, !torch.bool, {format_type} -> {output_type}
+    %after = torch.aten.neg %cast : {output_type} -> {output_type}
+    return %after : {output_type}
+  }}
+}}
+""")
+    result = _partition(source, tmp_path)
+    driver = _ops(_main(result.driver))
+    boundaries = [
+        op.name for op in driver if op.name in {"func.call", "torch.aten.to.dtype"}
+    ]
+    expected = (
+        ["func.call", "torch.aten.to.dtype", "func.call"]
+        if placement == "driver"
+        else ["func.call"]
+    )
+    assert boundaries == expected
+    segment_ops = [
+        op.name
+        for func in result.module.body.operations
+        for op in _ops(func.regions[0].blocks[0])
+    ]
+    assert ("torch.aten.to.dtype" in segment_ops) == (placement == "segment")
+
+
 def test_split_view_mutation_retains_original_base(tmp_path):
     """A mutating custom op must receive a view of the original input storage."""
     source = _parse("""
@@ -206,6 +281,75 @@ module {
     assert list(barrier.operands) == [size.results[0], shape.results[0]]
     assert view.operands[1] == shape.results[0]
     assert ops[-1].operands[0] == view.results[0]
+
+
+@pytest.mark.parametrize("kind", ["inverse", "escaping", "wrong_extent", "unproven"])
+def test_inverse_views_across_driver_boundary(tmp_path, kind):
+    """Bypass flatten/unflatten only when it restores the original indexing.
+
+    Both views must infer the same unknown first dimension from the element
+    count; matching '?' types alone is not proof. Keep unproven layouts and
+    returned views whose separate tensor metadata the caller can observe.
+    Removing a valid pair must not remove the intervening opaque driver call.
+    """
+    tensor = "!torch.vtensor<[?,2,4],f32>"
+    flat = "!torch.vtensor<[?,8],f32>"
+    batch = "%one" if kind == "wrong_extent" else "%infer"
+    layout = "" if kind == "unproven" else " {kashi.dense_view}"
+    returned = "%restored" if kind == "escaping" else "%out"
+    source = _parse(f"""
+module {{
+  func.func @main(%x: {tensor}) -> {tensor} {{
+    %base = torch.aten.neg %x : {tensor} -> {tensor}
+    %infer = torch.constant.int -1
+    %one = torch.constant.int 1
+    %two = torch.constant.int 2
+    %four = torch.constant.int 4
+    %eight = torch.constant.int 8
+    %flat_shape = torch.prim.ListConstruct %infer, %eight : (!torch.int, !torch.int) -> !torch.list<int>
+    %flat = torch.aten.view %base, %flat_shape{layout} : {tensor}, !torch.list<int> -> {flat}
+    torch.operator "torch.test.barrier"() : () -> ()
+    %shape = torch.prim.ListConstruct {batch}, %two, %four : (!torch.int, !torch.int, !torch.int) -> !torch.list<int>
+    %restored = torch.aten.view %flat, %shape{layout} : {flat}, !torch.list<int> -> {tensor}
+    %out = torch.aten.neg %restored : {tensor} -> {tensor}
+    return {returned} : {tensor}
+  }}
+}}
+""")
+    result = _partition(source, tmp_path, partition_only=True)
+    ops = _ops(_main(result.driver))
+    first, second = [op for op in ops if op.name == "func.call"]
+    if kind == "inverse":
+        assert second.operands[0] == first.results[0]
+    else:
+        assert second.operands[0] != first.results[0]
+        if kind == "escaping":
+            assert ops[-1].operands[0].owner.name == "torch.aten.view"
+
+
+def test_dense_view_with_runtime_shape_stays_in_driver(tmp_path):
+    """Contiguous storage does not make an arbitrary runtime shape compilable.
+
+    The layout marker says how data occupies memory, not which dimensions a
+    caller will request. This lowering needs constant shape parameters, so the
+    driver must retain a view whose shape list is a function argument.
+    """
+    source = _parse("""
+module {
+  func.func @main(%x: !torch.vtensor<[4],f32>, %shape: !torch.list<int>) -> !torch.vtensor<[?,?],f32> {
+    %base = torch.aten.neg %x : !torch.vtensor<[4],f32> -> !torch.vtensor<[4],f32>
+    %view = torch.aten.view %base, %shape {kashi.dense_view} : !torch.vtensor<[4],f32>, !torch.list<int> -> !torch.vtensor<[?,?],f32>
+    %out = torch.aten.neg %view : !torch.vtensor<[?,?],f32> -> !torch.vtensor<[?,?],f32>
+    return %out : !torch.vtensor<[?,?],f32>
+  }
+}
+""")
+    result = _partition(source, tmp_path)
+    first, view, second, returned = _ops(_main(result.driver))
+    assert view.name == "torch.aten.view"
+    assert view.operands[0] == first.results[0]
+    assert second.operands[0] == view.results[0]
+    assert returned.operands[0] == second.results[0]
 
 
 def test_unsupported_crossing_is_reported_without_invalid_driver(tmp_path):
