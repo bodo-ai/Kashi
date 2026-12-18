@@ -297,10 +297,10 @@ Value emitLane(OpBuilder &b, Location loc, const Normalization &norm,
 // sum. This removes the need to materialize a full normalized tensor solely
 // for the partner read.
 //
-// Example (abridged Linalg IR; `...` omits maps, destinations, and scalar math).
-// T counts input tokens, H independent heads, and D channels in each head.
-// For this example D = 128 and F = 32 cosine/sine pairs rotate the first 64
-// channels; the remaining 64 are normalized without rotation. These are
+// Example (abridged Linalg IR; `...` omits maps, destinations, and scalar
+// math). T counts input tokens, H independent heads, and D channels in each
+// head. For this example D = 128 and F = 32 cosine/sine pairs rotate the first
+// 64 channels; the remaining 64 are normalized without rotation. These are
 // illustrative program dimensions, not model-specific matcher constants.
 // #full maps (t,h,c) -> (t,h,c), #row -> (t,h), #channel -> (c).
 // %raw is [T,H,D] BF16, %gain is [D] FP32, and %sum is [T,H] FP32.
@@ -360,8 +360,8 @@ Value emitLane(OpBuilder &b, Location loc, const Normalization &norm,
 //   %out = linalg.generic {indexing_maps = [#full, #channel, #row,
 //       #channel, #channel, #channel, #channel, #full],
 //       iterator_types = ["parallel", "parallel", "parallel"]}
-//       ins(%raw, %gain, %sum, %first, %partner_idx, %factor_idx, %active : ...)
-//       outs(%head_tmp : tensor<?x?x128xbf16>) {
+//       ins(%raw, %gain, %sum, %first, %partner_idx, %factor_idx, %active :
+//       ...) outs(%head_tmp : tensor<?x?x128xbf16>) {
 //     ^bb0(%x: bf16, %w: f32, %s: f32, %first_lane: i1,
 //          %pi: i64, %fi: i64, %active_lane: i1, %dst: bf16):
 //       ... // Normalize current x using rsqrt(s / 128.0 + epsilon) and w.

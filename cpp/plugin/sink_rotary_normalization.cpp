@@ -1,5 +1,5 @@
-#include "../lib/iree_dtype_cast.h"
 #include "sink_rotary_normalization.h"
+#include "../lib/iree_dtype_cast.h"
 #include "torch_ir_utils.h"
 
 #include "mlir/IR/BuiltinOps.h"
