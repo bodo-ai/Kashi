@@ -1,7 +1,5 @@
 """Alias analysis for rewriting FX operators that write to their arguments.
 
-Used where such operators are replaced with functional forms (the importer and
-:mod:`kashi.decompose`) and where they are restored (:mod:`kashi.mlir_to_fx`).
 Graphs must use ATen ``OpOverload`` targets, whose schemas declare which
 results are views.
 """

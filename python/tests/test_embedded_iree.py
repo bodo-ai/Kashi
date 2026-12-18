@@ -97,19 +97,19 @@ def test_native_compiler_eliminates_redundant_resizes_on_cpu(tmp_path, chain):
     import iree.runtime as rt
 
     assembly = """module {
-      func.func @main() -> !torch.vtensor<[4],f32> {
+      func.func @main() -> !torch.vtensor<[4],f32> attributes {kashi.fx_expected = array<i64: EXPECTED>} {
         %x = torch.vtensor.literal(dense<[1.0, -2.0, 3.0, -4.0]> : tensor<4xf32>) : !torch.vtensor<[4],f32>
         %zero = torch.constant.int 0
         %one = torch.constant.int 1
         %two = torch.constant.int 2
         %four = torch.constant.int 4
         %shape = torch.prim.ListConstruct %four : (!torch.int) -> !torch.list<int>
-        %view = torch.aten.view %x, %shape : !torch.vtensor<[4],f32>, !torch.list<int> -> !torch.vtensor<[4],f32>
+        %view = torch.aten.view %x, %shape {kashi.fx_source = array<i64: 1>} : !torch.vtensor<[4],f32>, !torch.list<int> -> !torch.vtensor<[4],f32>
         %matrix = torch.prim.ListConstruct %two, %two : (!torch.int, !torch.int) -> !torch.list<int>
-        %reshape = torch.aten.reshape %view, %matrix : !torch.vtensor<[4],f32>, !torch.list<int> -> !torch.vtensor<[2,2],f32>
-        %flat = torch.aten.view %reshape, %shape : !torch.vtensor<[2,2],f32>, !torch.list<int> -> !torch.vtensor<[4],f32>
-        %slice = torch.aten.slice.Tensor %flat, %zero, %zero, %four, %one : !torch.vtensor<[4],f32>, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[4],f32>
-        %out = torch.aten.neg %slice : !torch.vtensor<[4],f32> -> !torch.vtensor<[4],f32>
+        %reshape = torch.aten.reshape %view, %matrix {kashi.fx_source = array<i64: 2>} : !torch.vtensor<[4],f32>, !torch.list<int> -> !torch.vtensor<[2,2],f32>
+        %flat = torch.aten.view %reshape, %shape {kashi.fx_source = array<i64: 3>} : !torch.vtensor<[2,2],f32>, !torch.list<int> -> !torch.vtensor<[4],f32>
+        %slice = torch.aten.slice.Tensor %flat, %zero, %zero, %four, %one {kashi.fx_source = array<i64: 4>} : !torch.vtensor<[4],f32>, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[4],f32>
+        %out = torch.aten.neg %slice {kashi.fx_source = array<i64: 5>} : !torch.vtensor<[4],f32> -> !torch.vtensor<[4],f32>
         return %out : !torch.vtensor<[4],f32>
       }
     }"""
@@ -119,12 +119,16 @@ def test_native_compiler_eliminates_redundant_resizes_on_cpu(tmp_path, chain):
         assembly = (assembly[:start] + assembly[end:]).replace(
             "torch.aten.neg %slice", "torch.aten.neg %view"
         )
+    expected = "1, 2, 3, 4, 5" if chain else "1, 5"
+    assembly = assembly.replace("EXPECTED", expected)
     _native.compile_iree(assembly, str(tmp_path), target="vmvx")
     artifacts = "\n".join(
         (tmp_path / artifact).read_text()
         for artifact in ("partitioned.mlir", "driver.mlir")
     )
     assert artifacts.count("torch.aten.view") == int(chain)
+    assert "kashi.fx_members = array<i64: 5>" in artifacts
+    assert ("kashi.fx_source = array<i64: 3>" in artifacts) == chain
     assert "torch.aten.reshape" not in artifacts
     assert "torch.aten.slice.Tensor" not in artifacts
     if chain:
@@ -170,7 +174,8 @@ def test_symbolic_views_preserve_independent_inputs(tmp_path):
 def test_native_compiler_collapses_symbolic_view_chain_on_cpu(tmp_path, case):
     import iree.runtime as rt
     from kashi.importer import _import_fx
-    from kashi.mlir_to_fx import rebuild_fx
+    from kashi.iree_plan import apply_plan, plan
+    from kashi.iree_reassembly import _segment_functions
 
     class Model(torch.nn.Module):
         def forward(self, x):
@@ -212,7 +217,7 @@ def test_native_compiler_collapses_symbolic_view_chain_on_cpu(tmp_path, case):
         clone.args = ()
         graph.recompile()
     imported = _import_fx(graph)
-    _native.compile_iree(str(imported.module), str(tmp_path), target="vmvx")
+    _native.compile_iree(str(imported), str(tmp_path), target="vmvx")
     driver = (tmp_path / "driver.mlir").read_text()
     partitioned = (tmp_path / "partitioned.mlir").read_text()
     assert ("!torch.vtensor<[?,128,32],f32>" not in driver + partitioned) == (
@@ -236,11 +241,13 @@ def test_native_compiler_collapses_symbolic_view_chain_on_cpu(tmp_path, case):
     def bind_segment(graph, args):
         return [graph.call_function(run_segment, tuple(args))]
 
-    run = rebuild_fx(
-        ir.Module.parse(driver, ir.Context()),
-        imported.out_spec,
-        segment_handlers={segment: bind_segment},
-    )
+    with ir.Context():
+        segments = ir.Module.parse(partitioned)
+        handlers = {segment: bind_segment}
+        segment_plan = plan(
+            graph, ir.Module.parse(driver), _segment_functions(segments), handlers
+        )
+        run = apply_plan(graph, segment_plan, handlers)
     for n in (0, 1, 3):
         x = torch.arange(n * 4096, dtype=torch.float32).reshape(n, 4096)
         args = (x, n) if case == "independent" else (x,)

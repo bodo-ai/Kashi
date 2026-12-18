@@ -55,7 +55,7 @@ def test_iree_sigmoid_gate_matches_pytorch(dtype, driver, backend, target):
     imported = _import_fx(gm, promote_iree_sigmoid=True)
     # Use IREE's compiler and runtime to execute the imported graph end to end.
     vmfb = iree.compiler.compile_str(
-        str(imported.module),
+        str(imported),
         target_backends=[backend],
         input_type="torch",
         extra_args=[target],
@@ -87,7 +87,7 @@ def _run_promoted_iree_cpu(graph, inputs, operations):
     gm.recompile()
     imported = _import_fx(gm)
     vmfb = iree.compiler.compile_str(
-        str(imported.module),
+        str(imported),
         target_backends=["llvm-cpu"],
         input_type="torch",
         extra_args=["--iree-llvmcpu-target-cpu=generic"],

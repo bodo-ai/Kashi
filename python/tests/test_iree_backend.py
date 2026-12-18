@@ -1,6 +1,7 @@
 """Integration tests for the opt-in IREE compilation and graph reassembly path."""
 
 import json
+import operator
 import os
 import re
 import shutil
@@ -9,9 +10,7 @@ import pytest
 import torch
 from gpu_test_utils import cuda_codegen_only
 from iree.compiler import ir
-from kashi.mlir_to_fx import rebuild_fx
 from torch._subclasses.fake_tensor import FakeTensorMode
-from torch.utils import _pytree as pytree
 
 # This operator marks a real mutable boundary without depending on vLLM's GPU
 # extensions; its input and destination must remain correctly ordered in FX.
@@ -111,6 +110,217 @@ def test_rocm_driver_only_graph_needs_no_linker(tmp_path, monkeypatch):
     source = torch.arange(4.0)
     torch.testing.assert_close(compiled.graph(source), source.view(2, 2))
     assert compiled.kernel_manifest is None
+
+
+def test_driver_only_preserves_view_metadata_and_storage(tmp_path):
+    from kashi.iree_backend import compile_iree_fx
+
+    gm = _alias_only_graph()
+    view = next(node for node in gm.graph.nodes if node.op == "call_function")
+    view.meta["source_tag"] = "caller_view"
+    compiled = compile_iree_fx(gm, output_dir=tmp_path)
+    copied = next(
+        node for node in compiled.graph.graph.nodes if node.op == "call_function"
+    )
+    assert copied.meta["source_tag"] == "caller_view"
+    copied.meta.clear()
+    assert view.meta["source_tag"] == "caller_view"
+    x = torch.arange(4.0)
+    compiled.graph(x)[1, 0] = 42
+    assert x[2].item() == 42
+    torch.testing.assert_close(gm(x), x.view(2, 2))
+
+
+def test_compiled_driver_preserves_keyword_inputs_and_nested_results(tmp_path):
+    from kashi.iree_backend import compile_iree_fx
+
+    graph = torch.fx.Graph()
+    source = graph.placeholder("features")
+    neg = graph.call_function(torch.ops.aten.neg.default, (source,))
+    relu = graph.call_function(torch.ops.aten.relu.default, (neg,))
+    graph.output({"pair": (relu, source), "again": relu})
+    with FakeTensorMode():
+        for node in (source, neg, relu):
+            node.meta["val"] = torch.empty(4)
+    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+    compiled = compile_iree_fx(gm, output_dir=tmp_path)
+    assert compiled.kernel_manifest is not None
+    x = torch.tensor([-3.0, 0.0, 1.0, 2.0])
+    result = compiled.graph(features=x)
+    torch.testing.assert_close(result, gm(features=x))
+    assert result["pair"][0] is result["again"]
+
+
+def test_dead_cast_chain_is_not_a_live_segment_output(tmp_path):
+    from kashi.iree_backend import compile_iree_fx
+
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    value = graph.call_function(torch.ops.aten.relu.default, (x,))
+    cast = graph.call_method("to", (value, torch.bfloat16))
+    unused = graph.call_method("view", (cast, -1))
+    result = graph.call_function(torch.ops.aten.neg.default, (value,))
+    graph.output(result)
+    with FakeTensorMode():
+        for node in (x, value, result):
+            node.meta["val"] = torch.empty(4)
+        for node in (cast, unused):
+            node.meta["val"] = torch.empty(4, dtype=torch.bfloat16)
+    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+    compiled = compile_iree_fx(gm, output_dir=tmp_path)
+    data = torch.tensor([-2.0, 0.0, 1.0, 4.0])
+    torch.testing.assert_close(compiled.graph(data), gm(data))
+    assert cast in value.users
+
+
+def test_mixed_driver_preserves_mutation_and_source_metadata(tmp_path):
+    from kashi.iree_backend import compile_iree_fx
+
+    gm = _graph_with_mutating_boundary()
+    target = torch.ops.kashi_iree_integration.write.default
+    (write,) = gm.graph.find_nodes(op="call_function", target=target)
+    write.meta["boundary"] = "original"
+    write.kwargs = {"value": write.args[1]}
+    write.args = (write.args[0],)
+    gm.recompile()
+    compiled = compile_iree_fx(gm, output_dir=tmp_path)
+    (copied,) = compiled.graph.graph.find_nodes(op="call_function", target=target)
+    assert copied.meta["boundary"] == "original"
+    assert "value" in copied.kwargs
+    x = torch.arange(-16.0, 16.0).view(4, 8)
+    out = torch.empty_like(x)
+    alias = out.view(-1)
+    result = compiled.graph(x=x, out=out)
+    torch.testing.assert_close(alias, x.relu().flatten())
+    torch.testing.assert_close(result, {"result": (-x.relu(),)})
+    torch.testing.assert_close(gm(x, out), result)
+
+
+@pytest.mark.parametrize(
+    ("fault", "message"),
+    [
+        ("handler", "handler for @segment_0"),
+        ("source", "Missing FX provenance for @segment_0"),
+        ("members", "Missing FX provenance for @segment_0"),
+        ("owner", "Unowned FX result for @segment_0"),
+        ("input", "Missing FX provenance for @segment_0"),
+        ("abi", "ABI mismatch for @segment_0"),
+        ("result", "does not match FX output"),
+    ],
+)
+def test_invalid_plan_leaves_source_intact(fault, message):
+    from kashi.iree_plan import plan
+    from kashi.iree_reassembly import _segment_functions
+
+    gm = _alias_only_graph()
+    graph = gm.graph
+    (output,) = graph.find_nodes(op="output")
+    with graph.inserting_before(output):
+        neg = graph.call_function(torch.neg, (output.args[0],))
+    output.args = (neg,)
+    gm.recompile()
+    tensor = "!torch.vtensor<[2,2],f32>"
+    attrs = []
+    if fault != "source":
+        attrs.append("kashi.fx_source = array<i64: 2>")
+    if fault != "members":
+        attrs.append(f"kashi.fx_members = array<i64: {1 if fault == 'owner' else 2}>")
+    call_attrs = "{" + ", ".join(attrs) + "}"
+    view = "" if fault == "input" else "{kashi.fx_source = array<i64: 1>}"
+    returned = "%v" if fault == "result" else "%y"
+    with ir.Context():
+        module = ir.Module.parse(f"""
+module {{
+  func.func @segment_0(%x: {tensor}) -> {tensor} {{
+    %n = torch.aten.neg %x : {tensor} -> {tensor}
+    return %n : {tensor}
+  }}
+  func.func @main(%x: {tensor}) -> {tensor} {{
+    %v = torch.aten.relu %x {view} : {tensor} -> {tensor}
+    %y = call @segment_0(%v) {call_attrs} : ({tensor}) -> {tensor}
+    return {returned} : {tensor}
+  }}
+}}
+""")
+        functions = _segment_functions(module)
+        if fault == "abi":
+            functions["segment_0"].attributes["function_type"] = ir.TypeAttr.get(
+                ir.FunctionType.get([], [])
+            )
+        handlers = {} if fault == "handler" else {"segment_0": torch.neg}
+        with pytest.raises(RuntimeError, match=message):
+            plan(gm, module, functions, handlers)
+    x = torch.arange(4.0)
+    torch.testing.assert_close(gm(x), -x.view(2, 2))
+
+
+def test_plan_binds_second_result_of_multi_result_op(tmp_path, monkeypatch):
+    from kashi.iree_backend import compile_iree_fx
+
+    def argmax(graph, args):
+        return [graph.call_function(torch.argmax, (args[0], 1))]
+
+    monkeypatch.setattr(
+        "kashi.iree_backend.flow_segment_handlers",
+        lambda *args, **kwargs: {"segment_0": argmax},
+    )
+
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    maximum = graph.call_function(torch.ops.aten.max.dim, (x, 1))
+    indices = graph.call_function(operator.getitem, (maximum, 1))
+    graph.output(indices)
+    with FakeTensorMode():
+        x.meta["val"] = torch.empty(2, 4)
+        maximum.meta["val"] = torch.ops.aten.max.dim(x.meta["val"], 1)
+        indices.meta["val"] = maximum.meta["val"][1]
+    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+    compiled = compile_iree_fx(gm, output_dir=tmp_path)
+    data = torch.tensor([[1.0, 2.0, 4.0, 0.0], [5.0, 2.0, 0.0, 4.0]])
+    torch.testing.assert_close(compiled.graph(data), gm(data))
+    assert not compiled.graph.graph.find_nodes(
+        op="call_function", target=torch.ops.aten.max.dim
+    )
+
+
+def test_plan_rejects_region_crossing_a_write():
+    from kashi.iree_plan import _bind_region
+
+    gm = _graph_with_mutating_boundary()
+    nodes = list(gm.graph.nodes)
+    x, out, before, _, after, _ = nodes
+    with pytest.raises(RuntimeError, match="@mixed crosses effect at write"):
+        _bind_region({}, "mixed", (x, out), (before, after), {before, after})
+
+
+def test_repeated_handler_preserves_result_slots():
+    from kashi.iree_plan import _bind_region, apply_plan
+
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    first = graph.call_function(torch.neg, (x,))
+    unused = graph.call_function(torch.relu, (x,))
+    second = graph.call_function(torch.neg, (first,))
+    last = graph.call_function(torch.relu, (first,))
+    graph.output((first, second, last, first))
+    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+    def pair(graph, args):
+        return [
+            graph.call_function(target, tuple(args))
+            for target in (torch.neg, torch.relu)
+        ]
+
+    schedule = {}
+    for arg, a, b in ((x, first, unused), (first, second, last)):
+        _bind_region(schedule, "pair", (arg,), (a, b), {a, b})
+    with pytest.raises(RuntimeError, match="@pair returned 1 values for 2 results"):
+        apply_plan(gm, schedule, {"pair": lambda graph, args: args})
+    rebuilt = apply_plan(gm, schedule, {"pair": pair})
+    data = torch.tensor([-2.0, 3.0])
+    actual = rebuilt(data)
+    torch.testing.assert_close(actual, gm(data))
+    assert actual[0] is actual[3]
 
 
 def test_rocm_linker_path_is_restored_after_error(tmp_path, monkeypatch):
@@ -460,53 +670,3 @@ def test_compile_iree_fx_rejects_float_crossing_custom_boundary(tmp_path):
     assert "unsupported live-out for segment_0" in log
     assert "!torch.float" in log
     assert not (artifact_dir / "driver.mlir").exists()
-
-
-DRIVER = """
-module {
-  func.func private @segment_0(!torch.vtensor<[2],f32>) -> !torch.vtensor<[2],f32>
-  func.func private @segment_1(!torch.vtensor<[2],f32>) -> !torch.vtensor<[2],f32>
-  func.func @main(%x: !torch.vtensor<[2],f32>) -> !torch.vtensor<[2],f32> {
-    %a = func.call @segment_0(%x) : (!torch.vtensor<[2],f32>) -> !torch.vtensor<[2],f32>
-    %b = func.call @segment_1(%a) : (!torch.vtensor<[2],f32>) -> !torch.vtensor<[2],f32>
-    return %b : !torch.vtensor<[2],f32>
-  }
-}
-"""
-
-
-def test_rebuild_splices_segment_calls_and_restores_output_structure():
-    """Segment results feed later segments and retain the original output tree."""
-    with ir.Context():
-        module = ir.Module.parse(DRIVER)
-    handlers = {
-        "segment_0": lambda graph, args: [
-            graph.call_function(torch.ops.aten.add.Scalar, (args[0], 2))
-        ],
-        "segment_1": lambda graph, args: [
-            graph.call_function(torch.ops.aten.neg.default, (args[0],))
-        ],
-    }
-    out_spec = pytree.tree_flatten({"answer": (0,)})[1]
-    rebuilt = rebuild_fx(module, out_spec, segment_handlers=handlers)
-
-    result = rebuilt(torch.tensor([1.0, -4.0]))
-    assert isinstance(result, dict) and isinstance(result["answer"], tuple)
-    torch.testing.assert_close(result["answer"][0], torch.tensor([-3.0, 2.0]))
-
-
-def test_rebuild_rejects_missing_segment_handler():
-    """An unresolved driver call must never be dropped during reconstruction."""
-    with ir.Context():
-        module = ir.Module.parse(DRIVER)
-    handlers = {"segment_0": lambda graph, args: [args[0]]}
-    with pytest.raises(NotImplementedError, match="segment_1"):
-        rebuild_fx(module, segment_handlers=handlers)
-
-
-def test_rebuild_rejects_wrong_segment_result_count():
-    """A handler cannot silently substitute a mismatched segment signature."""
-    with ir.Context():
-        module = ir.Module.parse(DRIVER)
-    with pytest.raises(NotImplementedError, match="returned 0 values for 1 results"):
-        rebuild_fx(module, segment_handlers={"segment_0": lambda graph, args: []})

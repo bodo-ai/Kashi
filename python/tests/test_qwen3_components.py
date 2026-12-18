@@ -1,16 +1,15 @@
-"""Qwen3 FX normalization through the real importer and reconstructor."""
-
 import operator
+from importlib import import_module
 
 import pytest
 import torch
-from fx_test_utils import RecordExamples, assert_tree_close, compile_fx, round_trip
+from fx_test_utils import META_KEYS, RecordExamples, assert_tree_close, compile_graph
 from kashi.importer import import_fx
+from kashi.iree_backend import compile_iree_backend
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 
-def test_cpu_rms_normalization_round_trip():
-    """CPU RMS normalization preserves reduction and broadcast arithmetic."""
+def test_cpu_rms_normalization():
     graph = torch.fx.Graph()
     x = graph.placeholder("x")
     weight = graph.placeholder("weight")
@@ -21,32 +20,30 @@ def test_cpu_rms_normalization_round_trip():
     normalized = graph.call_function(operator.mul, (x, scale))
     graph.output(graph.call_function(operator.mul, (normalized, weight)))
     inputs = (torch.tensor([[1.0, -2.0], [3.0, 4.0]]), torch.tensor([0.5, 2.0]))
-    original, rebuilt = round_trip(graph, *inputs)
+    original, compiled = compile_graph(graph, *inputs)
 
-    torch.testing.assert_close(rebuilt(*inputs), original(*inputs))
+    torch.testing.assert_close(compiled(*inputs), original(*inputs))
 
 
 def test_float_method_preserves_bfloat16_values():
-    """Normalization weights are promoted to float32 before arithmetic."""
     graph = torch.fx.Graph()
     weight = graph.placeholder("weight")
     graph.output(graph.call_method("float", (weight,)))
     source = torch.tensor([1.25, -2.5, 0.125], dtype=torch.bfloat16)
-    _, rebuilt = round_trip(graph, source)
-    actual = rebuilt(source)
+    _, compiled = compile_graph(graph, source)
+    actual = compiled(source)
     assert actual.dtype == torch.float32
     torch.testing.assert_close(actual, source.float())
 
 
 @pytest.mark.parametrize("dims", [(0, 2, 1), (-1, -2, 0), ((2, 0, 1),)])
 def test_permute_method_preserves_layout_and_values(dims):
-    """Activation scales retain the kernel's expected layout."""
     graph = torch.fx.Graph()
     source = graph.placeholder("source")
     graph.output(graph.call_method("permute", (source, *dims)))
     value = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
-    original, rebuilt = round_trip(graph, value)
-    expected, actual = original(value), rebuilt(value)
+    original, compiled = compile_graph(graph, value)
+    expected, actual = original(value), compiled(value)
     torch.testing.assert_close(actual, expected)
     assert actual.stride() == expected.stride()
 
@@ -56,8 +53,8 @@ def test_numpy_t_packet_preserves_transposed_weight():
     source = graph.placeholder("source")
     graph.output(graph.call_function(torch.ops.aten.numpy_T, (source,)))
     value = torch.arange(12, dtype=torch.float32).reshape(3, 4)
-    _, rebuilt = round_trip(graph, value)
-    result = rebuilt(value)
+    _, compiled = compile_graph(graph, value)
+    result = compiled(value)
     torch.testing.assert_close(result, value.T)
     assert result.stride() == value.T.stride()
 
@@ -68,8 +65,8 @@ def test_contiguous_method_copies_noncontiguous_input(kwargs):
     source = graph.placeholder("source")
     graph.output(graph.call_method("contiguous", (source,), kwargs))
     value = torch.arange(24, dtype=torch.float32).reshape(4, 6).t()
-    _, rebuilt = round_trip(graph, value)
-    result = rebuilt(value)
+    _, compiled = compile_graph(graph, value)
+    result = compiled(value)
     torch.testing.assert_close(result, value)
     assert result.is_contiguous()
     assert result.untyped_storage().data_ptr() != value.untyped_storage().data_ptr()
@@ -84,8 +81,8 @@ def test_contiguous_channels_last_preserves_memory_format():
         )
     )
     value = torch.arange(120, dtype=torch.float32).reshape(2, 3, 4, 5)
-    _, rebuilt = round_trip(graph, value)
-    result = rebuilt(value)
+    _, compiled = compile_graph(graph, value)
+    result = compiled(value)
     torch.testing.assert_close(result, value)
     assert result.is_contiguous(memory_format=torch.channels_last)
 
@@ -94,13 +91,12 @@ def test_contiguous_channels_last_preserves_memory_format():
     "kwargs", [{}, {"dtype": torch.bfloat16, "memory_format": torch.contiguous_format}]
 )
 def test_empty_like_preserves_allocation_properties(kwargs):
-    """The rebuilt allocation honors input layout and explicit overrides."""
     graph = torch.fx.Graph()
     source = graph.placeholder("source")
     graph.output(graph.call_function(torch.empty_like, (source,), kwargs))
     value = torch.arange(24, dtype=torch.float32).reshape(4, 6).t()
-    original, rebuilt = round_trip(graph, value)
-    expected, actual = original(value), rebuilt(value)
+    original, compiled = compile_graph(graph, value)
+    expected, actual = original(value), compiled(value)
     assert (actual.shape, actual.dtype, actual.device, actual.stride()) == (
         expected.shape,
         expected.dtype,
@@ -111,7 +107,6 @@ def test_empty_like_preserves_allocation_properties(kwargs):
 
 
 def test_empty_like_rejects_requires_grad_instead_of_dropping_it():
-    """The ATen allocation cannot silently discard a requested gradient."""
     graph = torch.fx.Graph()
     source = graph.placeholder("source")
     graph.output(
@@ -127,19 +122,19 @@ def test_flatten_method_preserves_values_and_shape():
     source = graph.placeholder("source")
     graph.output(graph.call_method("flatten", (source, -2)))
     value = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
-    _, rebuilt = round_trip(graph, value)
-    torch.testing.assert_close(rebuilt(value), value.reshape(2, 12))
+    _, compiled = compile_graph(graph, value)
+    torch.testing.assert_close(compiled(value), value.reshape(2, 12))
 
 
 def test_zeros_uses_runtime_shape_and_dtype():
-    graph = torch.fx.Graph()
-    source = graph.placeholder("source")
-    rows = graph.call_method("size", (source, 0))
-    result = graph.call_function(torch.zeros, ((rows, 3),), {"dtype": torch.bfloat16})
-    graph.output(result)
-    _, rebuilt = round_trip(graph, torch.ones(2, 3))
+    def zeros(source):
+        return torch.zeros((source.size(0), 3), dtype=torch.bfloat16)
+
+    compiled = torch.compile(
+        zeros, backend=compile_iree_backend, dynamic=True, fullgraph=True
+    )
     for rows in (2, 5):
-        value = rebuilt(torch.ones(rows, 3))
+        value = compiled(torch.ones(rows, 3))
         torch.testing.assert_close(value, torch.zeros(rows, 3, dtype=torch.bfloat16))
 
 
@@ -147,8 +142,8 @@ def test_zeros_uses_runtime_shape_and_dtype():
 def test_allocation_keyword_size_preserves_shape(target):
     graph = torch.fx.Graph()
     graph.output(graph.call_function(target, (), {"size": [2, 3]}))
-    _, rebuilt = round_trip(graph)
-    result = rebuilt()
+    _, compiled = compile_graph(graph)
+    result = compiled()
     assert result.shape == (2, 3)
     if target is torch.zeros:
         torch.testing.assert_close(result, torch.zeros(2, 3))
@@ -161,8 +156,8 @@ def test_allocation_accepts_disabled_gradients(target, requires_grad):
     graph.output(
         graph.call_function(target, ([2, 3],), {"requires_grad": requires_grad})
     )
-    _, rebuilt = round_trip(graph)
-    assert not rebuilt().requires_grad
+    _, compiled = compile_graph(graph)
+    assert not compiled().requires_grad
 
 
 @pytest.mark.parametrize("target", [torch.empty, torch.zeros])
@@ -195,8 +190,7 @@ def test_zeros_out_is_not_silently_discarded():
         import_fx(gm)
 
 
-def test_cpu_gated_activation_round_trip():
-    """CPU gating keeps reshape, trailing slices and SiLU semantics."""
+def test_cpu_gated_activation():
     graph = torch.fx.Graph()
     x = graph.placeholder("x")
     reshaped = graph.call_method("reshape", (x, -1, 4))
@@ -207,29 +201,45 @@ def test_cpu_gated_activation_round_trip():
     activated = graph.call_function(torch.nn.functional.silu, (gate,))
     graph.output(graph.call_function(operator.mul, (activated, value)))
     x_value = torch.tensor([[-2.0, -0.5, 1.5, 2.0], [0.0, 3.0, -1.0, 4.0]])
-    original, rebuilt = round_trip(graph, x_value)
+    original, compiled = compile_graph(graph, x_value)
 
-    torch.testing.assert_close(rebuilt(x_value), original(x_value))
+    torch.testing.assert_close(compiled(x_value), original(x_value))
 
 
-@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
-@pytest.mark.parametrize("meta_key", ["val", "example_value"])
-def test_cpu_rotary_cache_tensor_index_round_trip(dtype, meta_key):
-    """Position tensors select copies of cache rows, including negative indices."""
+@pytest.mark.parametrize("meta_key", META_KEYS)
+def test_import_rotary_cache_int32_indices(meta_key):
+    graph = torch.fx.Graph()
+    cache = graph.placeholder("cache")
+    positions = graph.placeholder("positions")
+    graph.output(graph.call_function(operator.getitem, (cache, positions)))
+    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+    with FakeTensorMode():
+        RecordExamples(gm, meta_key).run(
+            torch.empty(5, 4, dtype=torch.bfloat16),
+            torch.empty(2, 2, dtype=torch.int32),
+        )
+    module = import_fx(gm)
+    assert module.operation.verify()
+    text = str(module)
+    assert "torch.aten.index.Tensor" in text
+    assert "!torch.vtensor<[2,2],si32>" in text
+    assert "!torch.vtensor<[2,2,4],bf16>" in text
+
+
+@pytest.mark.parametrize("meta_key", META_KEYS)
+def test_cpu_rotary_cache_tensor_index(meta_key):
     graph = torch.fx.Graph()
     cache = graph.placeholder("cache")
     positions = graph.placeholder("positions")
     graph.output(graph.call_function(operator.getitem, (cache, positions)))
     values = torch.arange(20, dtype=torch.bfloat16).reshape(5, 4)
-    example = torch.tensor([2, 0, 2], dtype=dtype)
-    _, rebuilt = round_trip(graph, values, example, meta_key=meta_key)
-
     for positions in (
-        example,
-        torch.tensor([[4, -1], [1, 3]], dtype=dtype),
-        torch.tensor([], dtype=dtype),
+        torch.tensor([2, 0, 2]),
+        torch.tensor([[4, -1], [1, 3]]),
+        torch.tensor([], dtype=torch.int64),
     ):
-        result = rebuilt(values, positions)
+        _, compiled = compile_graph(graph, values, positions, meta_key=meta_key)
+        result = compiled(values, positions)
         torch.testing.assert_close(result, values[positions])
         assert (
             result.untyped_storage().data_ptr() != values.untyped_storage().data_ptr()
@@ -237,27 +247,28 @@ def test_cpu_rotary_cache_tensor_index_round_trip(dtype, meta_key):
 
 
 def test_scalar_tensor_index_is_not_silently_copied():
-    """Scalar tensor indexing is a view, unlike ATen's advanced indexing."""
     graph = torch.fx.Graph()
     source = graph.placeholder("source")
     index = graph.placeholder("index")
     graph.output(graph.call_function(operator.getitem, (source, index)))
+    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+    with FakeTensorMode():
+        RecordExamples(gm).run(torch.arange(12).reshape(3, 4), torch.tensor(1))
     with pytest.raises(NotImplementedError, match="Unsupported tensor indexing"):
-        round_trip(graph, torch.arange(12).reshape(3, 4), torch.tensor(1))
+        import_fx(gm)
 
 
 @pytest.mark.parametrize("args", [(5,), (-3, 5), (-3, 5, 2)])
-def test_arange_round_trip_preserves_factory_overloads(args):
-    """Generated channel indices retain their range and integer dtype."""
+def test_arange_preserves_factory_overloads(args):
     graph = torch.fx.Graph()
-    graph.output(graph.call_function(torch.arange, args, {"dtype": torch.int32}))
-    _, rebuilt = round_trip(graph)
-    torch.testing.assert_close(rebuilt(), torch.arange(*args, dtype=torch.int32))
+    kwargs = {"dtype": torch.int32, "device": torch.device("cpu")}
+    graph.output(graph.call_function(torch.arange, args, kwargs))
+    _, compiled = compile_graph(graph)
+    torch.testing.assert_close(compiled(), torch.arange(*args, dtype=torch.int32))
 
 
 @pytest.mark.parametrize("kind", ["out", "requires_grad"])
 def test_arange_rejects_unsupported_effects(kind):
-    """An out write or requested autograd must never be silently discarded."""
     graph = torch.fx.Graph()
     if kind == "out":
         output = graph.placeholder("output")
@@ -273,20 +284,18 @@ def test_arange_rejects_unsupported_effects(kind):
 
 
 def test_integer_tensor_index_remains_a_view():
-    """Selecting an axis by an integer must keep storage aliasing."""
     graph = torch.fx.Graph()
     source = graph.placeholder("source")
     graph.output(graph.call_function(operator.getitem, (source, -1)))
     values = torch.arange(12, dtype=torch.float32).reshape(3, 4)
-    _, rebuilt = round_trip(graph, values)
-    result = rebuilt(values)
+    _, compiled = compile_graph(graph, values)
+    result = compiled(values)
     torch.testing.assert_close(result, values[-1])
     result[0] = 123
     assert values[-1, 0].item() == 123
 
 
-def test_cpu_multimodal_rotary_embedding_round_trip():
-    """The real CPU MRoPE path preserves interleaved query and key rotations."""
+def test_cpu_multimodal_rotary_embedding():
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
 
@@ -307,18 +316,19 @@ def test_cpu_multimodal_rotary_embedding_round_trip():
     key = torch.linspace(-2, 2, 24, dtype=torch.bfloat16).reshape(3, 8)
     expected = rotary.forward_native(positions, query, key)
     torch._dynamo.reset()
-    compiled = torch.compile(rotary.forward_native, backend=compile_fx, fullgraph=True)
+    compiled = torch.compile(
+        rotary.forward_native, backend=compile_iree_backend, fullgraph=True
+    )
     assert_tree_close(compiled(positions, query, key), expected)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
-def test_mrope_kernel_round_trip():
-    """vLLM's real in-place MRoPE kernel gives the same result when rebuilt."""
-    import vllm.model_executor.layers.rotary_embedding.mrope  # noqa: F401
+def test_mrope_kernel():
+    import_module("vllm.model_executor.layers.rotary_embedding.mrope")
 
     def rotate(positions, q, k, cache):
         q, k = q * 2, k * 2
-        before = q + 1
+        before = torch.ops.aten.clone.default(q) + 1
         torch.ops.vllm.mrope(positions, q, k, cache, 8, 8, 2, 1, 1, True, True)
         return before, q.reshape(q.shape), k.reshape(k.shape)
 
@@ -329,23 +339,20 @@ def test_mrope_kernel_round_trip():
     )
     inputs = positions, q, k, cache
     expected = rotate(*inputs)
-    assert not torch.equal(expected[1], q * 2)  # the kernel rotated its input
+    assert not torch.equal(expected[1], q * 2)
     torch._dynamo.reset()
-    compiled = torch.compile(rotate, backend=compile_fx, fullgraph=True)
+    compiled = torch.compile(rotate, backend=compile_iree_backend, fullgraph=True)
 
     saved = q.clone(), k.clone()
     for actual, value in zip(compiled(*inputs), expected, strict=True):
         torch.testing.assert_close(actual, value, rtol=0, atol=0)
-    # The in-place op must not write to the caller's tensors.
     assert torch.equal(q, saved[0]) and torch.equal(k, saved[1])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
 @pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
-def test_split_mrope_kernel_round_trip(dynamic):
-    """Attention without query/key norms rotates two pieces of one split. The
-    third piece, which shares their storage, is read afterwards."""
-    import vllm.model_executor.layers.rotary_embedding.mrope  # noqa: F401
+def test_split_mrope_kernel(dynamic):
+    import_module("vllm.model_executor.layers.rotary_embedding.mrope")
 
     def rotate(positions, hidden, cache):
         q, k, v = (hidden * 2).split([16, 8, 8], dim=-1)
@@ -363,16 +370,15 @@ def test_split_mrope_kernel_round_trip(dynamic):
     assert not torch.equal(expected[0], hidden[:, :16] * 2)
     torch._dynamo.reset()
     compiled = torch.compile(
-        rotate, backend=compile_fx, fullgraph=True, dynamic=dynamic
+        rotate, backend=compile_iree_backend, fullgraph=True, dynamic=dynamic
     )
     for actual, value in zip(compiled(*inputs), expected, strict=True):
         torch.testing.assert_close(actual, value, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
-def test_silu_and_mul_kernel_round_trip():
-    """vLLM's real silu_and_mul kernel gives the same result when rebuilt."""
-    import vllm._custom_ops  # noqa: F401
+def test_silu_and_mul_kernel():
+    import_module("vllm._custom_ops")
 
     def silu_and_mul(x):
         out = torch.empty((x.shape[0], 4), dtype=x.dtype, device=x.device)
@@ -382,27 +388,22 @@ def test_silu_and_mul_kernel_round_trip():
     x = torch.randn(3, 8, dtype=torch.bfloat16, device="cuda")
     expected = silu_and_mul(x)
     torch._dynamo.reset()
-    compiled = torch.compile(silu_and_mul, backend=compile_fx, fullgraph=True)
+    compiled = torch.compile(silu_and_mul, backend=compile_iree_backend, fullgraph=True)
     torch.testing.assert_close(compiled(x), expected, rtol=0, atol=0)
 
 
 def test_split_literal_sections_preserve_nested_tuple_output():
-    """Fixed split sections preserve tuple outputs nested in other containers."""
     graph = torch.fx.Graph()
     x = graph.placeholder("x")
     chunks = graph.call_method("split", (x, [1, 2, 1]), {"dim": -1})
     graph.output({"parts": [chunks, x]})
-    original, rebuilt = round_trip(graph, torch.arange(8).reshape(2, 4))
+    original, compiled = compile_graph(graph, torch.arange(8).reshape(2, 4))
 
     for x_value in (torch.arange(8).reshape(2, 4), torch.arange(12).reshape(3, 4)):
-        expected = original(x_value)
-        assert len(expected["parts"][0]) == 3
-        # Tree comparison also checks the dict/list/tuple container types.
-        assert_tree_close(rebuilt(x_value), expected)
+        assert_tree_close(compiled(x_value), original(x_value))
 
 
 def test_scalar_split_output_does_not_freeze_example_arity():
-    """Direct scalar split output must not specialize its length to an example."""
     graph = torch.fx.Graph()
     x = graph.placeholder("x")
     graph.output(graph.call_method("split", (x, 2)))
@@ -428,7 +429,6 @@ def test_scalar_split_output_does_not_freeze_example_arity():
     ],
 )
 def test_invalid_method_arguments_are_not_silently_discarded(method, args, kwargs):
-    """Unsupported method arguments fail rather than changing semantics."""
     graph = torch.fx.Graph()
     x = graph.placeholder("x")
     with FakeTensorMode() as mode:

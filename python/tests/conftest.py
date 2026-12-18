@@ -76,9 +76,7 @@ def simple_vllm_model_dir(tmp_path, monkeypatch):
 @pytest.fixture
 def qwen_model_dir(tmp_path, monkeypatch):
     """Provide an offline Qwen3 configuration and isolate vLLM test settings."""
-    with vllm_test_environment(
-        monkeypatch, cpu_cache_space=None, offline=True, clear_after=True
-    ):
+    with vllm_test_environment(monkeypatch, cpu_cache_space=None, offline=True):
         (tmp_path / "config.json").write_text(json.dumps(QWEN_CONFIG))
         yield tmp_path
 
@@ -99,8 +97,6 @@ def qwen38_model_dir(tmp_path, monkeypatch, request):
         config.pop("quantization_config")
     elif variant != "fp8":
         raise ValueError(f"Unsupported Qwen3.8 test variant: {variant}")
-    with vllm_test_environment(
-        monkeypatch, cpu_cache_space=None, offline=True, clear_after=True
-    ):
+    with vllm_test_environment(monkeypatch, cpu_cache_space=None, offline=True):
         (tmp_path / "config.json").write_text(json.dumps(config))
         yield tmp_path

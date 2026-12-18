@@ -66,6 +66,38 @@ std::string print(ModuleOp module) {
 }
 } // namespace
 
+TEST_CASE_METHOD(PartitionFixture, "Driver calls preserve FX output provenance",
+                 "[partition]") {
+  auto source = parse(R"mlir(
+module {
+  func.func @main(%x: !torch.vtensor<[4],f32>) -> (!torch.vtensor<[4],f32>, !torch.vtensor<[4],f32>)
+      attributes {kashi.fx_expected = array<i64: 0, 1, 2>, kashi.fx_elided = array<i64: 1>} {
+    %a = "torch.aten.relu"(%x) {kashi.fx_source = array<i64: 0>} : (!torch.vtensor<[4],f32>) -> !torch.vtensor<[4],f32>
+    %b = "torch.aten.relu"(%a) {kashi.fx_owner = 2 : i64, kashi.fx_source = array<i64>} : (!torch.vtensor<[4],f32>) -> !torch.vtensor<[4],f32>
+    return %a, %b : !torch.vtensor<[4],f32>, !torch.vtensor<[4],f32>
+  }
+}
+)mlir");
+  auto result = partition(*source);
+  const auto driver = print(*result.driver);
+  CHECK_THAT(driver, ContainsSubstring("kashi.fx_members = array<i64: 0, 2>"));
+  CHECK_THAT(driver, ContainsSubstring("kashi.fx_source = array<i64: 0, -1>"));
+}
+
+TEST_CASE_METHOD(PartitionFixture, "Missing FX provenance rejects partitioning",
+                 "[partition]") {
+  reject(R"mlir(
+module {
+  func.func @main(%x: !torch.vtensor<[4],f32>) -> !torch.vtensor<[4],f32>
+      attributes {kashi.fx_expected = array<i64: 0>} {
+    %a = "torch.aten.relu"(%x) {kashi.fx_source = array<i64: -1>} : (!torch.vtensor<[4],f32>) -> !torch.vtensor<[4],f32>
+    return %a : !torch.vtensor<[4],f32>
+  }
+}
+)mlir",
+         "pre-partition rewrite changed FX provenance");
+}
+
 TEST_CASE_METHOD(PartitionFixture,
                  "Allocation stays in the driver with the original device",
                  "[partition]") {

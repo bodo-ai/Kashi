@@ -1,10 +1,8 @@
-"""End-to-end: SimpleVllm through the real vLLM engine with and without the
-FX -> MLIR -> FX backend, using identical seeded weights."""
-
 import pytest
 import torch
 from backend_spy import VLLM_BACKEND, VLLM_SPY
 from fx_test_utils import call_targets
+from iree.compiler import ir
 from vllm_test_utils import assert_outputs_match, generate
 
 pytestmark = pytest.mark.integration
@@ -35,7 +33,7 @@ def _vllm_attention_targets(gm):
 
 
 def test_vllm_matches_uncompiled_vllm(simple_vllm_model_dir, vllm_device):
-    from vllm.config import CompilationConfig, CompilationMode
+    from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
 
     options = {
         "weight_seed": WEIGHT_SEED,
@@ -50,39 +48,38 @@ def test_vllm_matches_uncompiled_vllm(simple_vllm_model_dir, vllm_device):
     }
     compiled = generate(
         simple_vllm_model_dir,
-        CompilationConfig(mode=CompilationMode.DYNAMO_TRACE_ONCE, backend=VLLM_BACKEND),
+        CompilationConfig(
+            mode=CompilationMode.DYNAMO_TRACE_ONCE,
+            backend=VLLM_BACKEND,
+            cudagraph_mode=CUDAGraphMode.NONE,
+        ),
         PROMPTS,
+        record_generation=True,
         **options,
     )
     reference = generate(
         simple_vllm_model_dir,
-        CompilationConfig(mode=CompilationMode.NONE),
+        CompilationConfig(mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE),
         PROMPTS,
         **options,
     )
 
-    # One capture serves batched prefill and decode, and is really rebuilt.
-    assert len(VLLM_SPY.calls) == 1
-    gm, fn = VLLM_SPY.calls[0]
-    assert fn is not gm.forward
-    # ...and the rebuilt callable actually ran for batched prefill (5 + 9
-    # tokens) and for decode (one token per prompt).
+    ((gm, fn),) = VLLM_SPY.calls
     assert {14, 2} <= set(VLLM_SPY.token_counts)
 
-    # The imported MLIR represents attention functionally.
-    (text,) = VLLM_SPY.modules
+    driver = fn.compilation.artifact_dir / "driver.mlir"
+    with ir.Context():
+        text = str(ir.Module.parse(driver.read_text()))
     assert 'torch.operator "torch.kashi.unified_attention"' in text
     assert "unified_attention_with_output" not in text
 
     vllm_ops = torch.ops.vllm
-    assert _vllm_attention_targets(gm) == [
+    attention = _vllm_attention_targets(gm)
+    assert attention == [
         vllm_ops.unified_kv_cache_update,
         vllm_ops.unified_attention_with_output,
     ]
-    assert _vllm_attention_targets(fn.__self__) == [
-        vllm_ops.unified_kv_cache_update.default,
-        vllm_ops.unified_attention_with_output.default,
-    ]
+    assert _vllm_attention_targets(fn.compilation.graph) == attention
 
     assert_outputs_match(
         compiled,

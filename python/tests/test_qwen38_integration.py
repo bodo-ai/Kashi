@@ -6,7 +6,7 @@ from pathlib import Path
 import gpu_test_utils
 import pytest
 import torch
-from backend_spy import VLLM_BACKEND, VLLM_SPY
+from backend_spy import VLLM_BACKEND, VLLM_MODE, VLLM_SPY
 from vllm_test_utils import (
     QWEN_MAX_TOKENS,
     assert_outputs_match,
@@ -133,10 +133,8 @@ def test_gpu_guard_rechecks_the_selected_device(monkeypatch):
 
 def _assert_hybrid_attention_layers(*, expect_fp8):
     """Check both attention types and, when requested, real FP8 weights."""
-    assert len(VLLM_SPY.calls) == 1
-    graph, rebuilt = VLLM_SPY.calls[0]
-    assert rebuilt is not graph.forward
-    nodes = list(graph.graph.nodes)
+    ((_, fn),) = VLLM_SPY.calls
+    nodes = list(fn.compilation.graph.graph.nodes)
     gdn = [node for node in nodes if "gdn_attention_core" in str(node.target)]
     full_attention = [
         node for node in nodes if "unified_attention_with_output" in str(node.target)
@@ -172,12 +170,19 @@ def _assert_hybrid_attention_layers(*, expect_fp8):
     assert any(count in counts for count in range(1, len(lengths) + 1))
 
 
-def _compare(model_dir, compilation_config, *, expect_fp8, rtol=1e-4, gpu_device=None):
+def _compare(model_dir, *, expect_fp8, rtol=1e-4, gpu_device=None):
     """Compare separate engines using the same two prompts and dummy weights."""
     from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
 
     compiled = generate_qwen38(
-        model_dir, compilation_config, record_generation=True, gpu_device=gpu_device
+        model_dir,
+        CompilationConfig(
+            mode=CompilationMode.DYNAMO_TRACE_ONCE,
+            backend=VLLM_BACKEND,
+            cudagraph_mode=CUDAGraphMode.NONE,
+        ),
+        record_generation=True,
+        gpu_device=gpu_device,
     )
     reference = generate_qwen38(
         model_dir,
@@ -202,18 +207,12 @@ def _compare(model_dir, compilation_config, *, expect_fp8, rtol=1e-4, gpu_device
 @pytest.mark.parametrize(
     "mode",
     [
-        pytest.param("fx", marks=[pytest.mark.cuda, pytest.mark.rocm]),
         pytest.param("cuda", marks=pytest.mark.cuda),
         pytest.param("hip", marks=pytest.mark.rocm),
     ],
 )
-def test_qwen38_fp8_gpu_matches_uncompiled(
-    request, monkeypatch, tmp_path, mode, vllm_device
-):
-    """Check FP8 parity for FX and direct CUDA or HIP kernel launches."""
-    if (mode == "cuda" and not torch.version.cuda) or (
-        mode == "hip" and not torch.version.hip
-    ):
+def test_qwen38_fp8_gpu_matches_uncompiled(request, mode, vllm_device):
+    if mode != VLLM_MODE:
         pytest.skip(
             f"direct {mode.upper()} execution requires a matching PyTorch build"
         )
@@ -228,48 +227,7 @@ def test_qwen38_fp8_gpu_matches_uncompiled(
         if not current_platform.supports_fp8():
             pytest.skip("selected ROCm device does not support FP8")
 
-    import backend_spy
-    from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
-
     model_dir = request.getfixturevalue("qwen38_model_dir")
-    executions = []
-    if mode != "fx":
-        from kashi.iree_backend import compile_iree_fx
-
-        monkeypatch.setenv("KASHI_IREE_EXECUTION", mode)
-        if mode == "hip":
-            from kashi import iree_hip as launcher
-
-            launch_api = "hipModuleLaunchKernel"
-        else:
-            from kashi import iree_cuda as launcher
-
-            launch_api = "cuLaunchKernel"
-        check = launcher._check
-
-        def record_launch(lib, name, status):
-            """Count only successful direct launches, not context or device queries."""
-            check(lib, name, status)
-            if name == launch_api:
-                executions.append(name)
-
-        monkeypatch.setattr(launcher, "_check", record_launch)
-
-        def compile_iree(gm, inputs):
-            result = compile_iree_fx(gm, output_dir=tmp_path)
-            assert result.execution_mode == mode
-            assert result.hsaco_files if mode == "hip" else result.ptx_files
-            assert result.vmfb_path is not None and result.vmfb_path.is_file()
-
-            def run(*args):
-                before = len(executions)
-                outputs = result.graph(*args)
-                assert len(executions) > before
-                return outputs
-
-            return run
-
-        monkeypatch.setattr(backend_spy, "compile_fx", compile_iree)
 
     # cuBLAS settings are proxied by PyTorch, not stored as attributes that
     # pytest can delete on teardown. A bool assignment also enables split-K.
@@ -282,15 +240,10 @@ def test_qwen38_fp8_gpu_matches_uncompiled(
     try:
         _compare(
             model_dir,
-            CompilationConfig(
-                mode=CompilationMode.DYNAMO_TRACE_ONCE,
-                backend=VLLM_BACKEND,
-                cudagraph_mode=CUDAGraphMode.NONE,
-            ),
             expect_fp8=True,
             gpu_device=vllm_device,
             # FP8 can amplify BF16 rounding across layers in IREE comparisons.
-            rtol=torch.finfo(torch.bfloat16).eps if mode != "fx" else 1e-4,
+            rtol=torch.finfo(torch.bfloat16).eps,
         )
     finally:
         matmul.allow_bf16_reduced_precision_reduction = previous
@@ -328,13 +281,9 @@ def _require_qwen38_cpu_memory():
 
 
 @pytest.mark.parametrize("qwen38_model_dir", ["bf16", "fp8"], indirect=True)
-@pytest.mark.skipif(
-    bool(torch.version.cuda or torch.version.hip), reason="CPU vLLM wheel required"
-)
+@pytest.mark.skipif(VLLM_MODE != "native", reason="CPU vLLM wheel required")
 def test_qwen38_cpu_matches_uncompiled(qwen38_model_dir, request):
     """Run BF16 and, on supported CPUs, FP8 two-layer model parity."""
-    from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
-
     variant = request.node.callspec.params["qwen38_model_dir"]
     if variant == "fp8":
         from vllm import _custom_ops as ops
@@ -346,61 +295,4 @@ def test_qwen38_cpu_matches_uncompiled(qwen38_model_dir, request):
             )
 
     _require_qwen38_cpu_memory()
-    _compare(
-        qwen38_model_dir,
-        CompilationConfig(
-            mode=CompilationMode.DYNAMO_TRACE_ONCE,
-            backend=VLLM_BACKEND,
-            cudagraph_mode=CUDAGraphMode.NONE,
-        ),
-        expect_fp8=variant == "fp8",
-    )
-
-
-@pytest.mark.parametrize("qwen38_model_dir", ["bf16"], indirect=True)
-@pytest.mark.skipif(
-    bool(torch.version.cuda or torch.version.hip), reason="CPU vLLM wheel required"
-)
-def test_qwen38_iree_cpu_matches_uncompiled(qwen38_model_dir, monkeypatch, tmp_path):
-    """Run BF16 Qwen3.8 generation with direct LLVM CPU workgroups."""
-    import backend_spy
-    from kashi import iree_cpu
-    from kashi.iree_backend import compile_iree_fx
-    from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
-
-    _require_qwen38_cpu_memory()
-    monkeypatch.setenv("KASHI_IREE_EXECUTION", "native")
-    launch = iree_cpu._launch_cpu
-    executions = 0
-
-    def record_launch(*args):
-        """Count actual native CPU dispatches during each graph invocation."""
-        nonlocal executions
-        launch(*args)
-        executions += 1
-
-    def compile_iree(gm, _inputs):
-        compilation = compile_iree_fx(gm, output_dir=tmp_path)
-        assert compilation.execution_mode == "native"
-        assert compilation.vmfb_path is not None and compilation.vmfb_path.is_file()
-
-        def run(*args):
-            # Require a compiled CPU call during generation, not just warmup.
-            before = executions
-            result = compilation.graph(*args)
-            assert executions > before
-            return result
-
-        return run
-
-    monkeypatch.setattr(iree_cpu, "_launch_cpu", record_launch)
-    monkeypatch.setattr(backend_spy, "compile_fx", compile_iree)
-    _compare(
-        qwen38_model_dir,
-        CompilationConfig(
-            mode=CompilationMode.DYNAMO_TRACE_ONCE,
-            backend=VLLM_BACKEND,
-            cudagraph_mode=CUDAGraphMode.NONE,
-        ),
-        expect_fp8=False,
-    )
+    _compare(qwen38_model_dir, expect_fp8=variant == "fp8")

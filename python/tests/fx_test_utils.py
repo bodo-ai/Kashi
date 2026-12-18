@@ -1,29 +1,11 @@
-"""Helpers for FX importer and reconstruction tests."""
-
-from collections.abc import Callable, Sequence
-from typing import Any
-
 import torch
-from kashi.importer import import_fx
-from kashi.mlir_to_fx import rebuild_fx
+from kashi.iree_backend import compile_iree_backend
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.utils import _pytree as pytree
 
 # The importer accepts both metadata keys: ``val`` (AOT/export graphs) and
 # ``example_value`` (graphs handed to a Dynamo backend).
 META_KEYS = ("val", "example_value")
-
-
-def compile_fx(
-    gm: torch.fx.GraphModule, example_inputs: Sequence[object]
-) -> Callable[..., Any]:
-    """Round-trip a Dynamo graph through MLIR without running IREE."""
-    imported = import_fx(gm)
-    if not imported.module.operation.verify():
-        raise RuntimeError(
-            f"Verification failed for imported module:\n{imported.module}"
-        )
-    return rebuild_fx(imported.module, imported.out_spec).forward
 
 
 class RecordExamples(torch.fx.Interpreter):
@@ -40,11 +22,7 @@ class RecordExamples(torch.fx.Interpreter):
         return value
 
 
-def round_trip(graph, *inputs, meta_key="example_value"):
-    """Import and rebuild a graph with fake examples, without mutating its nodes.
-
-    Returns ``(original_gm, rebuilt_gm)``.
-    """
+def compile_graph(graph, *inputs, meta_key="example_value"):
     gm = torch.fx.GraphModule(torch.nn.Module(), graph)
     with FakeTensorMode() as mode:
         fake_inputs = [mode.from_tensor(value) for value in inputs]
@@ -52,11 +30,10 @@ def round_trip(graph, *inputs, meta_key="example_value"):
 
     original_graph = str(gm.graph)
     original_meta_keys = [set(node.meta) for node in gm.graph.nodes]
-    imported = import_fx(gm)
-    # Import must not rewrite the caller's nodes or add normalized metadata.
+    compiled = compile_iree_backend(gm, inputs)
     assert str(gm.graph) == original_graph
     assert [set(node.meta) for node in gm.graph.nodes] == original_meta_keys
-    return gm, rebuild_fx(imported.module, imported.out_spec)
+    return gm, compiled
 
 
 def call_targets(gm, only=None):

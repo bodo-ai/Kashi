@@ -2,11 +2,15 @@
 
 import operator
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass
 
 import torch
 from iree.compiler import ir
-from iree.compiler.extras.fx_importer import ContextCache, FxImporter, IrType
+from iree.compiler.extras.fx_importer import (
+    ContextCache,
+    FxImporter,
+    GraphNodeImporter,
+    IrType,
+)
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import get_opaque_type_name, register_opaque_type
 from torch._opaque_base import OpaqueBase
@@ -17,16 +21,14 @@ from kashi.aliasing import check_in_place, shares_graph_input, view_sources
 
 # vLLM's attention writes its result into ``output`` and returns nothing, which
 # value-semantic MLIR cannot express. ``import_fx`` replaces it with the
-# functional ``kashi::unified_attention``, which returns the result, and
-# ``rebuild_fx`` expands that back into the vLLM op writing a fresh buffer.
+# functional ``kashi::unified_attention``, which returns the result.
 # vLLM's GDN attention ops, which write ``core_attn_out``, are handled the same
 # way through ``kashi`` ops of the same name. Their result shape cannot be
 # derived from their other operands, so the functional ops take it as ``size``,
 # and ``zeroed`` records whether the buffer was zeros or uninitialized.
 # vLLM's ``silu_and_mul``, which writes its first argument, is handled like them.
 # vLLM's ``mrope`` rotates its inputs ``query`` and ``key`` in place. The
-# functional ``kashi::mrope`` returns them, and ``rebuild_fx`` restores the
-# in-place call, without copies, after checking that nothing reads the old ones.
+# functional ``kashi::mrope`` returns them.
 # Triton launches are handled like ``mrope`` (see ``kashi.triton``).
 _VLLM_ATTENTION = "vllm::unified_attention_with_output"
 _GDN_OPS = frozenset({"vllm::cpu_gdn_attention_core", "vllm::qwen_gdn_attention_core"})
@@ -87,18 +89,9 @@ def _(positions, query, key, *args):
     return torch.empty_like(query), torch.empty_like(key)
 
 
-@dataclass(frozen=True)
-class ImportedModule:
-    """A Torch-dialect module and the pytree structure of the graph output,
-    which the importer flattens into ``func.return`` operands."""
-
-    module: ir.Module
-    out_spec: pytree.TreeSpec
-
-
 def import_fx(
     gm: torch.fx.GraphModule, *, decompose_custom_ops: bool = False
-) -> ImportedModule:
+) -> ir.Module:
     """Import ``gm`` as a Torch-dialect MLIR module.
 
     The input graph is not modified; normalization runs on a structural copy.
@@ -109,12 +102,46 @@ def import_fx(
     return _import_fx(gm, decompose_custom_ops=decompose_custom_ops)
 
 
+_SOURCE_ID = "kashi.fx_source"
+_SOURCE_OWNER = "kashi.fx_owner"
+
+
+class _SourceImporter(GraphNodeImporter):
+    def import_nodes(self, nodes, **kwargs):
+        """Import nodes and record their source indices in the MLIR module."""
+        super().import_nodes(nodes, **kwargs)
+        bindings = {}
+        owners = {}
+        for (node, _), value in self._v.items():
+            if _SOURCE_ID not in node.meta or not isinstance(value, ir.Value):
+                continue
+            if node in self._multi_result_nodes:
+                owners[value] = node.meta[_SOURCE_ID]
+            else:
+                bindings[value] = node.meta[_SOURCE_ID]
+        with self._c:
+            expected = []
+            for op in self._b.operations:
+                if op.results and op.results[0] in owners:
+                    expected.append(owners[op.results[0]])
+                    op.attributes[_SOURCE_OWNER] = ir.IntegerAttr.get(
+                        ir.IntegerType.get_signless(64), owners[op.results[0]]
+                    )
+                sources = [bindings.get(result, -1) for result in op.results]
+                if any(index >= 0 for index in sources):
+                    op.attributes[_SOURCE_ID] = ir.DenseI64ArrayAttr.get(sources)
+                    expected.extend(index for index in sources if index >= 0)
+            self._b.owner.attributes["kashi.fx_expected"] = ir.DenseI64ArrayAttr.get(
+                sorted(expected)
+            )
+
+
 def _import_fx(
     gm: torch.fx.GraphModule,
     *,
     decompose_custom_ops: bool = False,
     promote_iree_sigmoid: bool = False,
-) -> ImportedModule:
+) -> ir.Module:
     """Import a graph, optionally correcting IREE's low-precision sigmoid lowering."""
     normalized = _normalize(
         gm,
@@ -122,18 +149,11 @@ def _import_fx(
         promote_iree_sigmoid=promote_iree_sigmoid,
     )
     (output,) = normalized.graph.find_nodes(op="output")
-    # FxImporter represents FX graph outputs as a sequence of MLIR function results.
-    # For example: x, (x,), and [x] all lower to the same `return %x` in MLIR.
-    # We preserve the original output structure as a TreeSpec so it can be
-    # restored during FX graph reconstruction.
-    leaves, out_spec = pytree.tree_flatten(output.args[0])
-    # IREE's graph importer flattens only the outermost container. Flatten all
-    # output pytrees here so reconstruction can restore nested structures.
-    output.args = (tuple(leaves),)
-    importer = FxImporter()
+    output.args = (tuple(pytree.tree_leaves(output.args[0])),)
+    importer = FxImporter(graph_node_importer_cls=_SourceImporter)
     _use_opaque_types(importer)
     importer.import_graph_module(normalized)
-    return ImportedModule(importer.module, out_spec)
+    return importer.module
 
 
 class _OpaqueContextCache(ContextCache):
@@ -191,7 +211,11 @@ def _normalize(
     specific vLLM ones, before any decomposition.
     """
     graph = torch.fx.Graph()
-    output = graph.graph_copy(gm.graph, {})
+    copied = {}
+    output = graph.graph_copy(gm.graph, copied)
+    for index, original in enumerate(gm.graph.nodes):
+        if original in copied:
+            copied[original].meta[_SOURCE_ID] = index
     graph.output(output)
     _expand_split_outputs(graph)
 
@@ -272,6 +296,10 @@ def _is_impure(node: torch.fx.Node) -> bool:
     have side effects their schemas do not declare, e.g. vLLM's KV-cache update
     and the attention that consumes its dependency."""
     target = node.target
+    if isinstance(
+        target, (torch._ops.OpOverloadPacket, torch._ops.HigherOrderOperator)
+    ):
+        return True
     if isinstance(target, torch._ops.OpOverload) and target.namespace != "aten":
         return True
     return node.is_impure()
@@ -814,7 +842,7 @@ def _functionalize_gdn(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
     The kernel can leave all or part of its output buffer unwritten (e.g. it
     returns early during profiling), so the buffer's initial contents are
     observable. Only safe for a fresh zeros or uninitialized (vLLM's CUDA
-    path) buffer, which ``rebuild_fx`` recreates as recorded in ``zeroed``.
+    path) buffer.
 
     Calls with ``use_aiter``, which write a second buffer, are left unchanged:
     the MLIR does not model their writes.

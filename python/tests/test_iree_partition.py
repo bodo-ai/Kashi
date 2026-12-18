@@ -72,6 +72,35 @@ module {
 """
 
 
+def _tracked_chain(ids):
+    return f"""
+module {{
+  func.func @main(%x: {TENSOR}) -> {TENSOR} attributes {{kashi.fx_expected = array<i64: 1, 2>}} {{
+    %a = torch.aten.relu %x {{kashi.fx_source = array<i64: {ids}>}} : {TENSOR} -> {TENSOR}
+    %b = torch.aten.neg %a {{kashi.fx_source = array<i64: 2>}} : {TENSOR} -> {TENSOR}
+    return %b : {TENSOR}
+  }}
+}}
+"""
+
+
+@pytest.mark.parametrize("ids", ["-1", "2"])
+def test_partition_rejects_lost_or_duplicated_internal_source(tmp_path, ids):
+    _reject_partition(
+        _parse(_tracked_chain(ids)),
+        tmp_path,
+        "pre-partition rewrite changed FX provenance",
+    )
+
+
+def test_driver_owns_region_after_outlining(tmp_path):
+    result = _partition(_parse(_tracked_chain("1")), tmp_path)
+    assert "kashi.fx_" not in str(result.module)
+    (call,) = [op for op in _ops(_main(result.driver)) if op.name == "func.call"]
+    assert list(ir.DenseI64ArrayAttr(call.attributes["kashi.fx_members"])) == [1, 2]
+    assert list(ir.DenseI64ArrayAttr(call.attributes["kashi.fx_source"])) == [2]
+
+
 def test_mutating_boundary_keeps_wiring_and_source_allocation_device(tmp_path):
     """Custom mutations observe the driver-allocated buffer and compiled value."""
     source = _parse(MUTATION)

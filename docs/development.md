@@ -104,9 +104,9 @@ Also, add these settings to `.vscode/settings.json`:
 
 `kashi.iree_backend.compile_iree_backend` is a `torch.compile` backend that
 imports an FX graph as Torch MLIR and sends the unpartitioned module to the
-embedded native compiler. C++ outlines IREE segments and a driver that retains
-custom operations and alias-sensitive PyTorch operations. The reconstructed
-graph executes on CPU, CUDA, or ROCm.
+embedded native compiler. C++ outlines IREE segments. Kashi replaces those
+regions in a copy of the FX graph, leaving custom operations, views and
+mutations in PyTorch. The resulting graph executes on CPU, CUDA, or ROCm.
 
 The execution mode follows the target device. If set, `KASHI_IREE_EXECUTION`
 must match the selected mode.
@@ -207,8 +207,8 @@ layer. The original model repeats three Gated DeltaNet layers and one
 full-attention layer; the reduced model fits on smaller test GPUs and does not
 load pretrained weights.
 
-Qwen3.8 FP8 parity tests cover the FX round trip and direct IREE-generated
-kernel launches on supported CUDA and ROCm devices. Direct HIP requires a
+Qwen3.8 FP8 parity tests compare direct IREE-generated kernel launches with
+uncompiled vLLM on supported CUDA and ROCm devices. Direct HIP requires a
 ROCm-enabled embedded IREE build. The MI300X simulator job includes ROCm-marked
 integration cases in its Python coverage run.
 
@@ -238,7 +238,7 @@ Platform-independent IREE tests also run without a GPU.
 To check Qwen3 inference against uncompiled vLLM on a CUDA GPU, run:
 
 ```sh
-pixi run --locked test-python -v python/tests/test_iree_qwen3_integration.py
+pixi run --locked python -m pytest -v -m cuda python/tests/test_qwen3_integration.py
 ```
 
 The test exercises direct CUDA launches using the same seeded, offline,
@@ -307,7 +307,7 @@ then uploads the merged Python XML and native reports as `coverage-reports`.
 On pull requests, more than 90% of added or modified executable lines must be
 covered across `python/src/kashi/`, `cpp/lib/`, and `cpp/include/`, including
 GPU execution code.
-Linux CPU CI sets `TRITON_INTERPRET=1` to exercise Triton-launch reconstruction
+Linux CPU CI sets `TRITON_INTERPRET=1` to exercise retained Triton launches
 and checks reduced-precision sigmoid lowering with IREE's LLVM CPU backend;
 neither replaces the CUDA execution tests.
 Lines are compared against the PR base; test-only changes do not affect the

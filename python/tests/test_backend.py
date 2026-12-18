@@ -1,5 +1,3 @@
-"""torch.compile integration tests for the standalone FX -> MLIR -> FX backend."""
-
 import kashi_test_ops
 import pytest
 import torch
@@ -65,10 +63,6 @@ def test_backend_matches_eager(case):
     actual, expected = compiled(x), model(x)
 
     assert len(spy.calls) == 1
-    gm, fn = spy.calls[0]
-    assert fn is not gm.forward
-    assert isinstance(fn.__self__, torch.fx.GraphModule)
-    assert fn.__self__ is not gm
 
     assert_tree_close(
         actual, expected, uninitialized=UNINITIALIZED_LEAVES.get(case, ())
@@ -137,7 +131,7 @@ def test_custom_ops_with_opaque_inputs():
     gm, fn = spy.calls[0]
     ops = torch.ops.kashi_test
     assert call_targets(gm, only={ops.scale, ops.write}) == [ops.scale, ops.write]
-    assert call_targets(fn.__self__, only={ops.scale.default, ops.write.default}) == [
-        ops.scale.default,
-        ops.write.default,
+    assert call_targets(fn.compilation.graph, only={ops.scale, ops.write}) == [
+        ops.scale,
+        ops.write,
     ]

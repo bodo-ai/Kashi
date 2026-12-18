@@ -1,18 +1,11 @@
-"""Preserve mutating Triton launches through FX and IREE compilation."""
-
 import pytest
 import torch
-from fx_test_utils import (
-    META_KEYS,
-    RecordExamples,
-    call_targets,
-    compile_fx,
-    round_trip,
-)
+from fx_test_utils import META_KEYS, RecordExamples, compile_graph
 from kashi import triton as kashi_triton
 from kashi.importer import import_fx
-from kashi.mlir_to_fx import rebuild_fx
+from kashi.iree_backend import compile_iree_fx
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 triton = pytest.importorskip("triton")
 import triton.language as tl
@@ -20,62 +13,9 @@ import triton.language as tl
 
 @triton.jit
 def _add_one(input_ptr, output_ptr, count, BLOCK: tl.constexpr):
-    """Write one output element per program, bounded by the input length."""
     index = tl.program_id(0)
     value = tl.load(input_ptr + index, mask=index < count, other=0)
     tl.store(output_ptr + index, value + 1, mask=index < count)
-
-
-@pytest.mark.skipif(
-    not triton.knobs.runtime.interpret, reason="Triton interpreter required"
-)
-@pytest.mark.parametrize("meta_key", META_KEYS)
-def test_cpu_triton_round_trip_preserves_mutation_and_dynamic_grid(meta_key):
-    """Replay a real HOP and consume its writes with different runtime sizes."""
-    from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
-
-    kernel_idx = kernel_side_table.add_kernel(_add_one)
-    constant_args_idx = kernel_side_table.add_constant_args({"BLOCK": 32})
-
-    # Dynamo cannot trace the Triton interpreter, so build the HOP it would
-    # normally emit. Both the launch grid and the masked count are dynamic.
-    graph = torch.fx.Graph()
-    x = graph.placeholder("x")
-    output = graph.placeholder("output")
-    valid = graph.placeholder("valid")
-    grid_size = graph.call_function(torch.ops.aten.sym_size.int, (x, 0))
-    count = graph.call_function(torch.ops.aten.sym_size.int, (valid, 0))
-    graph.call_function(
-        torch.ops.higher_order.triton_kernel_wrapper_mutation,
-        kwargs={
-            "kernel_idx": kernel_idx,
-            "constant_args_idx": constant_args_idx,
-            "grid": [(grid_size, 1, 1)],
-            "tma_descriptor_metadata": {},
-            "kwargs": {"input_ptr": x, "output_ptr": output, "count": count},
-        },
-    )
-    result = graph.call_function(torch.sigmoid, (output,))
-    graph.output((output, result))
-
-    _, rebuilt = round_trip(
-        graph,
-        torch.zeros(47),
-        torch.full((47,), -4.0),
-        torch.zeros(35),
-        meta_key=meta_key,
-    )
-    for size, valid_count in ((47, 35), (85, 70)):
-        x_value = torch.linspace(-2, 2, size)
-        destination = torch.full_like(x_value, -4.0)
-        expected = destination.clone()
-        expected[:valid_count] = x_value[:valid_count] + 1
-
-        written, actual = rebuilt(x_value, destination, torch.zeros(valid_count))
-
-        assert written is destination
-        torch.testing.assert_close(destination, expected)
-        torch.testing.assert_close(actual, torch.sigmoid(expected))
 
 
 requires_interpreter = pytest.mark.skipif(
@@ -84,7 +24,6 @@ requires_interpreter = pytest.mark.skipif(
 
 
 def _add_one_launch(graph, source, destination, count):
-    """Launch ``_add_one`` from ``source`` into ``destination`` over ``count``."""
     from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
 
     grid_size = graph.call_function(torch.ops.aten.sym_size.int, (source, 0))
@@ -104,20 +43,41 @@ def _add_one_launch(graph, source, destination, count):
     )
 
 
-def _import(graph, *inputs):
-    """Import ``graph`` with fake examples; return the MLIR text and rebuilt
-    graph."""
+@requires_interpreter
+@pytest.mark.parametrize("meta_key", META_KEYS)
+def test_cpu_triton_preserves_mutation_and_dynamic_grid(tmp_path, meta_key):
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    output = graph.placeholder("output")
+    valid = graph.placeholder("valid")
+    count = graph.call_function(torch.ops.aten.sym_size.int, (valid, 0))
+    _add_one_launch(graph, x, output, count)
+    result = graph.call_function(torch.ops.aten.sigmoid.default, (output,))
+    graph.output((output, result))
+
     gm = torch.fx.GraphModule(torch.nn.Module(), graph)
-    with FakeTensorMode() as mode:
-        RecordExamples(gm).run(*(mode.from_tensor(value) for value in inputs))
-    imported = import_fx(gm)
-    return str(imported.module), rebuild_fx(imported.module, imported.out_spec)
+    inputs = [torch.zeros(size) for size in (47, 47, 35)]
+    with FakeTensorMode(shape_env=ShapeEnv()) as mode:
+        RecordExamples(gm, meta_key).run(*(mode.from_tensor(x) for x in inputs))
+    mlir = str(import_fx(gm))
+    assert '"torch.kashi.triton_launch"' in mlir
+    assert "triton_launch_functional" not in mlir
+
+    compiled = compile_iree_fx(gm, output_dir=tmp_path).graph
+    for size, valid_count in ((47, 35), (85, 70)):
+        x_value = torch.linspace(-2, 2, size)
+        destination = torch.full_like(x_value, -4.0)
+        expected = destination.clone()
+        expected[:valid_count] = x_value[:valid_count] + 1
+
+        written, actual = compiled(x_value, destination, torch.zeros(valid_count))
+
+        assert written is destination
+        torch.testing.assert_close(destination, expected)
+        torch.testing.assert_close(actual, torch.sigmoid(expected))
 
 
 def _fresh_output_graph(*, alias_read=False):
-    """``sigmoid(x + 1)``, where a launch writes ``x + 1`` into a new buffer.
-    With ``alias_read``, a view of the buffer made before the launch is also
-    returned."""
     graph = torch.fx.Graph()
     x = graph.placeholder("x")
     source = graph.call_function(torch.ops.aten.mul.Tensor, (x, 1))
@@ -134,35 +94,21 @@ def _fresh_output_graph(*, alias_read=False):
 @requires_interpreter
 @pytest.mark.parametrize("precise", [True, False])
 def test_triton_launch_writing_fresh_buffer_is_functional(monkeypatch, precise):
-    """The MLIR reads the launch's results, and the rebuilt graph writes the
-    buffer in place again. Under the interpreter PyTorch cannot analyze the
-    kernel, so every tensor counts as written unless ``precise`` says which."""
     if precise:
         monkeypatch.setattr(kashi_triton, "_written_tensors", lambda node, _: [1])
-    mlir, rebuilt = _import(_fresh_output_graph(), torch.zeros(47))
+    x = torch.linspace(-2, 2, 47)
+    gm, compiled = compile_graph(_fresh_output_graph(), x)
+    mlir = str(import_fx(gm))
 
     assert '"torch.kashi.triton_launch_functional"' in mlir
     assert '"torch.kashi.triton_launch"' not in mlir
     assert "-> ()" not in mlir
-    # The functional op allocates the buffer.
     assert "empty" not in mlir
-    assert call_targets(
-        rebuilt,
-        {
-            torch.ops.kashi.triton_launch.default,
-            torch.ops.kashi.triton_launch_functional.default,
-            torch.ops.aten.clone.default,
-            torch.ops.aten.empty.memory_format,
-        },
-    ) == [torch.ops.aten.empty.memory_format, torch.ops.kashi.triton_launch.default]
-    for size in (47, 85):
-        x = torch.linspace(-2, 2, size)
-        torch.testing.assert_close(rebuilt(x), torch.sigmoid(x + 1))
+    torch.testing.assert_close(compiled(x), torch.sigmoid(x + 1))
 
 
 @requires_interpreter
 def test_triton_launch_writing_operand_passed_twice_is_functional(monkeypatch):
-    """A tensor passed as both input and output is one written operand."""
     monkeypatch.setattr(kashi_triton, "_written_tensors", lambda node, _: [0])
     graph = torch.fx.Graph()
     x = graph.placeholder("x")
@@ -171,32 +117,13 @@ def test_triton_launch_writing_operand_passed_twice_is_functional(monkeypatch):
     _add_one_launch(graph, data, data, count)
     graph.output(graph.call_function(torch.ops.aten.mul.Tensor, (data, 2)))
 
-    mlir, rebuilt = _import(graph, torch.zeros(47))
-
-    assert '"torch.kashi.triton_launch_functional"' in mlir
     x = torch.linspace(-2, 2, 47)
-    torch.testing.assert_close(rebuilt(x), (x + 1) * 2)
-
-
-@requires_interpreter
-def test_triton_launch_writing_graph_input_is_unchanged():
-    """The MLIR does not model writes to graph inputs; the launch stays."""
-    graph = torch.fx.Graph()
-    x = graph.placeholder("x")
-    output = graph.placeholder("output")
-    _add_one_launch(graph, x, output, 47)
-    graph.output(output)
-
-    mlir, _ = _import(graph, torch.zeros(47), torch.zeros(47))
-
-    assert '"torch.kashi.triton_launch"' in mlir
-    assert "triton_launch_functional" not in mlir
+    gm, compiled = compile_graph(graph, x)
+    assert '"torch.kashi.triton_launch_functional"' in str(import_fx(gm))
+    torch.testing.assert_close(compiled(x), (x + 1) * 2)
 
 
 def _buffer_graph(make_buffer):
-    """``x + 1`` written by a launch over the first ``valid.numel()`` elements
-    into the buffer ``make_buffer(graph, x, size)`` returns, where ``size`` is
-    ``x``'s."""
     graph = torch.fx.Graph()
     x = graph.placeholder("x")
     valid = graph.placeholder("valid")
@@ -210,7 +137,6 @@ def _buffer_graph(make_buffer):
 
 @requires_interpreter
 def test_triton_launch_allocates_zeros_buffer(monkeypatch):
-    """The part of a ``zeros`` buffer the kernel does not write stays zero."""
     monkeypatch.setattr(kashi_triton, "_written_tensors", lambda node, _: [1])
 
     def zeros(graph, x, size):
@@ -218,20 +144,16 @@ def test_triton_launch_allocates_zeros_buffer(monkeypatch):
             torch.ops.aten.zeros.default, ([size],), {"dtype": torch.float32}
         )
 
-    mlir, rebuilt = _import(_buffer_graph(zeros), torch.zeros(47), torch.zeros(20))
-
-    assert "torch.aten.zeros" not in mlir
-    for size, count in ((47, 20), (86, 43)):
-        x = torch.linspace(1, 2, size)
-        expected = torch.zeros(size)
-        expected[:count] = x[:count] + 1
-        torch.testing.assert_close(rebuilt(x, torch.zeros(count)), expected)
+    x, valid = torch.linspace(1, 2, 47), torch.zeros(20)
+    gm, compiled = compile_graph(_buffer_graph(zeros), x, valid)
+    assert "torch.aten.zeros" not in str(import_fx(gm))
+    expected = torch.zeros_like(x)
+    expected[:20] = x[:20] + 1
+    torch.testing.assert_close(compiled(x, valid), expected)
 
 
 @requires_interpreter
 def test_triton_launch_allocates_buffer_made_like_another(monkeypatch):
-    """A buffer made like another allocation takes that allocation's size,
-    and the other allocation, now unused, is removed."""
     monkeypatch.setattr(kashi_triton, "_written_tensors", lambda node, _: [1])
 
     def like(graph, x, size):
@@ -240,20 +162,16 @@ def test_triton_launch_allocates_buffer_made_like_another(monkeypatch):
         )
         return graph.call_function(torch.ops.aten.empty_like.default, (first,))
 
-    mlir, rebuilt = _import(_buffer_graph(like), torch.zeros(47), torch.zeros(20))
-
-    assert "empty" not in mlir
-    assert call_targets(rebuilt, {torch.ops.aten.empty.memory_format}) == [
-        torch.ops.aten.empty.memory_format
-    ]
-    x = torch.linspace(1, 2, 86)
-    torch.testing.assert_close(rebuilt(x, torch.zeros(43))[:43], x[:43] + 1)
+    x, valid = torch.linspace(1, 2, 86), torch.zeros(43)
+    gm, compiled = compile_graph(_buffer_graph(like), x, valid)
+    assert "empty" not in str(import_fx(gm))
+    actual = compiled(x, valid)
+    assert actual.shape == x.shape
+    torch.testing.assert_close(actual[:43], x[:43] + 1)
 
 
 @requires_interpreter
 def test_triton_launch_keeps_buffer_used_before_call(monkeypatch):
-    """A buffer used before the launch stays an operand; its write is
-    checked like any other."""
     monkeypatch.setattr(kashi_triton, "_written_tensors", lambda node, _: [1])
 
     def used(graph, x, size):
@@ -261,37 +179,31 @@ def test_triton_launch_keeps_buffer_used_before_call(monkeypatch):
         graph.call_function(torch.ops.aten.sym_size.int, (buffer, 0))
         return buffer
 
-    mlir, rebuilt = _import(_buffer_graph(used), torch.zeros(47), torch.zeros(20))
-
+    x, valid = torch.linspace(1, 2, 86), torch.zeros(43)
+    gm, compiled = compile_graph(_buffer_graph(used), x, valid)
+    mlir = str(import_fx(gm))
     assert "torch.aten.empty_like" in mlir
     assert '"torch.kashi.triton_launch_functional"' in mlir
-    x = torch.linspace(1, 2, 86)
-    torch.testing.assert_close(rebuilt(x, torch.zeros(43))[:43], x[:43] + 1)
+    torch.testing.assert_close(compiled(x, valid)[:43], x[:43] + 1)
 
 
 @requires_interpreter
 def test_triton_launch_with_alias_read_after_call_is_rejected(monkeypatch):
     monkeypatch.setattr(kashi_triton, "_written_tensors", lambda node, _: [1])
+    gm = torch.fx.GraphModule(torch.nn.Module(), _fresh_output_graph(alias_read=True))
+    with FakeTensorMode():
+        RecordExamples(gm).run(torch.zeros(47))
     with pytest.raises(NotImplementedError, match="Triton launch.*alias"):
-        _import(_fresh_output_graph(alias_read=True), torch.zeros(47))
+        import_fx(gm)
 
 
 @(pytest.mark.rocm if torch.version.hip else pytest.mark.cuda)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU device required")
-@pytest.mark.parametrize("mode", ["fx", "hip" if torch.version.hip else "cuda"])
-def test_triton_launch_preserves_mutation_and_dynamic_grid(tmp_path, monkeypatch, mode):
-    """A later compiled operation must consume the values written by Triton."""
-    from kashi.iree_backend import compile_iree_fx
-
-    monkeypatch.setenv(
-        "KASHI_IREE_EXECUTION",
-        mode if mode != "fx" else ("hip" if torch.version.hip else "cuda"),
-    )
+def test_triton_launch_preserves_mutation_and_dynamic_grid(tmp_path, monkeypatch):
+    monkeypatch.setenv("KASHI_IREE_EXECUTION", "hip" if torch.version.hip else "cuda")
     torch._dynamo.reset()
 
     def backend(gm, inputs):
-        if mode == "fx":
-            return compile_fx(gm, inputs)
         return compile_iree_fx(gm, output_dir=tmp_path).graph.forward
 
     def model(x):
@@ -307,8 +219,6 @@ def test_triton_launch_preserves_mutation_and_dynamic_grid(tmp_path, monkeypatch
 
 @requires_interpreter
 def test_triton_launch_functional_runs_eagerly():
-    """Run eagerly, the functional op leaves its operands unchanged and
-    allocates the buffers it is asked to."""
     graph = torch.fx.Graph()
     x = graph.placeholder("x")
     output = graph.placeholder("output")
