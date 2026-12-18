@@ -16,14 +16,12 @@ A segment is not a GPU kernel. IREE subsequently decides how many kernel dispatc
 ## Pipeline order
 
 1. **Normalize and import FX.** [`importer.py`](../python/src/kashi/importer.py) copies the FX graph, normalizes operators and metadata, and optionally decomposes supported custom operations. Precision promotion, when requested by the IREE backend, runs after decomposition. The importer then rewrites known noncontiguous dtype changes before Torch IR loses the original stride information. `_LayoutNodeImporter` attaches layout evidence to supported views during import.
-2. **Simplify imported Torch IR before partitioning.** [`prePartitionPasses`](../cpp/lib/iree_compiler.cpp) runs the following passes in order, before `partitionTorchModule` and before IREE's lowering pipeline:
+2. **Simplify imported Torch IR before partitioning.** [`prePartitionPasses`](../cpp/lib/iree_compiler.cpp) runs the following passes in order to decrease the number of partitions created in the following `partitionTorchModule` and before IREE's lowering pipeline:
    - `kashi-fold-inverse-views`: removes proven flatten/unflatten round trips; see [inverse views](#flattenunflatten-round-trip-removal).
    - `kashi-eliminate-redundant-resize`: removes proven redundant reshape/view/slice operations and collapses supported resize chains. Its implementation and local IR examples are in [`redundant_resize.cpp`](../cpp/plugin/redundant_resize.cpp).
    - `kashi-fold-identity-dtype-casts`: removes conversions proven to return their input unchanged; see [identity casts](#identity-cast-removal).
 3. **Classify and outline.** The native partitioner produces `partitioned.mlir` with segment definitions and `driver.mlir` with their calls and retained operations.
 4. **Lower segments and rebuild execution.** IREE lowers only the segment module. [`iree_backend.py`](../python/src/kashi/iree_backend.py) and [`iree_reassembly.py`](../python/src/kashi/iree_reassembly.py) splice the resulting dispatches into the reconstructed FX driver. The importer's saved output tree description restores the original nested Python result structure.
-
-Identity simplifications must happen before outlining: once related operations are in different functions, removing an operation inside one segment does not rejoin the driver calls. A graph containing only driver operations needs no segment compilation.
 
 ## Partitioning algorithm
 
@@ -107,7 +105,7 @@ Packing an input is useful for value-only arithmetic. It is not a general proof 
 
 ### Dtype conversions
 
-A **dtype** specifies each element's numeric representation, such as BF16 (16-bit bfloat floating point) or FP32 (32-bit floating point). A **memory format** is a PyTorch storage-order option, such as contiguous order or channels-last order. `Preserve` asks PyTorch to preserve the input's layout where supported; it does not require the result to be default-contiguous.
+A **memory format** is a PyTorch storage-order option, such as contiguous order or channels-last order. `Preserve` asks PyTorch to preserve the input's layout where supported; it does not require the result to be default-contiguous.
 
 [`isLayoutPreservingDtypeCast`](../cpp/lib/iree_dtype_cast.h) supplies the common destination-operand checks used by two different decisions below. It accepts a supported literal dtype ID agreeing with the caller's requested MLIR element type and only `None` or literal `Preserve` for memory format. Runtime dtype/format choices, explicit `Contiguous`/`ChannelsLast` requests, unknown IDs, and conflicting dtype literals do not pass these checks. This helper alone proves neither identity, fresh storage, nor contiguity.
 

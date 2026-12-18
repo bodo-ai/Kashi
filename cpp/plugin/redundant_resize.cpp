@@ -1,3 +1,5 @@
+// Removes proven redundant Torch reshape, view and slice ops.
+
 #include "redundant_resize.h"
 #include "torch_ir_utils.h"
 
@@ -215,7 +217,11 @@ void forwardInput(Operation *op) {
   op->erase();
 }
 
-// Identity removal, before: the reshape is consumed by neg and does not escape.
+// Support two cases: identity removal and chain collapse.
+//
+// IDENTITY REMOVAL
+//
+// Before: the reshape is consumed by neg and does not escape.
 //   %x = torch.vtensor.literal(dense<1.0> : tensor<4xf32>)
 //       : !torch.vtensor<[4],f32>
 //   %four = torch.constant.int 4
@@ -229,7 +235,8 @@ void forwardInput(Operation *op) {
 // The definitions of %x, %four and %shape are unchanged.
 //   %y = torch.aten.neg %x : !torch.vtensor<[4],f32> -> !torch.vtensor<[4],f32>
 //
-// Chain collapse, before: both resizes preserve six elements on canonical
+// CHAIN COLLAPSE
+// Before: both resizes preserve six elements on canonical
 // layout. The intermediate has a side user. Shape list definitions omitted.
 //   %x = torch.vtensor.literal(dense<1.0> : tensor<6xf32>)
 //       : !torch.vtensor<[6],f32>

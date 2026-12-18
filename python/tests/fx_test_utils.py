@@ -1,5 +1,8 @@
 """Helpers for FX importer and reconstruction tests."""
 
+from collections.abc import Callable, Sequence
+from typing import Any
+
 import torch
 from kashi.importer import import_fx
 from kashi.mlir_to_fx import rebuild_fx
@@ -9,6 +12,18 @@ from torch.utils import _pytree as pytree
 # The importer accepts both metadata keys: ``val`` (AOT/export graphs) and
 # ``example_value`` (graphs handed to a Dynamo backend).
 META_KEYS = ("val", "example_value")
+
+
+def compile_fx(
+    gm: torch.fx.GraphModule, example_inputs: Sequence[object]
+) -> Callable[..., Any]:
+    """Round-trip a Dynamo graph through MLIR without running IREE."""
+    imported = import_fx(gm)
+    if not imported.module.operation.verify():
+        raise RuntimeError(
+            f"Verification failed for imported module:\n{imported.module}"
+        )
+    return rebuild_fx(imported.module, imported.out_spec).forward
 
 
 class RecordExamples(torch.fx.Interpreter):

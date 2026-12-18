@@ -6,7 +6,7 @@
 
 ## Intent
 
-`kashi.backend.compile_fx` runs FX → MLIR → FX for small static-shape PyTorch models. This component makes it run the reference vLLM model, `python/tests/models/simple_vllm_model.py`, through the real vLLM engine with real vLLM attention. It also adds an end-to-end test showing that inference with the plugin matches inference without it. That requires three capabilities the compiler lacks today: symbolic token counts, vLLM's opaque `LayerName` graph input, and vLLM custom operators in both directions (IREE's importer emits them; `rebuild_fx` must rebuild them).
+`fx_test_utils.compile_fx` runs FX → MLIR → FX for small static-shape PyTorch models. This component makes it run the reference vLLM model, `python/tests/models/simple_vllm_model.py`, through the real vLLM engine with real vLLM attention. It also adds an end-to-end test showing that inference with the plugin matches inference without it. That requires three capabilities the compiler lacks today: symbolic token counts, vLLM's opaque `LayerName` graph input, and vLLM custom operators in both directions (IREE's importer emits them; `rebuild_fx` must rebuild them).
 
 ## Observed vLLM capture (probe run during design)
 
@@ -113,7 +113,7 @@ Environment facts the tests must account for:
 
 ### Backend
 
-`kashi.backend.compile_fx` is unchanged. vLLM resolves it from the dotted string `"kashi.backend.compile_fx"`. Tests point vLLM at a test-local wrapper instead (below).
+Tests point vLLM at a test-local wrapper around `fx_test_utils.compile_fx` (below).
 
 ## Testing
 
