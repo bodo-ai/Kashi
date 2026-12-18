@@ -367,7 +367,7 @@ To run Kashi's IREE CUDA backend (CUDA Graphs ON), use:
 IREE_CUDA_TARGET=sm_89 python scripts/profile_qwen38.py --platform H200 --use-kashi
 ```
 
-To run Kashi's IREE backend with custom operator decomposition (decompose some vLLM custom ops, such as mrope during FX import), use:
+To run Kashi's IREE backend with custom operator decomposition (Kashi decomposes some vLLM custom ops, such as mrope, during FX import), use:
 
 ``` shell
 IREE_CUDA_TARGET=sm_89 python scripts/profile_qwen38.py --platform H200 --use-kashi --decompose-custom-ops
