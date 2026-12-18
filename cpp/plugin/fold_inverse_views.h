@@ -9,10 +9,9 @@ class Pass;
 
 namespace kashi {
 /// Create a Kashi pass that uses an original tensor instead of inverse Torch
-/// view pairs.  If nothing uses the intermediate view then the pair is completely
-/// removed.
-/// Both views must have proven contiguous layouts and immutable literal shape
-/// lists and at most one inferred dimension.
+/// view pairs.  If nothing uses the intermediate view then the pair is
+/// completely removed. Both views must have proven contiguous layouts and
+/// immutable literal shape lists and at most one inferred dimension.
 std::unique_ptr<mlir::Pass> createFoldInverseViewsPass();
 } // namespace kashi
 

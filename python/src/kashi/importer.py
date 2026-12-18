@@ -153,44 +153,12 @@ def _import_fx(
 class _LayoutNodeImporter(GraphNodeImporter):
     """Preserve storage-layout evidence when FX nodes become Torch MLIR.
 
-    A tensor's strides give the memory offset, in ELEMENTS rather than bytes,
-    for advancing one index along each dimension. For a contiguous [2,4]
-    tensor they are [4,1]: rows occupy consecutive four-element blocks. Torch
-    tensor types retain shapes and element types, but not these strides.
-
-    A compiled segment is a function created by the C++ partitioner for IREE
-    to compile. Its interface is the input/output contract between that function
-    and the Python driver at a partition boundary. It carries tensor shapes and
-    element types, but not arbitrary strides. Without an explicit layout marker,
-    the partitioner cannot prove that a view respects this dense interface.
+    Torch tensor types retain shapes and element types but not strides.
+    The tensor interface between driver and partitioned segments is dense
+    so needs an explicit layout marker so it can prove compliance.
     See [partitioning](../../../specs/partitioning.md), sections "Tensor layout
     and storage semantics" and "Internal dense views".
-
     Mark only supported operations whose input AND output are contiguous.
-    For example, viewing [2,4] as [8], or selecting its first row, qualifies;
-    selecting its first column leaves gaps between elements and does not.
-    PyTorch's ``torch.strided`` layout category includes both cases, so the
-    separate ``is_contiguous()`` checks supply the actual layout proof.
-
-    The marker proves layout, not independence of storage. A view may still
-    alias its input: two tensor handles can refer to the same memory. Admission
-    to a segment therefore needs the additional storage/use checks in the
-    central [internal-view policy](../../../specs/partitioning.md#internal-dense-views);
-    this importer does not remove a boundary or authorize returned aliases.
-
-    Example with a contiguous input, scalar/list definitions abbreviated::
-
-        Before (FX metadata):
-          %heads = aten.view.default(%x, [-1, 2, 4])
-          # x:[T,8], strides [8,1]; heads:[T,2,4], strides [8,4,1]
-        After (Torch MLIR):
-          %heads = torch.aten.view %x, %shape {kashi.dense_view}
-              : !torch.vtensor<[?,8],f32>, !torch.list<int>
-                -> !torch.vtensor<[?,2,4],f32>
-
-    T is the runtime row count. The source program supplies %shape=[-1,2,4];
-    -1 infers T because 2*4 equals the original row width, 8. Only the marker
-    is added: the view, its shape operands, and its storage sharing remain.
     """
 
     _VIEWS = frozenset(
