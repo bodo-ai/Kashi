@@ -237,9 +237,7 @@ void forwardInput(Operation *op) {
 //
 // CHAIN COLLAPSE
 // Before: both resizes preserve six elements on canonical
-// layout. The intermediate has a side user. The omitted constant lists are
-// %shape_2x3 = [2,3] and %shape_3x2 = [3,2]: program-supplied examples of
-// grouping the same six consecutive elements; the pass does not choose them.
+// layout. The intermediate has a side user. Shape list definitions omitted.
 //   %x = torch.vtensor.literal(dense<1.0> : tensor<6xf32>)
 //       : !torch.vtensor<[6],f32>
 //   %r = torch.aten.reshape %x, %shape_2x3
@@ -284,12 +282,6 @@ struct EliminateRedundantResize final
   }
 
   /// Fold identities and collapse chains while keeping live intermediates.
-  /// The shared alias scans reject mutation and identity observers. Identity
-  /// removal also excludes escaping results because callers can observe their
-  /// separate tensor metadata. Chain collapse instead keeps the final view and
-  /// its shape operand, so it need not exclude an escaping final result.
-  /// See [partitioning](../../specs/partitioning.md#pipeline-order) for shared
-  /// pre-partition policy and the complementary inverse-view pass.
   static void rewriteResizes(Block &body) {
     SymbolicShapes shapes;
     const auto observed = findObservedAliases(body);
