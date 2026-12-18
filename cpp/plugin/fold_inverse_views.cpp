@@ -3,6 +3,8 @@
 // mapping while sharing its element storage; equal element values alone are not
 // enough to remove one. The proofs below also protect runtime dimensions,
 // element order, and any observable tensor identity or metadata.
+// Shared layout and partition-boundary policy is documented in
+// [partitioning](../../specs/partitioning.md#flattenunflatten-round-trip-removal).
 
 #include "fold_inverse_views.h"
 #include "torch_ir_utils.h"

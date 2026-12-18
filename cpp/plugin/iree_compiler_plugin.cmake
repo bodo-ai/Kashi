@@ -1,7 +1,10 @@
 set(_kashi_plugin_sources
   "${CMAKE_CURRENT_LIST_DIR}/fold_inverse_views.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/fuse_whole_head_rope.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/registration.cpp"
-  "${CMAKE_CURRENT_LIST_DIR}/redundant_resize.cpp")
+  "${CMAKE_CURRENT_LIST_DIR}/redundant_resize.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/sink_rotary_normalization.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/torch_ir_utils.cpp")
 if(TARGET KashiIree::plugin)
   # The packaged IREE plugin manager calls Kashi's builtin registration symbol.
   # Link the consumer's object directly to resolve it regardless of archive order.
@@ -29,5 +32,6 @@ target_link_libraries(kashi_iree_plugin PRIVATE
   iree::compiler::Dialect::Flow::IR iree::compiler::Dialect::HAL::IR
   iree::compiler::Dialect::VM::IR
   iree::compiler::plugins::input::Torch::torch-mlir::TorchDialectIR
-  MLIRFuncDialect MLIRNVVMDialect MLIRPass)
+  MLIRArithDialect MLIRFuncDialect MLIRLinalgDialect MLIRMathDialect
+  MLIRNVVMDialect MLIRPass MLIRSCFDialect MLIRTensorDialect MLIRTransformUtils)
 iree_compiler_register_plugin(PLUGIN_ID kashi TARGET kashi_iree_plugin)

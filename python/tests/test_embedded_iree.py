@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from gpu_test_utils import skip_iree_gpu_on_macos
 from iree.compiler import ir
 from kashi import _native
 
@@ -67,6 +68,134 @@ def test_rocm_compiler_emits_hsaco_without_system_rocm(tmp_path, monkeypatch):
     )
     assert (tmp_path / "module.vmfb").is_file()
     assert list(tmp_path.glob("kernel_*.hsaco"))
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "llvm-cpu",
+        pytest.param(
+            "cuda",
+            marks=[
+                pytest.mark.cuda,
+                pytest.mark.cuda_codegen_only,
+                skip_iree_gpu_on_macos,
+            ],
+        ),
+        pytest.param(
+            "rocm",
+            marks=pytest.mark.skipif(
+                not torch.version.hip
+                and os.environ.get("KASHI_TEST_ROCM_COMPILER") != "1",
+                reason="ROCm-enabled embedded compiler required",
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize("kind", ["partial-mrope", "full-mrope", "ordinary"])
+def test_packed_rms_norm_and_rope_share_segments(tmp_path, kind, target):
+    """Keep normalization beside rotary consumers on CPU and GPU targets.
+
+    The packed [T,128] input stores query/gate, key, and value features in
+    adjacent column ranges; T counts tokens. K's 32-feature rows still start
+    128 elements apart, so its BF16-to-FP32 conversion reads noncontiguous data
+    and stays in the driver. Its normalization must nevertheless move past
+    factor preparation into the segment that rotates its channels. Across all
+    targets, the dispatch checks below require normalization and rotary partner
+    reads together, avoiding an intermediate normalized-head tensor.
+    """
+    import vllm.model_executor.layers.rotary_embedding.mrope  # noqa: F401
+    from kashi.importer import import_fx
+    from kashi.iree_backend import _rocm_linker_path
+    from vllm import ir as vllm_ir
+
+    class PackedCaptured(Exception):
+        pass
+
+    def capture(graph, _inputs):
+        captures.append(graph)
+        raise PackedCaptured
+
+    def norm(x, weight):
+        if kind == "ordinary":
+            return vllm_ir.ops.rms_norm(x, weight, 1e-6)
+        wide = x.to(torch.float32)
+        inverse = torch.rsqrt(wide.pow(2).mean(-1, keepdim=True) + 1e-6)
+        return (wide * inverse * (weight.to(torch.float32) + 1.0)).to(torch.bfloat16)
+
+    def attention_inputs(packed, qw, kw, positions, cache):
+        q_gate, k, v = packed.split([64, 32, 32], dim=-1)
+        q, gate = q_gate.view(-1, 2, 32).chunk(2, dim=-1)
+        q = norm(q.reshape(-1, 32).view(-1, 2, 16), qw).view(-1, 32)
+        k = norm(k.view(-1, 2, 16), kw).view(-1, 32)
+        if kind == "ordinary":
+            q, k = vllm_ir.ops.rotary_embedding.maybe_inplace(
+                positions, q, k, 16, cache, True
+            )
+        elif kind == "full-mrope":
+            torch.ops.vllm.mrope(positions, q, k, cache, 16, 16, 4, 2, 2, True, True)
+        else:
+            torch.ops.vllm.mrope(positions, q, k, cache, 16, 8, 2, 1, 1, True, True)
+        return q, k, v, gate.reshape(-1, 32)
+
+    inputs = (
+        torch.empty(5, 128, dtype=torch.bfloat16),
+        torch.empty(16, dtype=torch.bfloat16),
+        torch.empty(16, dtype=torch.bfloat16),
+        torch.arange(7) if kind == "ordinary" else torch.zeros(3, 5, dtype=torch.int64),
+        torch.empty(32, 8 if kind == "partial-mrope" else 16, dtype=torch.bfloat16),
+    )
+    torch._dynamo.mark_static(inputs[0], 1)
+    torch._dynamo.mark_static(inputs[4])
+    if kind != "ordinary":
+        torch._dynamo.mark_static(inputs[3], 0)
+    for weight in inputs[1:3]:
+        torch._dynamo.mark_static(weight)
+    captures = []
+    torch._dynamo.reset()
+    with pytest.raises(Exception, match="PackedCaptured"):
+        torch.compile(attention_inputs, backend=capture, fullgraph=True, dynamic=True)(
+            *inputs
+        )
+    (graph,) = captures
+    imported = import_fx(graph, decompose_custom_ops=True)
+    target_options = (
+        {"cuda_target": "sm_80"}
+        if target == "cuda"
+        else {"rocm_target": "gfx950"}
+        if target == "rocm"
+        else {}
+    )
+    with _rocm_linker_path(target == "rocm"):
+        _native.compile_iree(
+            str(imported.module), str(tmp_path), target=target, **target_options
+        )
+    partitioned = ir.Module.parse(
+        (tmp_path / "partitioned.mlir").read_text(), ir.Context()
+    )
+    normalizations = 0
+    for function in partitioned.body.operations:
+        operations = [
+            op.operation.name for op in function.regions[0].blocks[0].operations
+        ]
+        count = operations.count("torch.aten.mean.dim")
+        if count:
+            normalizations += count
+            assert "torch.aten.index_select" in operations
+            assert "torch.aten.add.Tensor" in operations
+    assert normalizations == 2
+    flow = (tmp_path / "flow.mlir").read_text()
+    # A reduction and partner extraction in the same dispatch prove the
+    # normalized head is not materialized just to read its rotary partner.
+    kernels = flow.split("flow.executable private ")[1:]
+    fused = [
+        k
+        for k in kernels
+        if '"reduction"' in k and "tensor.extract" in k and "math.rsqrt" in k
+    ]
+    assert len(fused) == 2
+    if target == "rocm":
+        assert list(tmp_path.glob("kernel_*.hsaco"))
 
 
 def test_partition_preserves_resource_payload_and_source_location(tmp_path):

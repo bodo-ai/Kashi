@@ -350,7 +350,7 @@ struct PartitionResult {
 /// pass does.
 StringLiteral prePartitionPasses() {
   return "kashi-fold-inverse-views,kashi-eliminate-redundant-resize,"
-         "kashi-fold-identity-dtype-casts";
+         "kashi-fold-identity-dtype-casts,kashi-sink-rotary-normalization";
 }
 
 /// Outline and write driver and segment artifacts before lowering.
@@ -373,7 +373,10 @@ PartitionResult partitionInput(Invocation &invocation, const fs::path &dir,
 
 using Phase = mlir::iree_compiler::IREEVMPipelinePhase;
 
-/// Select the production or test passes for a checkpoint.
+/// Select Kashi passes to run after an IREE phase, or none for that checkpoint.
+/// Phase::Start precedes IREE lowering; all other hooks see the completed
+/// phase's IR. These hooks act on already outlined segments, unlike the
+/// prePartitionPasses pipeline that can still prevent driver boundaries.
 std::optional<StringLiteral>
 checkpointPasses(Phase phase, IreeBackend backend,
                  std::optional<IreeTestPipeline> testPipeline) {
@@ -385,6 +388,8 @@ checkpointPasses(Phase phase, IreeBackend backend,
       return StringLiteral("kashi-verify-segments,kashi-probe-torch");
     }
     return StringLiteral("kashi-verify-segments");
+  case Phase::GlobalOptimization:
+    return StringLiteral("kashi-fuse-whole-head-rope");
   case Phase::Flow:
     if (testPipeline == IreeTestPipeline::FailAtFlow) {
       return StringLiteral("kashi-fail-flow-probe");

@@ -94,8 +94,12 @@ def _(positions, query, key, *args):
 
 @dataclass(frozen=True)
 class ImportedModule:
-    """A Torch-dialect module and the pytree structure of the graph output,
-    which the importer flattens into ``func.return`` operands."""
+    """Imported Torch MLIR plus the information needed to restore Python results.
+
+    ``module`` contains the normalized graph with flattened function results.
+    ``out_spec`` records the original nested tuple/list/dict structure, including
+    the distinction between returning one tensor and a one-element container.
+    """
 
     module: ir.Module
     out_spec: pytree.TreeSpec
@@ -106,10 +110,15 @@ def import_fx(
 ) -> ImportedModule:
     """Import ``gm`` as a Torch-dialect MLIR module.
 
-    The input graph is not modified; normalization runs on a structural copy.
-    With ``decompose_custom_ops``, supported vLLM custom ops are rewritten into
-    ATen ops whose MLIR locations name the call they came from (see
-    :mod:`kashi.decompose`).
+    ``gm`` is an FX graph module with tensor example metadata, normally captured
+    by Dynamo. The input graph is not modified; normalization runs on a
+    structural copy. With ``decompose_custom_ops``, supported vLLM custom ops
+    become ATen ops whose MLIR locations name their originating call (see
+    :mod:`kashi.decompose`). Observable writes/aliases and unsupported variants
+    that cannot safely be decomposed raise ``NotImplementedError``.
+
+    Return an ``ImportedModule`` containing the MLIR module and the output-tree
+    specification needed to reconstruct the graph's original Python results.
     """
     return _import_fx(gm, decompose_custom_ops=decompose_custom_ops)
 
@@ -164,9 +173,11 @@ class _LayoutNodeImporter(GraphNodeImporter):
     def bind_node_value(self, node, value, result_index=0):
         """Bind FX ``node`` to MLIR ``value``, then attach any dense-view proof.
 
-        ``result_index`` is forwarded to the base importer's result binding.
-        Missing tensor metadata is not evidence of contiguity, so such nodes
-        remain unmarked and retain the conservative partitioning behavior.
+        ``node`` supplies the input/result tensor metadata, while ``value`` is
+        its already-imported MLIR result. ``result_index`` is forwarded to the
+        base importer's result binding. Return None. Missing tensor metadata is
+        not evidence of contiguity, so such nodes remain unmarked and retain
+        the conservative partitioning behavior.
         """
         super().bind_node_value(node, value, result_index)
         if node.op != "call_function" or node.target not in self._VIEWS:
@@ -275,7 +286,11 @@ def _keep_strided_dtype_changes_in_driver(graph: torch.fx.Graph) -> None:
 
     Rewrite the conversion itself as ``_to_copy``, an operation the partitioner
     keeps in the Python driver. PyTorch then performs the existing conversion
-    with the original layout semantics.
+    with the original layout semantics. This is not a second conversion copy:
+    changing element representation already requires materializing a new tensor.
+    Memory-format and non-blocking options are preserved. A later segment import
+    may still need to pack that result into contiguous storage; keeping the
+    conversion here also preserves observable layout before that boundary.
 
     Example (abridged FX; a transposed [2,3] tensor is [3,2] with strides [1,3],
     rather than the dense row-major strides [2,1]):
