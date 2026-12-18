@@ -1,4 +1,4 @@
-// Create PassWrappers for Kashi passes and register them 
+// Create PassWrappers for Kashi passes and register them
 // so MLIR can use them.
 
 #include "../lib/iree_dtype_cast.h"

@@ -144,30 +144,12 @@ def _import_fx(
 class _LayoutNodeImporter(GraphNodeImporter):
     """Preserve storage-layout evidence when FX nodes become Torch MLIR.
 
-    A tensor's strides give the memory offset for advancing one element along
-    each dimension. For a contiguous [2,4] tensor they are [4,1]: rows occupy
-    consecutive four-element blocks. Torch tensor types retain shapes and
-    element types, but not these strides.
-
-    A compiled segment is a function created by the C++ partitioner for IREE
-    to compile. Its interface is the input/output contract between that function
-    and the Python driver at a partition boundary. It carries tensor shapes and
-    element types, but not arbitrary strides. Without an explicit layout marker,
-    the partitioner cannot prove that a view respects this dense interface.
+    Torch tensor types retain shapes and element types but not strides.
+    The tensor interface between driver and partitioned segments is dense
+    so needs an explicit layout marker so it can prove compliance.
     See [partitioning](../../../specs/partitioning.md), sections "Tensor layout
     and storage semantics" and "Internal dense views".
-
     Mark only supported operations whose input AND output are contiguous.
-    For example, viewing [2,4] as [8], or selecting its first row, qualifies;
-    selecting its first column leaves gaps between elements and does not.
-    PyTorch's ``torch.strided`` layout category includes both cases, so the
-    separate ``is_contiguous()`` checks supply the actual layout proof.
-
-    The marker proves layout, not independence of storage. A view may still
-    alias its input: two tensor handles can refer to the same memory. The C++
-    partitioner separately requires constant view parameters and readers that
-    all stay within one segment, preserving observable mutations and returned
-    aliases instead of treating this marker as unconditional permission.
     """
 
     _VIEWS = frozenset(
