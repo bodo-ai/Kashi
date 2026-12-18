@@ -5,6 +5,7 @@
 #include "fold_inverse_views.h"
 #include "fuse_whole_head_rope.h"
 #include "redundant_resize.h"
+#include "sink_rotary_normalization.h"
 
 #include "iree/compiler/Dialect/Flow/IR/FlowOps.h"
 #include "iree/compiler/Dialect/HAL/IR/HALOps.h"

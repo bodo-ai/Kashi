@@ -3,7 +3,8 @@ set(_kashi_plugin_sources
   "${CMAKE_CURRENT_LIST_DIR}/fuse_whole_head_rope.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/registration.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/redundant_resize.cpp"
-  "${CMAKE_CURRENT_LIST_DIR}/sink_rotary_normalization.cpp")
+  "${CMAKE_CURRENT_LIST_DIR}/sink_rotary_normalization.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/torch_ir_utils.cpp")
 if(TARGET KashiIree::plugin)
   # The packaged IREE plugin manager calls Kashi's builtin registration symbol.
   # Link the consumer's object directly to resolve it regardless of archive order.

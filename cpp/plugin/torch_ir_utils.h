@@ -1,21 +1,145 @@
-// Shared Torch IR proofs for view simplification. These conservative helpers
-// identify uses that can expose tensor storage or metadata, not just elements.
-// See [partitioning](../../specs/partitioning.md) for the surrounding policy.
+// Shared matching, scalar construction, and cleanup helpers for compiler
+// passes. Alias and escape proofs also track observable tensor storage and
+// metadata; see [partitioning](../../specs/partitioning.md) for the surrounding
+// policy.
 
 #pragma once
 
 #include <cstdint>
 #include <optional>
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
+#include "llvm/ADT/APFloat.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/MathExtras.h"
 
 namespace kashi::torch_ir {
+
+/// Reject arithmetic properties that would be lost when rebuilding scalars.
+/// Fast-math flags permit changed floating-point behavior, and an explicit
+/// rounding mode may differ from the default used by the replacement.
+inline bool hasDefaultFloatSemantics(mlir::Operation *op) {
+  using namespace mlir;
+  if (auto fast = dyn_cast<arith::ArithFastMathInterface>(op)) {
+    auto flags = fast.getFastMathFlagsAttr();
+    if (flags && flags.getValue() != arith::FastMathFlags::none) {
+      return false;
+    }
+  }
+  auto rounding = dyn_cast<arith::ArithRoundingModeInterface>(op);
+  return !rounding || !rounding.getRoundingModeAttr();
+}
+
+/// Match a tensor produced by a single scalar ScalarOp in linalg.generic.
+/// Require one result/destination, the given input/output indexing maps, only
+/// parallel loops, and the scalar result as the yielded value. Floating-point
+/// flags and rounding must be default. Return the scalar op or an empty op.
+/// Operand wiring is unchecked: the scalar may read captures or the
+/// destination; use elementwise when operands must be the input block arguments
+/// in order.
+template <typename ScalarOp>
+ScalarOp pointwise(mlir::Value value, llvm::ArrayRef<mlir::AffineMap> maps) {
+  using namespace mlir;
+  auto op = value.getDefiningOp<linalg::GenericOp>();
+  if (!op || op.getNumDpsInits() != 1 || op->getNumResults() != 1 ||
+      op.getIndexingMapsArray() != maps || op.getNumReductionLoops() != 0 ||
+      op.getNumParallelLoops() != maps.front().getNumDims()) {
+    return {};
+  }
+  Block &body = op.getRegion().front();
+  if (!llvm::hasSingleElement(body.without_terminator())) {
+    return {};
+  }
+  auto scalar = dyn_cast<ScalarOp>(body.front());
+  auto yield = cast<linalg::YieldOp>(body.getTerminator());
+  return scalar && yield.getOperand(0) == scalar->getResult(0) &&
+                 hasDefaultFloatSemantics(scalar)
+             ? scalar
+             : ScalarOp{};
+}
+
+/// Return the inputs of the linalg.generic directly containing scalar.
+inline mlir::ValueRange inputs(mlir::Operation *scalar) {
+  return llvm::cast<mlir::linalg::GenericOp>(scalar->getParentOp()).getInputs();
+}
+
+/// Match pointwise and require scalar operands to be input arguments in order.
+/// Unlike pointwise alone, this rejects captures and destination-argument
+/// reads.
+template <typename ScalarOp>
+ScalarOp elementwise(mlir::Value value, llvm::ArrayRef<mlir::AffineMap> maps) {
+  auto scalar = pointwise<ScalarOp>(value, maps);
+  if (!scalar || scalar->getNumOperands() != inputs(scalar).size() ||
+      !llvm::equal(scalar->getOperands(),
+                   scalar->getBlock()->getArguments().drop_back())) {
+    return {};
+  }
+  return scalar;
+}
+
+/// Test whether value is scalar's first block argument, not a capture.
+/// The containing linalg.generic must have at least one input operand.
+inline bool firstInput(mlir::Operation *scalar, mlir::Value value) {
+  return value == scalar->getBlock()->getArgument(0);
+}
+
+/// Read an FP literal without evaluating arbitrary producers.
+inline std::optional<llvm::APFloat> floatConstant(mlir::Value value) {
+  mlir::FloatAttr attr;
+  if (mlir::matchPattern(value, mlir::m_Constant(&attr))) {
+    return attr.getValue();
+  }
+  return std::nullopt;
+}
+
+/// Return an FP32 scalar, extending a narrower floating-point value if needed.
+/// The input must be FP32 or a narrower floating-point scalar, not a tensor.
+inline mlir::Value asF32(mlir::OpBuilder &b, mlir::Location loc,
+                         mlir::Value value) {
+  if (value.getType().isF32()) {
+    return value;
+  }
+  return mlir::arith::ExtFOp::create(b, loc, b.getF32Type(), value,
+                                     mlir::arith::FastMathFlagsAttr{});
+}
+
+/// Round an FP32 scalar to BF16 precision, returning FP32 with NaNs unchanged.
+/// Use round-to-nearest, ties-to-even arithmetic that survives scalar promotion
+/// without materializing an intermediate BF16 tensor.
+mlir::Value roundBf16(mlir::OpBuilder &b, mlir::Location loc,
+                      mlir::Value value);
+
+/// Source and rank-one index tensor of a last-axis gather; both empty on
+/// failure.
+struct Gather {
+  mlir::Value source;
+  mlir::Value indices;
+};
+
+/// Match a lowered last-axis gather: out[..., c] = source[..., indices[c]].
+/// Require an all-parallel linalg.generic of rank at least two that reads a
+/// rank-one i64 index tensor and yields a tensor.extract from a captured source
+/// in the same enclosing block. Leading coordinates keep their loop indices,
+/// or use zero for axes proven size one in both source and output, as in
+/// [T,1,F]. Return the original source and indices, or an empty Gather on
+/// mismatch, so rewrites can relocate the lookup without assuming the index
+/// tensor's values.
+Gather matchGather(mlir::Value value);
+
+/// Erase unused producers without deleting values still needed by other users.
+/// Follow both explicit operands and values captured from enclosing regions:
+/// tensor.extract can keep an old tensor alive without listing it as an input.
+/// Restrict cleanup to the same block as root; live or effectful operations
+/// stay.
+void eraseDeadChain(mlir::Operation *root);
 
 /// Read a constant Torch integer without evaluating arbitrary IR.
 inline std::optional<int64_t> constantInt(mlir::Value value) {
