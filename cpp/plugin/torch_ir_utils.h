@@ -99,10 +99,7 @@ inline bool hasCanonicalLayout(mlir::Value input) {
 }
 
 /// Return a conservative set of values whose aliases can reach a mutation or
-/// an object-identity test. Aliases may name the same tensor object or
-/// different tensor handles sharing element storage. Replacing a view with its
-/// input can change an `is`/`is not` result or which later writes another
-/// handle observes, even if the tensors initially contain identical elements.
+/// an object-identity test.
 ///
 /// Seed the search at possible observers, then follow operand/result
 /// connections in both directions through operations without HasValueSemantics.

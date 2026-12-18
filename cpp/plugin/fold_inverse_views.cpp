@@ -1,5 +1,5 @@
-// Remove flatten/unflatten pairs before graph partitioning separates tensor
-// arithmetic into compiled functions. A view changes a tensor's shape and index
+// Remove flatten/unflatten pairs before graph partitioning.
+// A view changes a tensor's shape and index
 // mapping while sharing its element storage; equal element values alone are not
 // enough to remove one. The proofs below also protect runtime dimensions,
 // element order, and any observable tensor identity or metadata.
@@ -35,12 +35,10 @@ using kashi::torch_ir::getStraightLineBody;
 /// Every explicit dimension must be a positive integer literal matching the
 /// type. At most one dimension may be unknown in the type, and its list entry
 /// must be -1: Torch infers that dimension by dividing the tensor's element
-/// count by the product returned here. A positive divisor makes zero elements
-/// infer a unique extent of zero. Allowing an explicit zero alongside -1 would
-/// instead require ambiguous division by zero. Reject multiple inferred
-/// dimensions, unsupported dimension expressions, and products that overflow
-/// int64_t rather than using a wrapped product as evidence that two shapes
-/// agree.
+/// count by the product returned here.
+/// Reject multiple inferred dimensions, unsupported dimension expressions,
+/// and products that overflow int64_t rather than using a wrapped product
+/// as evidence that two shapes agree.
 std::optional<int64_t> getViewShapeFactor(Value shape, ArrayRef<int64_t> sizes,
                                           bool hasDynamicExtent) {
   auto list = shape.getDefiningOp<PrimListConstructOp>();
@@ -152,8 +150,7 @@ struct FoldInverseViews final
   /// Matching '?' type dimensions without this arithmetic would not establish a
   /// round trip.
   ///
-  /// Aliases are handles that may refer to the same tensor object or share its
-  /// element storage. Keep the final view if its identity or a mutation through
+  /// Keep the final view if its identity or a mutation through
   /// an alias is observable, or if it can reach a return: a returned view can
   /// have independent shape and strides (storage steps per index) even when
   /// their elements are shared.

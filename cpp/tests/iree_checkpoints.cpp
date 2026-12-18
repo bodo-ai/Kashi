@@ -929,12 +929,11 @@ TEST_CASE("ROCm manifest maps Flow exports to linked kernels") {
       REQUIRE(flow.find(exported.first.str()) != std::string::npos);
       auto *kernel = exported.second.getAsObject();
       REQUIRE(kernel);
-      auto file = kernel->getString("file");
-      auto entry = kernel->getString("entry");
-      REQUIRE(file);
-      REQUIRE(entry);
-      REQUIRE_FALSE(entry->empty());
-      REQUIRE(fs::file_size(artifacts.directory / file->str()) > 0);
+      auto file = kernel->getString("file").value_or("");
+      auto entry = kernel->getString("entry").value_or("");
+      REQUIRE_FALSE(file.empty());
+      REQUIRE_FALSE(entry.empty());
+      REQUIRE(fs::file_size(artifacts.directory / file.str()) > 0);
     }
   }
 }

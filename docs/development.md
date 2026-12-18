@@ -108,6 +108,11 @@ embedded native compiler. C++ outlines IREE segments and a driver that retains
 custom operations and alias-sensitive PyTorch operations. The reconstructed
 graph executes on CPU, CUDA, or ROCm.
 
+Dense `view`, `reshape`, `select`, and `unsqueeze` operations with constant
+parameters can stay in a segment when their results are only read inside it.
+Views that escape to the caller, feed a mutation, or cross a segment boundary
+still run in PyTorch to preserve aliases.
+
 The execution mode follows the target device. If set, `KASHI_IREE_EXECUTION`
 must match the selected mode.
 CPU graphs use LLVM CPU code for the host and require a system linker.
