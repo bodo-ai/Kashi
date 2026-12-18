@@ -222,3 +222,28 @@ def test_stream_assumptions_preserve_offset_and_workload(assume, offset, workloa
     shared = body.replace(f"workload.ordinal {workload}", f"workload.ordinal {offset}")
     with pytest.raises(NotImplementedError, match="stream offset also used"):
         _offset_constants(shared, binding_args, constant_indices, "entry")
+
+
+def test_stream_offset_is_traced_through_multi_result_generic():
+    body = """
+      %offset = arith.index_castui %arg1 : i32 to index
+      %size = arith.index_castui %arg2 : i32 to index
+      %out = stream.binding.subspan %arg0[%offset] : !stream.binding -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<?xindex>>{%size}
+      %empty = tensor.empty(%size) : tensor<?xindex>
+      %pair:2 = linalg.generic {indexing_maps = [#map, #map1, #map1], iterator_types = ["parallel"]} ins(%size : index) outs(%empty, %empty : tensor<?xindex>, tensor<?xindex>) {
+      ^bb0(%in: index, %a: index, %b: index):
+        linalg.yield %in, %in : index, index
+      } -> (tensor<?xindex>, tensor<?xindex>)
+      iree_tensor_ext.dispatch.tensor.store %pair#1, %out, offsets = [0], sizes = [%size], strides = [1] : tensor<?xindex> -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<?xindex>>{%size}
+      return
+    """
+    binding_args, constant_indices = {0}, {1: 0, 2: 1}
+    assert _offset_constants(body, binding_args, constant_indices, "test") == {0}
+
+    shared = body.replace("ins(%size : index)", "ins(%offset : index)")
+    with pytest.raises(NotImplementedError, match="stream offset also used"):
+        _offset_constants(shared, binding_args, constant_indices, "test")
+
+    unknown = body.replace("linalg.generic", "test.unknown")
+    with pytest.raises(NotImplementedError, match="multi-result stream operation"):
+        _offset_constants(unknown, binding_args, constant_indices, "test")

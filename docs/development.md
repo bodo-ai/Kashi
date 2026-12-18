@@ -423,7 +423,7 @@ option through `CMAKE_ARGS` so it overrides any cached CMake value:
 
 ```sh
 CMAKE_ARGS="-DKASHI_IREE_SDK_DIR=$PWD/build/sdk-extract/iree-sdk" \
-  pixi run python -m pip install --no-deps -e .
+  pixi run build
 ```
 
 The SDK includes upstream libraries, not Kashi's plugin object. The consumer

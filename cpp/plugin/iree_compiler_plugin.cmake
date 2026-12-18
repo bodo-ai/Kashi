@@ -1,5 +1,6 @@
 set(_kashi_plugin_sources
   "${CMAKE_CURRENT_LIST_DIR}/fold_inverse_views.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/fuse_sibling_epilogue.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/registration.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/redundant_resize.cpp")
 if(TARGET KashiIree::plugin)
@@ -27,7 +28,8 @@ endif()
 target_link_libraries(kashi_iree_plugin PRIVATE
   iree::compiler::PluginAPI iree::compiler::PluginAPI::PluginEntryPoint
   iree::compiler::Dialect::Flow::IR iree::compiler::Dialect::HAL::IR
-  iree::compiler::Dialect::VM::IR
+  iree::compiler::Dialect::TensorExt::IR iree::compiler::Dialect::VM::IR
   iree::compiler::plugins::input::Torch::torch-mlir::TorchDialectIR
-  MLIRFuncDialect MLIRNVVMDialect MLIRPass)
+  MLIRArithDialect MLIRFuncDialect MLIRLinalgDialect MLIRMathDialect
+  MLIRNVVMDialect MLIRPass MLIRTensorDialect MLIRTransformUtils)
 iree_compiler_register_plugin(PLUGIN_ID kashi TARGET kashi_iree_plugin)

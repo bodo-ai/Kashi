@@ -200,6 +200,12 @@ def _offset_constants(body, binding_args, constant_indices, export):
                 definitions[result] = [source]
                 expressions[result] = source
             continue
+        if count and op == "linalg.generic":
+            refs = re.findall(_SSA, rhs)
+            for index in range(int(count)):
+                definitions[f"{name}#{index}"] = refs
+            operations.append((op, rhs))
+            continue
         if count:
             _unsupported(export, f"multi-result stream operation {op}")
         if op == "stream.binding.subspan":
