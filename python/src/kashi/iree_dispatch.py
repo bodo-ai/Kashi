@@ -201,8 +201,14 @@ def _offset_constants(body, binding_args, constant_indices, export):
                 expressions[result] = source
             continue
         if count:
-            _unsupported(export, f"multi-result stream operation {op}")
-        if op == "stream.binding.subspan":
+            # Payload ops can return several tensors. Their math is opaque to
+            # offset analysis, so conservatively share dependencies across results.
+            refs = re.findall(_SSA, rhs)
+            for index in range(int(count)):
+                result = f"{name}#{index}"
+                definitions[result] = refs
+                expressions[result] = rhs
+        elif op == "stream.binding.subspan":
             # The resulting dispatch tensor represents the whole binding, not
             # a use of the allocator offset by the payload computation.
             binding = re.match(r"stream\.binding\.subspan\s+(%arg\d+)\[", rhs)
@@ -675,9 +681,15 @@ def _create_kernel(executable, export, metadata, launch, backend, module):
     ) = metadata
 
     def kernel(
-        *args, workload, argument_dims, result_shapes, result_dtypes, tied_operands
+        *args,
+        workload,
+        argument_dims,
+        result_shapes,
+        result_dtypes,
+        tied_operands,
+        result_device=None,
     ):
-        """Allocate logical outputs and dispatch on the input device."""
+        """Dispatch on the input device, or result_device for input-free kernels."""
         device_label = "CPU" if backend == "cpu" else "GPU"
         # Dynamic shape operands are metadata, not extra kernel constants.
         if len(result_shapes) != len(result_dtypes) or len(result_shapes) != len(
@@ -689,16 +701,18 @@ def _create_kernel(executable, export, metadata, launch, backend, module):
         if len(flow_args) < len(args):
             _unsupported(export, "flow argument count")
         tensors = [arg for arg in args if isinstance(arg, torch.Tensor)]
-        # A CPU export with only scalar arguments has no tensor to infer its
-        # device from; a GPU export needs a tensor to pick the CUDA device.
-        if not tensors and backend == "cpu":
-            device = torch.device("cpu")
-        elif not tensors or tensors[0].device.type != (
-            "cpu" if backend == "cpu" else "cuda"
-        ):
-            _unsupported(export, f"missing {backend.upper()} tensor device")
-        else:
+        # Constant-only dispatches have no input tensor to identify the GPU.
+        # Reassembly supplies the graph's source device instead of guessing one.
+        if tensors:
             device = tensors[0].device
+        elif result_device is not None:
+            device = torch.device(result_device)
+        elif backend == "cpu":
+            device = torch.device("cpu")
+        else:
+            _unsupported(export, f"missing {backend.upper()} tensor device")
+        if device.type != ("cpu" if backend == "cpu" else "cuda"):
+            _unsupported(export, f"missing {backend.upper()} tensor device")
         if any(tensor.device != device for tensor in tensors):
             _unsupported(export, "mixed input devices")
         if any(not tensor.is_contiguous() for tensor in tensors):
@@ -804,4 +818,7 @@ def _create_kernel(executable, export, metadata, launch, backend, module):
 
     kernel.__name__ = re.sub(r"\W", "_", f"iree_{backend}_{executable}_{export}")
     kernel.__module__ = module
+    # The reconstructed value-semantic graph may pack misaligned input views.
+    # Keep the launcher's own checks strict for direct callers of this function.
+    kernel.binding_alignments = aligns
     return kernel

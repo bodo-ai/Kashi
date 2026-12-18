@@ -249,8 +249,11 @@ pixi run --locked test-python -v python/tests/test_iree_qwen3_integration.py
 The test exercises direct CUDA launches using the same seeded, offline,
 one-layer dummy Qwen3 model and prompts as the uncompiled reference. It checks
 that IREE-generated kernels launch during each compiled graph call, including
-request prefill and decode. The assertions compare generated token IDs exactly
-and selected-token log-probabilities with `rtol=1e-4`, `atol=1e-5`. Pytest reports
+request prefill and decode. Generation uses identical fixed token prefixes, and
+assertions compare finite, full-vocabulary log-probabilities before sampling
+with `rtol=1e-4`, `atol=1e-5`. They do not require identical autoregressive token
+choices, which can diverge after small numerical differences. Decomposition-on
+cases also require supported model operations to be rewritten. Pytest reports
 pass or failure; it does not print the compared values. The vLLM tests run in
 the pytest process and share one session-selected GPU within
 `CUDA_VISIBLE_DEVICES`; vLLM receives its visible ordinal via `device_ids`.
