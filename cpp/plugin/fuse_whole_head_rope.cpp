@@ -43,7 +43,7 @@ struct Normalization {
   bool roundBeforeWeight;
 };
 
-/// Index the [token, head, channel] tensor and its broadcast operands.
+/// Index raw heads and broadcasts, with or without a singleton token axis.
 struct HeadMaps {
   AffineMap full;
   AffineMap channel;
@@ -53,10 +53,13 @@ struct HeadMaps {
 /// Verify that the row sum squares the same head used by channel normalization.
 bool isSumOfSquares(linalg::GenericOp sum, Value wide, const HeadMaps &maps) {
   if (!sum || sum.getNumDpsInputs() != 1 || sum.getNumDpsInits() != 1 ||
-      sum.getIndexingMapsArray() != ArrayRef<AffineMap>{maps.full, maps.row} ||
-      sum.getIteratorTypesArray() != ArrayRef<Iterator>{Iterator::parallel,
-                                                        Iterator::parallel,
-                                                        Iterator::reduction}) {
+      sum.getIndexingMapsArray() != ArrayRef<AffineMap>{maps.full, maps.row}) {
+    return false;
+  }
+  SmallVector<Iterator, 3> iterators(maps.full.getNumDims(),
+                                     Iterator::parallel);
+  iterators.back() = Iterator::reduction;
+  if (sum.getIteratorTypesArray() != iterators) {
     return false;
   }
   auto fill = sum.getOutputs()[0].getDefiningOp<linalg::FillOp>();
@@ -118,7 +121,8 @@ std::optional<Normalization> matchNormalization(Value head,
     return {};
   }
   Value wide = inputs(scaled)[0];
-  auto rows = AffineMap::getMultiDimIdentityMap(2, context);
+  auto rows =
+      AffineMap::getMultiDimIdentityMap(maps.row.getNumResults(), context);
   auto inv = elementwise<math::RsqrtOp>(inputs(scaled)[1], {rows, rows});
   auto bias = inv ? pointwise<arith::AddFOp>(inputs(inv)[0], {rows, rows})
                   : arith::AddFOp{};
@@ -182,11 +186,12 @@ Value buildRowSums(OpBuilder &b, Location loc, const Normalization &norm,
   Value filled =
       linalg::FillOp::create(b, loc, ValueRange{zero}, ValueRange{init})
           .getResult(0);
+  SmallVector<Iterator, 3> iterators(shape.size(), Iterator::parallel);
+  iterators.back() = Iterator::reduction;
   return linalg::GenericOp::create(
              b, loc, TypeRange{rowType}, ValueRange{norm.raw},
              ValueRange{filled}, ArrayRef<AffineMap>{maps.full, maps.row},
-             ArrayRef<Iterator>{Iterator::parallel, Iterator::parallel,
-                                Iterator::reduction},
+             iterators,
              [](OpBuilder &nb, Location at, ValueRange args) {
                Value x = asF32(nb, at, args[0]);
                Value square = arith::MulFOp::create(nb, at, x, x);
@@ -239,19 +244,26 @@ Value emitLane(OpBuilder &b, Location loc, const Normalization &norm,
     return arith::MulFOp::create(b, loc, scaled, weight);
   };
   Value direct = normalize(args[0], args[1]);
-  Value token = linalg::IndexOp::create(b, loc, 0);
-  Value head = linalg::IndexOp::create(b, loc, 1);
+  auto rank = cast<RankedTensorType>(norm.raw.getType()).getRank();
+  SmallVector<Value, 3> coordinates;
+  for (int64_t axis = 0; axis < rank - 1; ++axis) {
+    coordinates.push_back(linalg::IndexOp::create(b, loc, axis));
+  }
   auto bf16 = b.getBF16Type();
   auto rotate = [&]() {
     Value p = arith::IndexCastOp::create(b, loc, b.getIndexType(), args[4]);
     Value freq = arith::IndexCastOp::create(b, loc, b.getIndexType(), args[5]);
-    Value px =
-        tensor::ExtractOp::create(b, loc, norm.raw, ValueRange{token, head, p});
+    coordinates.push_back(p);
+    Value px = tensor::ExtractOp::create(b, loc, norm.raw, coordinates);
     Value pw = tensor::ExtractOp::create(b, loc, norm.weight, ValueRange{p});
     auto loadFactor = [&](Value source) {
-      SmallVector<Value, 3> indices{token};
-      // The compact per-token table may retain a broadcast head dimension.
-      if (cast<RankedTensorType>(source.getType()).getRank() == 3) {
+      SmallVector<Value, 3> indices;
+      // IREE removes the token coordinate from single-token decode tables.
+      if (rank == 3) {
+        indices.push_back(coordinates.front());
+      }
+      // The compact table may retain a broadcast head dimension.
+      if (cast<RankedTensorType>(source.getType()).getRank() == rank) {
         indices.push_back(arith::ConstantIndexOp::create(b, loc, 0));
       }
       indices.push_back(freq);
@@ -416,8 +428,7 @@ Value buildEpilogue(linalg::GenericOp root, const Normalization &norm,
   indexing.push_back(maps.full);
   return linalg::GenericOp::create(
              b, loc, TypeRange{type}, operands, root.getOutputs(), indexing,
-             ArrayRef<Iterator>{Iterator::parallel, Iterator::parallel,
-                                Iterator::parallel},
+             SmallVector<Iterator, 3>(type.getRank(), Iterator::parallel),
              [&](OpBuilder &nb, Location at, ValueRange args) {
                Value lane = emitLane(nb, at, norm, rope, args, constants);
                linalg::YieldOp::create(nb, at, lane);
@@ -425,21 +436,25 @@ Value buildEpilogue(linalg::GenericOp root, const Normalization &norm,
       .getResult(0);
 }
 
-/// Match x[t,h,c] * factor[t,c] or x[t,h,c] * factor[t,0,c], returning the
-/// scalar multiply. Both indexing forms broadcast the factor across heads,
-/// not tokens or channels. Accepting both keeps cosine/sine product matching
-/// independent of singleton-axis folding by GlobalOptimization.
+/// Match multiplication by a per-token factor broadcast across heads.
+/// Factors may retain a singleton head axis; single-token decode can omit
+/// the token axis from both tensors after GlobalOptimization folds it.
 arith::MulFOp matchFactorProduct(Value value, AffineMap full) {
   auto *ctx = value.getContext();
-  auto token = getAffineDimExpr(0, ctx);
-  auto channel = getAffineDimExpr(2, ctx);
-  auto rank2 = AffineMap::get(3, 0, {token, channel}, ctx);
-  if (auto product = elementwise<arith::MulFOp>(value, {full, rank2, full})) {
+  unsigned rank = full.getNumDims();
+  auto channel = getAffineDimExpr(rank - 1, ctx);
+  SmallVector<AffineExpr, 3> factors;
+  if (rank == 3) {
+    factors.push_back(getAffineDimExpr(0, ctx));
+  }
+  factors.push_back(channel);
+  auto compact = AffineMap::get(rank, 0, factors, ctx);
+  if (auto product = elementwise<arith::MulFOp>(value, {full, compact, full})) {
     return product;
   }
-  auto rank3 = AffineMap::get(
-      3, 0, {token, getAffineConstantExpr(0, ctx), channel}, ctx);
-  return elementwise<arith::MulFOp>(value, {full, rank3, full});
+  factors.insert(factors.end() - 1, getAffineConstantExpr(0, ctx));
+  auto broadcast = AffineMap::get(rank, 0, factors, ctx);
+  return elementwise<arith::MulFOp>(value, {full, broadcast, full});
 }
 
 /// Identify the normalized tail select so we fuse the final result, not its
@@ -455,28 +470,35 @@ bool isRotaryTail(Operation *user, Value rotated, const HeadMaps &maps) {
 }
 
 /// Return a replacement for the matched rotation, or an empty Value to skip it.
-/// Require a rank-three BF16 result [tokens, heads, channels], a positive
-/// static channel count, and no result encoding (extra tensor layout metadata).
-/// Token/head counts may be dynamic. Helpers also prove matching indexing,
-/// a shared normalized source, identical cosine/sine index operands, and the
+/// Require BF16 heads [tokens, heads, channels] or [heads, channels], a
+/// positive static channel count, and no result encoding (extra tensor layout
+/// metadata). IREE removes the token axis for single-token decode. Remaining
+/// leading counts may be dynamic. Helpers also prove matching indexing, a
+/// shared normalized source, identical cosine/sine index operands, and the
 /// supported default-precision normalization recipe. Reuse masks and indices;
 /// no model name, head width, rotary-prefix length, or GPU architecture is
 /// hardcoded. When a tail select exists, rewrite that final result rather than
 /// its internal add so channels outside the rotation stay normalized.
 Value fuse(linalg::GenericOp root) {
-  if (root->getNumResults() != 1 || root.getNumParallelLoops() != 3) {
+  if (root->getNumResults() != 1) {
     return {};
   }
   auto type = dyn_cast<RankedTensorType>(root.getResult(0).getType());
-  if (!type || type.getRank() != 3 || !type.getElementType().isBF16() ||
-      type.getShape().back() <= 0 || type.getEncoding()) {
+  if (!type || (type.getRank() != 2 && type.getRank() != 3) ||
+      root.getNumParallelLoops() != type.getRank() ||
+      !type.getElementType().isBF16() || type.getShape().back() <= 0 ||
+      type.getEncoding()) {
     return {};
   }
+  unsigned rank = type.getRank();
   auto *ctx = root.getContext();
-  auto full = AffineMap::getMultiDimIdentityMap(3, ctx);
-  auto channel = AffineMap::get(3, 0, getAffineDimExpr(2, ctx));
-  auto row = AffineMap::get(
-      3, 0, {getAffineDimExpr(0, ctx), getAffineDimExpr(1, ctx)}, ctx);
+  auto full = AffineMap::getMultiDimIdentityMap(rank, ctx);
+  auto channel = AffineMap::get(rank, 0, getAffineDimExpr(rank - 1, ctx));
+  SmallVector<AffineExpr, 2> leading;
+  for (unsigned axis = 0; axis < rank - 1; ++axis) {
+    leading.push_back(getAffineDimExpr(axis, ctx));
+  }
+  auto row = AffineMap::get(rank, 0, leading, ctx);
   auto select = elementwise<arith::SelectOp>(root.getResult(0),
                                              {channel, full, full, full});
   Value result = root.getResult(0);

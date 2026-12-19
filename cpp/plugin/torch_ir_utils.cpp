@@ -35,7 +35,7 @@ Value roundBf16(OpBuilder &b, Location loc, Value value) {
 Gather matchGather(Value value) {
   auto op = value.getDefiningOp<linalg::GenericOp>();
   auto type = dyn_cast<RankedTensorType>(value.getType());
-  if (!op || !type || type.getRank() < 2 || op.getNumDpsInputs() != 1 ||
+  if (!op || !type || type.getRank() < 1 || op.getNumDpsInputs() != 1 ||
       op.getNumDpsInits() != 1 || op.getNumReductionLoops() ||
       op.getNumParallelLoops() != type.getRank()) {
     return {};

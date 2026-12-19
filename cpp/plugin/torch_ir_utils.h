@@ -125,7 +125,7 @@ struct Gather {
 };
 
 /// Match a lowered last-axis gather: out[..., c] = source[..., indices[c]].
-/// Require an all-parallel linalg.generic of rank at least two that reads a
+/// Require an all-parallel linalg.generic of rank at least one that reads a
 /// rank-one i64 index tensor and yields a tensor.extract from a captured source
 /// in the same enclosing block. Leading coordinates keep their loop indices,
 /// or use zero for axes proven size one in both source and output, as in

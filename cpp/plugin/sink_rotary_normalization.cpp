@@ -17,7 +17,8 @@ using namespace kashi::torch_ir;
 /// changing them; the later Linalg fusion pass checks the numerical recipe.
 /// Do not collect driver-side _to_copy conversions, which may handle strides.
 /// The caller restores original block order before moving the collected ops.
-SmallVector<Operation *, 10> normChain(Value normalized) {
+/// Set shapeSource only when broadcasting cannot change the raw head shape.
+SmallVector<Operation *, 10> normChain(Value normalized, Value &shapeSource) {
   auto type = dyn_cast<ValueTensorType>(normalized.getType());
   if (!type || !type.hasSizes() || type.getSizes().size() != 3 ||
       !type.hasDtype() || !type.getDtype().isBF16()) {
@@ -74,6 +75,24 @@ SmallVector<Operation *, 10> normChain(Value normalized) {
     chain.push_back(gain);
     appendPromotion(gain.getSelf());
   }
+  auto wideType = dyn_cast<ValueTensorType>(scaled.getSelf().getType());
+  auto gainType = dyn_cast<ValueTensorType>(weighted.getOther().getType());
+  bool keepdim;
+  if (wideType && wideType.hasSizes() &&
+      wideType.getSizes() == type.getSizes() && gainType &&
+      gainType.hasSizes() && gainType.getSizes().size() == 1 &&
+      type.getSizes().back() > 0 &&
+      gainType.getSizes().front() == type.getSizes().back() &&
+      matchPattern(mean.getKeepdim(), m_TorchConstantBool(&keepdim)) &&
+      keepdim) {
+    // A last-axis, keepdim reduction and channel-only gain preserve every
+    // extent. Read metadata before widening so its user cannot pin the cast.
+    shapeSource = scaled.getSelf();
+    auto widen = shapeSource.getDefiningOp<AtenToDtypeOp>();
+    if (widen && llvm::is_contained(chain, widen.getOperation())) {
+      shapeSource = widen.getSelf();
+    }
+  }
   return chain;
 }
 
@@ -83,6 +102,8 @@ SmallVector<Operation *, 10> normChain(Value normalized) {
 /// put it in a different compiled segment: the lookup can remain in the
 /// Python driver and split the graph. Move the matched producers next to
 /// their rotary readers before partitioning; see specs/partitioning.md.
+/// Size-only readers use the raw head's identical shape, not its elements.
+/// Unlike an earlier data reader, they need not force normalized storage.
 ///
 /// Before (abridged Torch IR; scalar/default operands omitted):
 /// \code
@@ -137,10 +158,20 @@ void sinkNormalization(AtenAddTensorOp rotated,
     return;
   }
   Value normalized = direct.getSelf();
+  Value shapeSource;
+  auto chain = normChain(normalized, shapeSource);
+  if (chain.empty()) {
+    return;
+  }
+  llvm::SmallPtrSet<Operation *, 4> shapeQueries;
   Operation *first = direct;
   for (Operation *user : normalized.getUsers()) {
     if (user->getBlock() != rotated->getBlock()) {
       return;
+    }
+    if (shapeSource && isa<AtenSizeOp, AtenSizeIntOp>(user)) {
+      shapeQueries.insert(user);
+      continue;
     }
     if (user != direct && user != partner) {
       auto tail = dyn_cast<AtenWhereSelfOp>(user);
@@ -153,10 +184,6 @@ void sinkNormalization(AtenAddTensorOp rotated,
       first = user;
     }
   }
-  auto chain = normChain(normalized);
-  if (chain.empty()) {
-    return;
-  }
   llvm::SmallPtrSet<Operation *, 10> members(chain.begin(), chain.end());
   for (Operation *op : chain) {
     if (llvm::any_of(op->getOperands(),
@@ -165,12 +192,16 @@ void sinkNormalization(AtenAddTensorOp rotated,
           return observed.contains(v) ||
                  llvm::any_of(v.getUsers(), [&](Operation *user) {
                    return !members.contains(user) &&
+                          !shapeQueries.contains(user) &&
                           (user->getBlock() != first->getBlock() ||
                            user->isBeforeInBlock(first));
                  });
         })) {
       return;
     }
+  }
+  for (Operation *query : shapeQueries) {
+    query->setOperand(0, shapeSource);
   }
   // Traverse in original topological order, which also handles shared inputs.
   llvm::sort(chain,
