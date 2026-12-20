@@ -7,6 +7,7 @@
 // [partitioning](../../specs/partitioning.md#flattenunflatten-round-trip-removal).
 
 #include "fold_inverse_views.h"
+#include "optimization_pass.h"
 #include "torch_ir_utils.h"
 
 #include <cstdint>
@@ -167,8 +168,9 @@ void foldIntermediateSizes(AtenViewOp view, Value source,
   }
 }
 
-struct FoldInverseViews final
-    : PassWrapper<FoldInverseViews, OperationPass<ModuleOp>> {
+struct FoldInverseViews final : kashi::OptimizationPass<FoldInverseViews> {
+  explicit FoldInverseViews(std::uint64_t *applications = nullptr)
+      : OptimizationPass(applications) {}
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FoldInverseViews)
 
   /// Return the registered name for the pre-partition pipeline.
@@ -224,7 +226,7 @@ struct FoldInverseViews final
   /// their elements are shared.
   /// Mutable or observed shape lists also prevent the proof. Resolve size reads
   /// using the proven shape relationship; retain %flat for other data users.
-  static void rewriteViews(Block &body) {
+  void rewriteViews(Block &body) {
     const auto observed = findObservedAliases(body);
     const auto escaped = findEscapes(body);
     // Size folding can erase the next block operation, invalidating even an
@@ -255,12 +257,14 @@ struct FoldInverseViews final
         if (input.use_empty()) {
           inner.erase();
         }
+        recordApplication();
       }
     }
   }
 };
 } // namespace
 
-std::unique_ptr<mlir::Pass> kashi::createFoldInverseViewsPass() {
-  return std::make_unique<FoldInverseViews>();
+std::unique_ptr<mlir::Pass>
+kashi::createFoldInverseViewsPass(std::uint64_t *applications) {
+  return std::make_unique<FoldInverseViews>(applications);
 }

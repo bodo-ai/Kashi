@@ -1,5 +1,6 @@
 #include "sink_rotary_normalization.h"
 #include "../lib/iree_dtype_cast.h"
+#include "optimization_pass.h"
 #include "torch_ir_utils.h"
 
 #include "mlir/IR/BuiltinOps.h"
@@ -146,7 +147,7 @@ SmallVector<Operation *, 10> normChain(Value normalized, Value &shapeSource) {
 /// Moving only within a straight-line block preserves operand availability.
 /// This target-independent move enables fusion but does not itself merge
 /// segments, remove the lookup, or assign GPU threads.
-void sinkNormalization(AtenAddTensorOp rotated,
+bool sinkNormalization(AtenAddTensorOp rotated,
                        const llvm::DenseSet<Value> &observed) {
   auto direct = rotated.getSelf().getDefiningOp<AtenMulTensorOp>();
   auto sign = rotated.getOther().getDefiningOp<AtenWhereSelfOp>();
@@ -155,19 +156,19 @@ void sinkNormalization(AtenAddTensorOp rotated,
   auto partner = cross ? cross.getSelf().getDefiningOp<AtenIndexSelectOp>()
                        : AtenIndexSelectOp{};
   if (!direct || !partner || partner.getSelf() != direct.getSelf()) {
-    return;
+    return false;
   }
   Value normalized = direct.getSelf();
   Value shapeSource;
   auto chain = normChain(normalized, shapeSource);
   if (chain.empty()) {
-    return;
+    return false;
   }
   llvm::SmallPtrSet<Operation *, 4> shapeQueries;
   Operation *first = direct;
   for (Operation *user : normalized.getUsers()) {
     if (user->getBlock() != rotated->getBlock()) {
-      return;
+      return false;
     }
     if (shapeSource && isa<AtenSizeOp, AtenSizeIntOp>(user)) {
       shapeQueries.insert(user);
@@ -177,7 +178,7 @@ void sinkNormalization(AtenAddTensorOp rotated,
       auto tail = dyn_cast<AtenWhereSelfOp>(user);
       if (!tail || tail.getSelf() != rotated.getResult() ||
           tail.getOther() != normalized) {
-        return;
+        return false;
       }
     }
     if (user->isBeforeInBlock(first)) {
@@ -197,22 +198,43 @@ void sinkNormalization(AtenAddTensorOp rotated,
                            user->isBeforeInBlock(first));
                  });
         })) {
-      return;
+      return false;
     }
   }
+  bool changed = false;
   for (Operation *query : shapeQueries) {
-    query->setOperand(0, shapeSource);
+    if (query->getOperand(0) != shapeSource) {
+      query->setOperand(0, shapeSource);
+      changed = true;
+    }
   }
   // Traverse in original topological order, which also handles shared inputs.
   llvm::sort(chain,
              [](Operation *a, Operation *b) { return a->isBeforeInBlock(b); });
-  for (Operation *op : chain) {
-    op->moveBefore(first);
+  // Already contiguous producers need no move. Moving them one at a time
+  // would temporarily reorder the chain without changing its final position.
+  Operation *next = first;
+  bool contiguous = true;
+  for (Operation *op : llvm::reverse(chain)) {
+    if (op->getNextNode() != next) {
+      contiguous = false;
+      break;
+    }
+    next = op;
   }
+  if (!contiguous) {
+    for (Operation *op : chain) {
+      op->moveBefore(first);
+    }
+    changed = true;
+  }
+  return changed;
 }
 
 struct SinkRotaryNormalization final
-    : PassWrapper<SinkRotaryNormalization, OperationPass<ModuleOp>> {
+    : kashi::OptimizationPass<SinkRotaryNormalization> {
+  explicit SinkRotaryNormalization(std::uint64_t *applications = nullptr)
+      : OptimizationPass(applications) {}
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(SinkRotaryNormalization)
 
   /// Identify the pre-partition pass in the checkpoint pipeline.
@@ -234,7 +256,7 @@ struct SinkRotaryNormalization final
       if (!rotations.empty()) {
         auto observed = findObservedAliases(*body);
         for (auto rotated : rotations) {
-          sinkNormalization(rotated, observed);
+          recordApplication(sinkNormalization(rotated, observed));
         }
       }
     }
@@ -242,6 +264,7 @@ struct SinkRotaryNormalization final
 };
 } // namespace
 
-std::unique_ptr<mlir::Pass> kashi::createSinkRotaryNormalizationPass() {
-  return std::make_unique<SinkRotaryNormalization>();
+std::unique_ptr<mlir::Pass>
+kashi::createSinkRotaryNormalizationPass(std::uint64_t *applications) {
+  return std::make_unique<SinkRotaryNormalization>(applications);
 }

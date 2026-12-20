@@ -1,4 +1,5 @@
 #include "fuse_whole_head_rope.h"
+#include "optimization_pass.h"
 #include "torch_ir_utils.h"
 
 #include <optional>
@@ -545,8 +546,9 @@ Value fuse(linalg::GenericOp root) {
   return buildEpilogue(root, *norm, {partner, cos, sin, active, sign[0]}, maps);
 }
 
-struct FuseWholeHeadRope final
-    : PassWrapper<FuseWholeHeadRope, OperationPass<ModuleOp>> {
+struct FuseWholeHeadRope final : kashi::OptimizationPass<FuseWholeHeadRope> {
+  explicit FuseWholeHeadRope(std::uint64_t *applications = nullptr)
+      : OptimizationPass(applications) {}
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FuseWholeHeadRope)
 
   /// Identify the pass run between global optimization and dispatch creation.
@@ -574,6 +576,7 @@ struct FuseWholeHeadRope final
       if (Value replacement = fuse(op)) {
         op.getResult(0).replaceAllUsesWith(replacement);
         replaced.push_back(op);
+        recordApplication();
       }
     }
     for (Operation *op : llvm::reverse(replaced)) {
@@ -583,6 +586,7 @@ struct FuseWholeHeadRope final
 };
 } // namespace
 
-std::unique_ptr<mlir::Pass> kashi::createFuseWholeHeadRopePass() {
-  return std::make_unique<FuseWholeHeadRope>();
+std::unique_ptr<mlir::Pass>
+kashi::createFuseWholeHeadRopePass(std::uint64_t *applications) {
+  return std::make_unique<FuseWholeHeadRope>(applications);
 }
