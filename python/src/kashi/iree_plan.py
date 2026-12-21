@@ -7,9 +7,15 @@ from torch.utils import _pytree as pytree
 from kashi import decompose
 from kashi.importer import (
     _SOURCE_ID,
+    _VLLM_MROPE,
+    _VLLM_SILU_AND_MUL,
+    _functionalize_mrope,
+    _functionalize_silu_and_mul,
     _is_impure,
     _normalize_meta,
     _promote_iree_op,
+    _resolve_packet,
+    _rewrite,
 )
 from kashi.iree_reassembly import _segment_functions
 
@@ -24,11 +30,29 @@ def _prepare_source(gm, decompose_custom_ops):
     for node in graph.nodes:
         _normalize_meta(node)
     if decompose_custom_ops:
-        rules = {
-            name: decompose._DECOMPOSITIONS[name]
-            for name in ("_C::rms_norm", "_C::fused_add_rms_norm")
+        functionalizers = {
+            _VLLM_SILU_AND_MUL: _functionalize_silu_and_mul,
+            _VLLM_MROPE: _functionalize_mrope,
         }
-        decompose._decompose(graph, rules)
+        for node in list(graph.nodes):
+            if node.op != "call_function":
+                continue
+            target = node.target
+            if isinstance(target, torch._ops.OpOverloadPacket) and (
+                target._qualified_op_name in decompose._DECOMPOSITIONS
+                or target._qualified_op_name in functionalizers
+            ):
+                _resolve_packet(node)
+            if not isinstance(node.target, torch._ops.OpOverload):
+                continue
+            name = node.target.name()
+            if name == _VLLM_SILU_AND_MUL:
+                output, _ = decompose.bind_arguments(node)
+                if output.target is torch.empty or output.target == "new_empty":
+                    _rewrite(graph, output)
+            if name in functionalizers:
+                functionalizers[name](graph, node)
+        decompose.decompose_custom_ops(graph)
         graph.eliminate_dead_code(is_impure_node=_is_impure)
     _promote_iree_op(graph, sigmoid)
     graph.lint()
@@ -79,16 +103,14 @@ def _bind_region(plan, symbol, inputs, outputs, members):
 
 def plan(gm, driver, functions, handlers):
     """Construct a plan for rebuilding the FX graph. The plan is a mapping from FX nodes to either None (if the node is copied as-is) or a tuple of (symbol, inputs, outputs) if the node is replaced by a handler call."""
-    block = _segment_functions(driver)["main"].regions[0].blocks[0]
+    main = _segment_functions(driver)["main"]
+    block = main.regions[0].blocks[0]
     nodes = list(gm.graph.nodes)
     placeholders = gm.graph.find_nodes(op="placeholder")
     if len(block.arguments) != len(placeholders):
         raise RuntimeError("Driver argument count does not match source FX inputs")
     sources = dict(zip(block.arguments, placeholders, strict=True))
-    plan = {}
-    for node in reversed(nodes):
-        if all(user in plan for user in node.users) and not _is_impure(node):
-            plan[node] = None
+    regions = []
     for op in block.operations:
         if op.operation.name != "func.call":
             sources.update(_bindings(op, nodes))
@@ -117,8 +139,29 @@ def plan(gm, driver, functions, handlers):
         members = frozenset(_source_node(op, nodes, index) for index in indices)
         if not members.issuperset(outputs):
             raise RuntimeError(f"Unowned FX result for @{symbol}")
-        _bind_region(plan, symbol, inputs, outputs, members)
+        regions.append((symbol, inputs, outputs, members))
         sources.update(zip(op.results, outputs, strict=True))
+
+    plan = {}
+    elided = set()
+    if "kashi.fx_elided" in main.attributes:
+        elided = {
+            _source_node(main, nodes, index)
+            for index in ir.DenseI64ArrayAttr(main.attributes["kashi.fx_elided"])
+        }
+    all_members = {node for _, _, _, members in regions for node in members}
+    required = all_members | {node for _, inputs, _, _ in regions for node in inputs}
+    for node in reversed(nodes):
+        if node in required:
+            continue
+        if node in elided:
+            if all(user in plan or user in all_members for user in node.users):
+                plan[node] = None
+        elif all(user in plan for user in node.users) and not _is_impure(node):
+            plan[node] = None
+    for region in regions:
+        _bind_region(plan, *region)
+
     (output,) = gm.graph.find_nodes(op="output")
     expected = [
         node

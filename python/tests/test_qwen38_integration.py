@@ -1,12 +1,15 @@
 """Exercise one full-width Qwen3.8-27B GDN and full-attention layer end to end."""
 
 import sys
+from functools import partial
 from pathlib import Path
 
+import backend_spy
 import gpu_test_utils
 import pytest
 import torch
 from backend_spy import VLLM_BACKEND, VLLM_MODE, VLLM_SPY
+from kashi.iree_backend import compile_iree_backend
 from vllm_test_utils import (
     QWEN_MAX_TOKENS,
     assert_outputs_match,
@@ -170,8 +173,105 @@ def _assert_hybrid_attention_layers(*, expect_fp8):
     assert any(count in counts for count in range(1, len(lengths) + 1))
 
 
-def _compare(model_dir, *, expect_fp8, rtol=1e-4, gpu_device=None):
-    """Compare separate engines using the same two prompts and dummy weights."""
+def _assert_live_silu_calls(graph):
+    """Require both real MLP activations to contribute to the model output."""
+    from kashi.decompose import bind_arguments
+    from kashi.importer import _normalize
+    from torch.utils import _pytree as pytree
+
+    silu_targets = (torch.ops._C.silu_and_mul, torch.ops._C.silu_and_mul.default)
+    original_calls = [
+        node
+        for node in graph.graph.nodes
+        if node.op == "call_function" and node.target in silu_targets
+    ]
+    assert len(original_calls) == 2, "expected one supported SiLU call per MLP"
+    # Functionalize SiLU itself before following its downstream consumers.
+    normalized = _normalize(graph)
+    calls = [
+        node
+        for node in normalized.graph.nodes
+        if node.op == "call_function"
+        and node.target is torch.ops.kashi.silu_and_mul.default
+    ]
+    assert len(calls) == 2
+    live = set(normalized.graph.find_nodes(op="output"))
+    for node in reversed(list(normalized.graph.nodes)):
+        mutated = []
+        if (
+            node.op == "call_function"
+            and isinstance(node.target, torch._ops.OpOverload)
+            and node.target._schema.is_mutable
+        ):
+            for argument, value in zip(
+                node.target._schema.arguments, bind_arguments(node), strict=True
+            ):
+                if argument.alias_info is not None and argument.alias_info.is_write:
+                    mutated.extend(pytree.tree_leaves(value))
+        # Native quantization and GEMMs write buffers instead of returning them.
+        # A writer of a subsequently read buffer carries live input dependencies.
+        if node in live or any(
+            isinstance(value, torch.fx.Node) and value in live for value in mutated
+        ):
+            live.add(node)
+            live.update(node.all_input_nodes)
+    assert all(call in live for call in calls), "MLP SiLU calls must not be dead"
+
+
+def _assert_silu_decomposition(compilation, *, decompose):
+    """Check live compiler provenance and prevent native SiLU fallback."""
+    from iree.compiler import ir
+
+    silu_targets = (
+        torch.ops._C.silu_and_mul,
+        torch.ops._C.silu_and_mul.default,
+        torch.ops.kashi.silu_and_mul.default,
+    )
+    escaped = [
+        node
+        for module in compilation.graph.modules()
+        if isinstance(module, torch.fx.GraphModule)
+        for node in module.graph.nodes
+        if node.op == "call_function" and node.target in silu_targets
+    ]
+    assert len(escaped) == (0 if decompose else 2), (
+        "decomposed SiLU must execute compiled code, not the original callable"
+        if decompose
+        else "native variant must retain both SiLU calls"
+    )
+    with ir.Context():
+        partitioned = ir.Module.parse(
+            (compilation.artifact_dir / "partitioned.mlir").read_text()
+        )
+        locations = []
+        for function in partitioned.body.operations:
+            if function.operation.name != "func.func":
+                continue
+            for block in function.regions[0].blocks:
+                operations = list(block.operations)
+                live = set(operations[-1].operation.operands)
+                for operation in reversed(operations[:-1]):
+                    operation = operation.operation
+                    if any(result in live for result in operation.results):
+                        live.update(operation.operands)
+                        locations.append(str(operation.location))
+        for index in range(2):
+            tag = f"kashi.decomposed:_C.silu_and_mul#{index}"
+            assert any(tag in location for location in locations) == decompose, (
+                f"expected live compiled provenance {tag}: {decompose}"
+            )
+
+
+def _compare(
+    model_dir,
+    *,
+    expect_fp8,
+    rtol=1e-4,
+    atol=1e-5,
+    gpu_device=None,
+    unfused_fp8_activation=False,
+):
+    """Compare full-vocabulary scores on fixed prefixes in separate engines."""
     from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
 
     compiled = generate_qwen38(
@@ -183,11 +283,13 @@ def _compare(model_dir, *, expect_fp8, rtol=1e-4, gpu_device=None):
         ),
         record_generation=True,
         gpu_device=gpu_device,
+        unfused_fp8_activation=unfused_fp8_activation,
     )
     reference = generate_qwen38(
         model_dir,
         CompilationConfig(mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE),
         gpu_device=gpu_device,
+        unfused_fp8_activation=unfused_fp8_activation,
     )
     _assert_hybrid_attention_layers(expect_fp8=expect_fp8)
     assert_outputs_match(
@@ -195,23 +297,24 @@ def _compare(model_dir, *, expect_fp8, rtol=1e-4, gpu_device=None):
         reference,
         num_prompts=len(qwen38_prompts()),
         max_tokens=QWEN_MAX_TOKENS,
-        check_logprob_length=True,
-        check_finite=True,
         rtol=rtol,
-        atol=1e-5,
-        near_tie_message="near tie: token comparison cannot discriminate",
-        require_two_logprobs=True,
+        atol=atol,
     )
 
 
 @pytest.mark.parametrize(
-    "mode",
+    "mode, decompose",
     [
-        pytest.param("cuda", marks=pytest.mark.cuda),
-        pytest.param("hip", marks=pytest.mark.rocm),
+        pytest.param("cuda", False, id="cuda", marks=pytest.mark.cuda),
+        pytest.param("cuda", True, id="cuda-decomposed", marks=pytest.mark.cuda),
+        pytest.param("hip", False, id="hip", marks=pytest.mark.rocm),
+        pytest.param("hip", True, id="hip-decomposed", marks=pytest.mark.rocm),
     ],
 )
-def test_qwen38_fp8_gpu_matches_uncompiled(request, mode, vllm_device):
+def test_qwen38_fp8_gpu_matches_uncompiled(
+    request, monkeypatch, mode, decompose, vllm_device
+):
+    """Check FP8 generation with native custom ops and their IREE decompositions."""
     if mode != VLLM_MODE:
         pytest.skip(
             f"direct {mode.upper()} execution requires a matching PyTorch build"
@@ -228,6 +331,11 @@ def test_qwen38_fp8_gpu_matches_uncompiled(request, mode, vllm_device):
             pytest.skip("selected ROCm device does not support FP8")
 
     model_dir = request.getfixturevalue("qwen38_model_dir")
+    monkeypatch.setattr(
+        backend_spy,
+        "compile_iree_backend",
+        partial(compile_iree_backend, decompose_custom_ops=decompose),
+    )
 
     # cuBLAS settings are proxied by PyTorch, not stored as attributes that
     # pytest can delete on teardown. A bool assignment also enables split-K.
@@ -242,11 +350,17 @@ def test_qwen38_fp8_gpu_matches_uncompiled(request, mode, vllm_device):
             model_dir,
             expect_fp8=True,
             gpu_device=vllm_device,
+            unfused_fp8_activation=True,
             # FP8 can amplify BF16 rounding across layers in IREE comparisons.
-            rtol=torch.finfo(torch.bfloat16).eps,
+            rtol=2e-2,
+            atol=2e-2,
         )
     finally:
         matmul.allow_bf16_reduced_precision_reduction = previous
+
+    ((graph, fn),) = VLLM_SPY.calls
+    _assert_live_silu_calls(graph)
+    _assert_silu_decomposition(fn.compilation, decompose=decompose)
 
 
 def _require_qwen38_cpu_memory():

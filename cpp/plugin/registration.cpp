@@ -1,4 +1,10 @@
+// Create PassWrappers for Kashi passes and register them
+// so MLIR can use them.
+
+#include "../lib/iree_dtype_cast.h"
+#include "fold_inverse_views.h"
 #include "redundant_resize.h"
+#include "torch_ir_utils.h"
 
 #include "iree/compiler/Dialect/Flow/IR/FlowOps.h"
 #include "iree/compiler/Dialect/HAL/IR/HALOps.h"
@@ -9,6 +15,7 @@
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassRegistry.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
@@ -16,6 +23,62 @@
 namespace {
 using namespace mlir;
 using namespace mlir::iree_compiler;
+
+// Fold data-type (dtype) conversions only when they return the input object,
+// preserving both its elements and all identity/storage-sharing behavior.
+struct FoldIdentityDtypeCasts final
+    : PassWrapper<FoldIdentityDtypeCasts, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FoldIdentityDtypeCasts)
+
+  /// Return the registered name for the pre-partition pipeline.
+  StringRef getArgument() const override {
+    return "kashi-fold-identity-dtype-casts";
+  }
+  /// Describe which casts can be removed.
+  StringRef getDescription() const override {
+    return "Fold Torch dtype casts that return their input";
+  }
+  /// Remove proven identity casts before graph partitioning.
+  /// ATen's operation schema describes to.dtype as potentially aliasing and
+  /// therefore would cause a partition.
+  ///
+  /// copy=true must remain because allocation creates a distinct tensor whose
+  /// identity and response to later mutations differ.
+  void runOnOperation() override {
+    namespace Torch = torch::Torch;
+    for (auto function : getOperation().getOps<func::FuncOp>()) {
+      auto *body = kashi::torch_ir::getStraightLineBody(function);
+      if (!body) {
+        continue;
+      }
+      llvm::SmallVector<int64_t> elided;
+      for (Operation &op :
+           llvm::make_early_inc_range(body->without_terminator())) {
+        auto cast = dyn_cast<Torch::AtenToDtypeOp>(op);
+        if (!cast) {
+          continue;
+        }
+        Value input = cast.getSelf();
+        auto type = dyn_cast<Torch::BaseTensorType>(input.getType());
+        bool copy;
+        if (!type || type != cast.getType() || !type.hasDtype() ||
+            !matchPattern(cast.getCopy(), Torch::m_TorchConstantBool(&copy)) ||
+            copy ||
+            !kashi::isLayoutPreservingDtypeCast(cast, type.getDtype()) ||
+            (cast->hasAttr("kashi.fx_source") &&
+             llvm::is_contained(cast.getResult().getUsers(),
+                                body->getTerminator()))) {
+          continue;
+        }
+        // This overload cannot change devices. With no copy or layout change,
+        // `non_blocking` is irrelevant: ATen returns self without a transfer.
+        cast.getResult().replaceAllUsesWith(input);
+        kashi::torch_ir::eraseWithFxElision(cast, elided);
+      }
+      kashi::torch_ir::recordFxElisions(function, elided);
+    }
+  }
+};
 
 struct VerifySegments final
     : PassWrapper<VerifySegments, OperationPass<ModuleOp>> {
@@ -194,7 +257,9 @@ struct KashiSession : PluginSession<KashiSession> {
   /// Register the production passes and the implementation-owned test passes.
   static void registerPasses() {
     PassRegistration<VerifySegments>();
+    registerPass(kashi::createFoldInverseViewsPass);
     registerPass(kashi::createRedundantResizePass);
+    PassRegistration<FoldIdentityDtypeCasts>();
     PassRegistration<ProbeTorch>();
     PassRegistration<ProbeFlow>();
     PassRegistration<CollideFlowFunctions>();

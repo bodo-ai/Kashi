@@ -327,7 +327,7 @@ def compile_iree_fx(
     )
     functions = _segment_functions(partitioned)
     if not functions:
-        graph = apply_plan(gm, {}, {})
+        graph = apply_plan(source, {}, {})
         return IreeCompilation(
             graph, artifact_dir, None, (), None, None, native_mode, None
         )
@@ -400,7 +400,9 @@ class _IreeBackendCallable:
         return self.compilation.graph(*args, **kwargs)
 
 
-def compile_iree_backend(gm: torch.fx.GraphModule, example_inputs):
+def compile_iree_backend(
+    gm: torch.fx.GraphModule, example_inputs, *, decompose_custom_ops: bool = False
+):
     """Compile an FX graph for ``torch.compile`` or a vLLM backend setting.
 
     Execute IREE-generated kernels directly on CPU, CUDA, or HIP. Artifacts remain
@@ -410,7 +412,9 @@ def compile_iree_backend(gm: torch.fx.GraphModule, example_inputs):
     """
     workspace = tempfile.TemporaryDirectory(prefix="kashi-iree-backend-")
     try:
-        compilation = compile_iree_fx(gm, output_dir=workspace.name)
+        compilation = compile_iree_fx(
+            gm, output_dir=workspace.name, decompose_custom_ops=decompose_custom_ops
+        )
     except BaseException:
         workspace.cleanup()
         raise

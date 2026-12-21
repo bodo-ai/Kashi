@@ -421,6 +421,81 @@ module {
   CHECK(succeeded(verify(*result.driver)));
 }
 
+TEST_CASE_METHOD(PartitionFixture,
+                 "Dense view chains stay in one segment with all readers",
+                 "[partition]") {
+  auto source = parse(R"mlir(
+module {
+  func.func @main(%x: !torch.vtensor<[2,8],f32>) -> (!torch.vtensor<[8,1],f32>, !torch.vtensor<[8,1],f32>) {
+    %zero = torch.constant.int 0
+    %one = torch.constant.int 1
+    %base = torch.aten.neg %x : !torch.vtensor<[2,8],f32> -> !torch.vtensor<[2,8],f32>
+    %row = torch.aten.select.int %base, %zero, %one {kashi.dense_view}
+        : !torch.vtensor<[2,8],f32>, !torch.int, !torch.int -> !torch.vtensor<[8],f32>
+    %column = torch.aten.unsqueeze %row, %one {kashi.dense_view}
+        : !torch.vtensor<[8],f32>, !torch.int -> !torch.vtensor<[8,1],f32>
+    %positive = torch.aten.relu %column : !torch.vtensor<[8,1],f32> -> !torch.vtensor<[8,1],f32>
+    %negative = torch.aten.neg %column : !torch.vtensor<[8,1],f32> -> !torch.vtensor<[8,1],f32>
+    return %positive, %negative : !torch.vtensor<[8,1],f32>, !torch.vtensor<[8,1],f32>
+  }
+}
+)mlir");
+  auto result = partition(*source);
+  CHECK(succeeded(verify(*result.segments)));
+  CHECK(succeeded(verify(*result.driver)));
+  CHECK(llvm::hasSingleElement(result.segments->getOps<func::FuncOp>()));
+
+  auto main = result.driver->lookupSymbol<func::FuncOp>("main");
+  REQUIRE(main);
+  auto &body = main.getBody().front();
+  // Both readers must stay with the view. Return their fresh computed tensors,
+  // not %column: returning that intermediate would expose its shared storage.
+  auto calls = body.getOps<func::CallOp>();
+  REQUIRE(llvm::hasSingleElement(calls));
+  auto call = *calls.begin();
+  const auto driver = print(*result.driver);
+  CHECK_THAT(driver, !ContainsSubstring("torch.aten.select.int"));
+  CHECK_THAT(driver, !ContainsSubstring("torch.aten.unsqueeze"));
+  CHECK(call.getOperand(0) == body.getArgument(0));
+  CHECK(body.back().getOperands() == call.getResults());
+}
+
+TEST_CASE_METHOD(PartitionFixture,
+                 "Dense view with a runtime shape stays in the driver",
+                 "[partition]") {
+  // The marker proves contiguous storage, not a compile-time shape. Even with
+  // local readers, this runtime list cannot enter the supported view lowering.
+  auto source = parse(R"mlir(
+module {
+  func.func @main(%x: !torch.vtensor<[8],f32>, %shape: !torch.list<int>) -> !torch.vtensor<[?,?],f32> {
+    %base = torch.aten.neg %x : !torch.vtensor<[8],f32> -> !torch.vtensor<[8],f32>
+    %view = torch.aten.view %base, %shape {kashi.dense_view}
+        : !torch.vtensor<[8],f32>, !torch.list<int> -> !torch.vtensor<[?,?],f32>
+    %out = torch.aten.relu %view : !torch.vtensor<[?,?],f32> -> !torch.vtensor<[?,?],f32>
+    return %out : !torch.vtensor<[?,?],f32>
+  }
+}
+)mlir");
+  auto result = partition(*source);
+  CHECK(succeeded(verify(*result.segments)));
+  CHECK(succeeded(verify(*result.driver)));
+
+  auto main = result.driver->lookupSymbol<func::FuncOp>("main");
+  REQUIRE(main);
+  auto &body = main.getBody().front();
+  REQUIRE(llvm::range_size(body) == 4);
+  auto op = body.begin();
+  auto producer = dyn_cast<func::CallOp>(&*op++);
+  Operation &view = *op++;
+  auto consumer = dyn_cast<func::CallOp>(&*op++);
+  REQUIRE(producer);
+  REQUIRE(consumer);
+  REQUIRE(view.getName().getStringRef() == "torch.aten.view");
+  CHECK(view.getOperand(0) == producer.getResult(0));
+  CHECK(view.getOperand(1) == body.getArgument(1));
+  CHECK(consumer.getOperand(0) == view.getResult(0));
+}
+
 TEST_CASE_METHOD(PartitionFixture, "An empty graph has no outlined segments",
                  "[partition]") {
   auto source = parse("module { func.func @main() { return } }");

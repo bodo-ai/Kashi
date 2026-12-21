@@ -1,7 +1,22 @@
-// Outline value-semantic Torch runs and replay aliasing, mutation, allocation,
-// shape and container boundaries in the driver in their original order.
+// Partitions a FX graph into segments for compilation with IREE.
+//
+// A segment is one computation compiled by IREE. The Python driver calls these
+// segments and executes operations left between them in their original order.
+// A boundary ends a compiled run, keeping storage-sensitive work in PyTorch.
+// In particular, aliases are tensors sharing storage: writing through one must
+// remain visible when reading another. Treating an alias as an independent
+// tensor at a segment boundary could silently hide those writes.
+//
+// The segment calling convention (the dense ABI) carries tensor shapes and
+// element types, but not arbitrary strides describing gaps or reordered axes
+// in storage. The dtype and view exceptions below must preserve both this
+// layout constraint and the driver's observable shared-storage behavior.
+//
+// Complete algorithm, boundary rules, and layout/storage constraints:
+// [Partitioning Torch graphs](../../specs/partitioning.md).
 
 #include "kashi/iree_partition.h"
+#include "iree_dtype_cast.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
@@ -125,6 +140,26 @@ bool isExplicitBoundary(StringRef name) {
          name.starts_with("torch.aten.new_empty_");
 }
 
+/// Recognize a dtype change that must produce storage separate from its input.
+/// Generally, real dtype changes like float to int get new storage.
+/// Casts to the same dtype with copy=false don't get new storage.
+/// Layout changes also generate new storage.
+bool isValueDtypeConversion(Operation &op) {
+  auto cast = dyn_cast<Torch::AtenToDtypeOp>(&op);
+  if (!cast) {
+    return false;
+  }
+  auto input = dyn_cast<Torch::ValueTensorType>(cast.getSelf().getType());
+  auto result = dyn_cast<Torch::ValueTensorType>(cast.getType());
+  if (!input || !input.hasDtype() || !result || !result.hasDtype()) {
+    return false;
+  }
+  Type from = input.getDtype();
+  Type to = result.getDtype();
+  return from != to && from.isIntOrFloat() && to.isIntOrFloat() &&
+         isLayoutPreservingDtypeCast(cast, to);
+}
+
 /// Determine whether the PyTorch driver must retain this operation.
 FailureOr<bool> isDriverBoundary(
     Operation &op, const PartitionPlan &plan,
@@ -141,12 +176,13 @@ FailureOr<bool> isDriverBoundary(
     if (!it->second) {
       return op.emitError("unknown ATen schema: ") << name;
     }
-    boundary = boundary || *it->second;
+    boundary = boundary || (*it->second && !isValueDtypeConversion(op));
   } else if (name.starts_with("torch.aten.")) {
     if (!op.getName().isRegistered()) {
       return op.emitError("unknown ATen operation: ") << name;
     }
-    boundary = boundary || !op.hasTrait<Torch::OpTrait::HasValueSemantics>();
+    boundary = boundary || (!op.hasTrait<Torch::OpTrait::HasValueSemantics>() &&
+                            !isValueDtypeConversion(op));
   }
   if (!boundary && !name.starts_with("torch.aten.") &&
       !name.starts_with("torch.constant.") &&
@@ -161,18 +197,113 @@ FailureOr<bool> isDriverBoundary(
   return boundary;
 }
 
+/// Recognize supported views with an importer-provided contiguous-layout proof.
+/// A view changes a tensor's shape or selected region while potentially sharing
+/// its input's storage. `kashi.dense_view` records that the FX graph importer
+/// checked both input and output as contiguous: for a [2,3] tensor, for
+/// example, adjacent columns are one element apart and adjacent rows are three
+/// apart. An arbitrary-stride tensor can instead have gaps or a different axis
+/// order. Torch tensor types alone do not retain this information. The marker
+/// proves layout, not safe alias use.
+bool isDenseView(Operation &op) {
+  return isa<Torch::AtenViewOp, Torch::AtenReshapeOp, Torch::AtenSelectIntOp,
+             Torch::AtenUnsqueezeOp>(op) &&
+         op.hasAttrOfType<UnitAttr>("kashi.dense_view") &&
+         isa<Torch::ValueTensorType>(op.getOperand(0).getType()) &&
+         isa<Torch::ValueTensorType>(op.getResult(0).getType());
+}
+
+/// Require every view parameter after the tensor input to be a known constant.
+/// These operands describe shapes, axes, or indices. A contiguous-layout marker
+/// does not make a runtime shape list or index constant, and IREE's view
+/// lowering here needs those parameters during compilation. Constant shape
+/// lists are recognized through `plan.constants`, along with their constant
+/// elements.
+bool hasConstantViewParameters(Operation &op, const PartitionPlan &plan) {
+  return llvm::all_of(op.getOperands().drop_front(), [&](Value operand) {
+    return plan.constants.contains(operand.getDefiningOp());
+  });
+}
+
+// Before (abridged driver IR, treating every view as a boundary):
+//   %x = func.call @segment_0(%input)          // neg, shape [T,8]
+//   %v = torch.aten.view %x, %shape {kashi.dense_view}
+//   %out = func.call @segment_1(%v)            // relu, shape [T,2,4]
+//
+// After (driver):
+//   %out = func.call @segment_0(%input)
+// After (outlined @segment_0 body):
+//   %x = torch.aten.neg %input
+//   %v = torch.aten.view %x, %shape {kashi.dense_view}
+//   %out = torch.aten.relu %v
+//   return %out
+//
+/// Remove a view boundary only when ALL its users are safe within one run.
+/// `body` is the original block and `plan` contains its tentative boundaries
+/// and constants. Update those boundaries in place; do not rewrite the view
+/// itself. A layout proof alone is insufficient: a returned view, a mutating
+/// user, or even one reader beyond another boundary keeps the view in the
+/// driver so shared storage and later writes remain observable.
+void keepInternalViews(Block &body, PartitionPlan &plan) {
+  llvm::DenseSet<Operation *> readers;
+  // Track accepted readers later in the current run while walking backwards;
+  // the set never spans a retained boundary. This classifies a view's consumers
+  // first, including chains of views and multiple independent readers.
+  // Reset at every retained boundary: in `view(base); mutate(base);
+  // read(view)`, the read must see the mutation. Carrying readers across that
+  // cut could admit the earlier view into a different segment and lose the
+  // shared-storage link.
+  for (Operation &op : llvm::reverse(body.without_terminator())) {
+    if (plan.boundaries.contains(&op)) {
+      if (!isDenseView(op) || !hasConstantViewParameters(op, plan) ||
+          op.getResult(0).use_empty() ||
+          !llvm::all_of(op.getResult(0).getUsers(), [&](Operation *user) {
+            return readers.contains(user);
+          })) {
+        readers.clear();
+        continue;
+      }
+      plan.boundaries.erase(&op);
+      readers.insert(&op);
+    } else if (op.hasTrait<Torch::OpTrait::HasValueSemantics>()) {
+      readers.insert(&op);
+    }
+  }
+}
+
 /// Resolve values in order; a missing mapping is a partition construction bug.
 SmallVector<Value> mapped(ValueRange values, const IRMapping &mapping) {
   return llvm::map_to_vector(
       values, [&](Value value) { return mapping.lookup(value); });
 }
 
-/// Classify source operations in block order without changing the source.
+// Before (abridged driver IR, treating `to.dtype` as a potential alias):
+//   %x = func.call @segment_0(%input)          // neg, f32 elements
+//   %int = torch.aten.to.dtype %x, %si32, %false, %false, %none
+//   %out = func.call @segment_1(%int)          // relu, si32 elements
+//
+// After (driver):
+//   %out = func.call @segment_0(%input)
+// After (outlined @segment_0 body; constant definitions abbreviated):
+//   %x = torch.aten.neg %input
+//   %int = torch.aten.to.dtype %x, %si32, %false, %false, %none
+//   %out = torch.aten.relu %int
+//   return %out
+//
+// The boundary can disappear for an actual dtype change since the output
+// cannot alias the input. Unlike the view exception, this does not need all
+// result readers to be local: its fresh storage may safely leave the segment.
+//
+/// Plan runs without changing `body`, rejecting unsupported source operations.
+/// Populate `plan` with constants and tentative driver boundaries first, then
+/// reconsider internal dense views once all constants and consumers are known.
+/// Only afterwards assign operations to segments: assigning them earlier would
+/// leave obsolete cuts where a safe view boundary has just been removed.
 LogicalResult classifySourceOps(
     Block &body, PartitionPlan &plan,
     const std::function<std::optional<bool>(std::string_view)> &schema) {
   llvm::StringMap<std::optional<bool>> schemaCache;
-  plan.segments.emplace_back();
+  bool hasDenseView = false;
   for (Operation &op : body.without_terminator()) {
     StringRef name = op.getName().getStringRef();
     if (op.getNumRegions()) {
@@ -189,7 +320,7 @@ LogicalResult classifySourceOps(
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
     if (*boundary) {
       plan.boundaries.insert(&op);
-      plan.segments.emplace_back();
+      hasDenseView |= isDenseView(op);
       continue;
     }
 
@@ -201,8 +332,6 @@ LogicalResult classifySourceOps(
           return plan.constants.contains(value.getDefiningOp());
         });
     if (!constant && !constantList) {
-      plan.membership.try_emplace(&op, plan.segments.size() - 1);
-      plan.segments.back().ops.push_back(&op);
       continue;
     }
 
@@ -220,6 +349,18 @@ LogicalResult classifySourceOps(
       }
     }
     plan.constants.insert(&op);
+  }
+  if (hasDenseView) {
+    keepInternalViews(body, plan);
+  }
+  plan.segments.emplace_back();
+  for (Operation &op : body.without_terminator()) {
+    if (plan.boundaries.contains(&op)) {
+      plan.segments.emplace_back();
+    } else if (!plan.constants.contains(&op)) {
+      plan.membership.try_emplace(&op, plan.segments.size() - 1);
+      plan.segments.back().ops.push_back(&op);
+    }
   }
   return success();
 }
@@ -412,6 +553,9 @@ void buildDriver(ModuleOp driver, const PartitionPlan &plan, func::FuncOp main,
   OpBuilder builder = OpBuilder::atBlockEnd(driver.getBody());
   auto driverMain = func::FuncOp::create(builder, main.getLoc(), "main",
                                          main.getFunctionType());
+  if (auto elided = main->getAttr("kashi.fx_elided")) {
+    driverMain->setAttr("kashi.fx_elided", elided);
+  }
   Block &entry = *driverMain.addEntryBlock();
   builder.setInsertionPointToEnd(&entry);
   IRMapping mapping;

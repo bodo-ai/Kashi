@@ -108,6 +108,11 @@ embedded native compiler. C++ outlines IREE segments. Kashi replaces those
 regions in a copy of the FX graph, leaving custom operations, views and
 mutations in PyTorch. The resulting graph executes on CPU, CUDA, or ROCm.
 
+Dense `view`, `reshape`, `select`, and `unsqueeze` operations with constant
+parameters can stay in a segment when their results are only read inside it.
+Views that escape to the caller, feed a mutation, or cross a segment boundary
+still run in PyTorch to preserve aliases.
+
 The execution mode follows the target device. If set, `KASHI_IREE_EXECUTION`
 must match the selected mode.
 CPU graphs use LLVM CPU code for the host and require a system linker.
@@ -244,8 +249,11 @@ pixi run --locked python -m pytest -v -m cuda python/tests/test_qwen3_integratio
 The test exercises direct CUDA launches using the same seeded, offline,
 one-layer dummy Qwen3 model and prompts as the uncompiled reference. It checks
 that IREE-generated kernels launch during each compiled graph call, including
-request prefill and decode. The assertions compare generated token IDs exactly
-and selected-token log-probabilities with `rtol=1e-4`, `atol=1e-5`. Pytest reports
+request prefill and decode. Generation uses identical fixed token prefixes, and
+assertions compare finite, full-vocabulary log-probabilities before sampling
+with `rtol=1e-4`, `atol=1e-5`. They do not require identical autoregressive token
+choices, which can diverge after small numerical differences. Decomposition-on
+cases also require supported model operations to be rewritten. Pytest reports
 pass or failure; it does not print the compared values. The vLLM tests run in
 the pytest process and share one session-selected GPU within
 `CUDA_VISIBLE_DEVICES`; vLLM receives its visible ordinal via `device_ids`.
@@ -347,19 +355,25 @@ It also has options for configuring batch size, input lengths, output lengths, a
 For example, to run the legacy vLLM model with the Inductor backend on a B200 GPU (CUDA Graphs ON), use:
 
 ``` shell
-python scripts/profile_qwen38.py --platform B200
+python scripts/profile_qwen38.py --platform H200
 ```
 
 To run vLLM in eager mode with the latest model definition (CUDA Graphs ON), use:
 
 ``` shell
-python scripts/profile_qwen38.py --platform B200 --use-eager-vllm
+python scripts/profile_qwen38.py --platform H200 --use-eager-vllm
 ```
 
 To run Kashi's IREE CUDA backend (CUDA Graphs ON), use:
 
 ``` shell
-IREE_CUDA_TARGET=sm_89 python scripts/profile_qwen38.py --platform B200 --use-kashi
+IREE_CUDA_TARGET=sm_89 python scripts/profile_qwen38.py --platform H200 --use-kashi
+```
+
+To run Kashi's IREE backend with custom operator decomposition (Kashi decomposes some vLLM custom ops, such as mrope, during FX import), use:
+
+``` shell
+IREE_CUDA_TARGET=sm_89 python scripts/profile_qwen38.py --platform H200 --use-kashi --decompose-custom-ops
 ```
 
 Setting `IREE_CUDA_TARGET` is required on Hopper or newer since IREE does not support those architectures yet.

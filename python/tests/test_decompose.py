@@ -5,7 +5,8 @@ Graphs are plain Python functions traced with ``make_fx`` on fake tensors.
 
 import pytest
 import torch
-import vllm._custom_ops  # noqa # registers torch.ops._C
+import vllm._custom_ops  # registers torch.ops._C
+import vllm.model_executor.layers.rotary_embedding.mrope  # noqa: F401
 from gpu_test_utils import cuda_codegen_only, cuda_gpu_required
 from kashi.decompose import DECOMPOSED_FROM_KEY, decompose_custom_ops
 from kashi.importer import _normalize, import_fx
@@ -157,6 +158,69 @@ def test_rotary_embedding_neox():
 
     torch.testing.assert_close(q_out, _ref_rope(pos, q, cache))
     torch.testing.assert_close(k_out, _ref_rope(pos, k, cache))
+
+
+@pytest.mark.parametrize("is_neox", [True, False], ids=["neox", "gptj"])
+@pytest.mark.parametrize(
+    "interleaved, axes",
+    [(True, [0, 1, 2, 0]), (False, [0, 0, 1, 2])],
+    ids=["interleaved", "sectioned"],
+)
+@pytest.mark.parametrize("head_size", [8, 11], ids=["full-head", "partial-head"])
+def test_mrope_rotates_heads_with_distinct_axis_positions(
+    is_neox, interleaved, axes, head_size
+):
+    """Use each pair's selected position axis and preserve unrotated components.
+
+    Each input row is one token; query has two independent vector groups
+    (heads), while key has one. The three position rows deliberately disagree,
+    so choosing the wrong time/height/width coordinate changes the answer.
+    NeoX pairs opposite halves of the rotated prefix; GPT-J pairs neighbors.
+    The odd partial-head case also detects invalid reads past the rotated part.
+    """
+    from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
+
+    rotary_dim = 8
+
+    def program(positions, q, k, cache):
+        q, k = q * 2, k * 2
+        before = q + 1
+        torch.ops.vllm.mrope(
+            positions, q, k, cache, head_size, rotary_dim, 2, 1, 1, interleaved, is_neox
+        )
+        return before, q, k
+
+    rng = torch.Generator().manual_seed(7)
+    positions = torch.tensor([[0, 3, 1], [1, 5, 6], [4, 7, 2]])
+    q = torch.randn(3, 2 * head_size, generator=rng, dtype=torch.bfloat16)
+    k = torch.randn(3, head_size, generator=rng, dtype=torch.bfloat16)
+    cache = torch.randn(8, rotary_dim, generator=rng, dtype=torch.bfloat16)
+    if head_size > rotary_dim:
+        q[0, rotary_dim] = -0.0
+        k[1, -1] = torch.nan
+    gm = _decompose(program, positions[:, :2], q[:2], k[:2], cache)
+
+    # Execute three tokens after tracing two, so no reshape can accidentally
+    # bake in the trace's token count. Distinct axes and per-pair factors also
+    # detect choosing the right position coordinate for the wrong channel pair.
+    before, actual_q, actual_k = gm(positions, q, k, cache)
+    freq = torch.arange(rotary_dim // 2)
+    rows = positions[axes].T
+    cos = cache[rows, freq]
+    sin = cache[rows, freq + rotary_dim // 2]
+    torch.testing.assert_close(before, q * 2 + 1, atol=0, rtol=0)
+    for actual, source in ((actual_q, q), (actual_k, k)):
+        heads = (source * 2).view(3, -1, head_size)
+        got = actual.view_as(heads)
+        expected = ApplyRotaryEmb.forward_static(
+            heads[..., :rotary_dim], cos, sin, is_neox
+        )
+        torch.testing.assert_close(got[..., :rotary_dim], expected, atol=0, rtol=0)
+        # Compare bits so even the sign of a tail zero and a NaN are preserved.
+        assert torch.equal(
+            got[..., rotary_dim:].view(torch.int16),
+            heads[..., rotary_dim:].view(torch.int16),
+        )
 
 
 def test_rotary_views_keep_token_dim_symbolic():
@@ -330,6 +394,121 @@ def test_partitioned_artifact_keeps_tags(tmp_path):
 
     partitioned = (result.artifact_dir / "partitioned.mlir").read_text()
     assert "kashi.decomposed:_C.rms_norm#0" in partitioned
+
+
+def _mrope(positions, q, k, cache):
+    """Rotate only half of each head, with different axes sharing the cache."""
+    q, k = q.clone(), k.clone()
+    torch.ops.vllm.mrope(positions, q, k, cache, HEAD, 8, 2, 1, 1, True, True)
+    return q, k
+
+
+def _ref_mrope(positions, q, k, cache):
+    """Independent partial-head NeoX reference for sections [2, 1, 1]."""
+    # Four frequency pairs use time, height, width, time respectively. Query
+    # and key share these factors even though their numbers of heads differ.
+    rows = positions[[0, 1, 2, 0]].T
+    columns = torch.arange(4, device=positions.device)
+    cos = cache[rows, columns].unsqueeze(-2)
+    sin = cache[rows, columns + 4].unsqueeze(-2)
+    outputs = []
+    for value in (q, k):
+        heads = value.view(value.shape[0], -1, HEAD)
+        first, second = heads[..., :8].chunk(2, -1)
+        rotated = torch.cat(
+            (first * cos - second * sin, second * cos + first * sin, heads[..., 8:]),
+            -1,
+        )
+        outputs.append(rotated.view_as(value))
+    return tuple(outputs)
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "native",
+        pytest.param("cuda", marks=pytest.mark.cuda),
+        pytest.param("hip", marks=pytest.mark.rocm),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(
+    "program",
+    [_rms_norm, _fused_add_rms_norm, _silu_and_mul, _rope, _mrope],
+    ids=["rms_norm", "fused_add_rms_norm", "silu_and_mul", "rotary", "mrope"],
+)
+def test_iree_decomposition_executes_like_reference(tmp_path, backend, dtype, program):
+    """Catch lowering, partition/reassembly and numerical faults, not just FX math.
+
+    GPU cases also compare with vLLM's original kernels. CPU cases use the
+    independent formulas because vLLM's custom kernels cannot execute there.
+    Both batch sizes compile independently: decode's size-one dimensions can
+    take different layout and broadcast paths from a multi-token prefill.
+    """
+    from kashi.iree_backend import compile_iree_fx
+    from kashi.iree_reassembly import IreeKernel
+
+    if backend != "native":
+        matching_build = torch.version.hip if backend == "hip" else torch.version.cuda
+        if not matching_build or not torch.cuda.is_available():
+            pytest.skip(f"{backend} PyTorch and a GPU required")
+    device = "cpu" if backend == "native" else "cuda"
+    # BF16 kernels can differ by rounding at fused intermediate operations;
+    # retain tight FP32 checks and bound BF16 error without changing the model
+    # integration tests' existing generation-parity tolerances.
+    tolerance = (
+        {"rtol": 2e-2, "atol": 2e-2}
+        if dtype == torch.bfloat16
+        else {"rtol": 1e-4, "atol": 1e-5}
+    )
+    for tokens in (5, 1):
+        x = torch.linspace(-2, 2, tokens * 2 * HEAD, dtype=dtype, device=device).view(
+            tokens, 2 * HEAD
+        )
+        weight = torch.linspace(0.5, 1.5, 2 * HEAD, dtype=dtype, device=device)
+        if program is _rms_norm:
+            inputs = (x, weight)
+            expected = _ref_rms(*inputs)
+        elif program is _fused_add_rms_norm:
+            residual = x.flip(-1) * 0.25
+            inputs = (x, residual, weight)
+            summed = x + residual
+            expected = (_ref_rms(summed, weight), summed)
+        elif program is _silu_and_mul:
+            inputs = (x,)
+            expected = _ref_silu_and_mul(x)
+        else:
+            positions = torch.tensor([0, 3, 1, 9, 4], device=device)[:tokens]
+            key = x[:, :HEAD].contiguous()
+            cache_width = 8 if program is _mrope else HEAD
+            cache = torch.linspace(
+                -1, 1, 10 * cache_width, dtype=dtype, device=device
+            ).view(10, cache_width)
+            if program is _mrope:
+                positions = torch.stack(
+                    (positions, (positions + 1) % 10, (positions + 3) % 10)
+                )
+                inputs = (positions, x, key, cache)
+                expected = _ref_mrope(*inputs)
+            else:
+                inputs = (positions, x, key, cache)
+                expected = (
+                    _ref_rope(positions, x, cache),
+                    _ref_rope(positions, key, cache),
+                )
+
+        compilation = compile_iree_fx(
+            _trace(program, *inputs), output_dir=tmp_path, decompose_custom_ops=True
+        )
+        assert compilation.execution_mode == backend
+        assert any(
+            isinstance(node.target, IreeKernel)
+            for node in compilation.graph.graph.nodes
+        )
+        actual = compilation.graph(*inputs)
+        torch.testing.assert_close(actual, expected, **tolerance)
+        if backend != "native":
+            torch.testing.assert_close(actual, program(*inputs), **tolerance)
 
 
 # --- Parity with vLLM's real kernels (CUDA only). -----------------------------
