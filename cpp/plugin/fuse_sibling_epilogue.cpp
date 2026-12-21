@@ -5,6 +5,7 @@
 
 #include "iree/compiler/Dialect/Flow/IR/FlowOps.h"
 #include "iree/compiler/Dialect/TensorExt/IR/TensorExtOps.h"
+#include "iree/compiler/DispatchCreation/FusionUtils.h"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -24,11 +25,6 @@ using iree_compiler::IREE::Flow::DispatchRegionOp;
 using iree_compiler::IREE::Flow::DispatchWorkgroupsOp;
 using iree_compiler::IREE::TensorExt::ComputeBarrierEndOp;
 using linalg::GenericOp;
-
-/// The maximum number of operands/bindings allowed in a dispatch region.
-/// Copied from kIreeMaxOperandCount:
-/// https://github.com/iree-org/iree/blob/fa45ae416ca5d7d333ea965b14a063324845db89/compiler/src/iree/compiler/DispatchCreation/FusionUtils.h#L25
-constexpr size_t kMaxDispatchOperands = 16;
 
 bool isAllParallel(GenericOp op) {
   return op.getNumParallelLoops() == op.getNumLoops();
@@ -173,7 +169,9 @@ bool fitsDispatchOperandLimit(GenericOp root, Operation *tail,
       });
     });
   }
-  return inputs.size() + results <= kMaxDispatchOperands;
+  return inputs.size() + results <=
+         static_cast<size_t>(
+             iree_compiler::DispatchCreation::kIreeMaxOperandCount);
 }
 
 /// Merge a sibling into the tail of a consumer chain, creating a
