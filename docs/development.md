@@ -365,6 +365,12 @@ Use the manually dispatched Linux workflow when the toolchain is unavailable loc
 prompts in offline mode. It has options for running vLLM (with `torch.compile`) using Inductor or one of Kashi's backends.
 It also has options for configuring batch size, input lengths, output lengths, and CUDA Graphs.
 
+Python stack collection is disabled by default for timing comparisons. Operator
+and GPU activity are still recorded. To collect stacks for diagnosis, add
+`--with-stack`; the script warns because stack collection can dominate host time
+in long generated FX functions. Do not compare those diagnostic timings with
+stack-disabled timings.
+
 For example, to run the legacy vLLM model with the Inductor backend on a B200 GPU (CUDA Graphs ON), use:
 
 ``` shell

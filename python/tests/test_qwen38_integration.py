@@ -1,5 +1,7 @@
 """Exercise one full-width Qwen3.8-27B GDN and full-attention layer end to end."""
 
+import json
+import re
 import sys
 from pathlib import Path
 
@@ -261,6 +263,62 @@ def _assert_silu_decomposition(compilation, *, decompose):
             )
 
 
+def _assert_qk_fusions(compilation, source_graph, report_dir):
+    """Fuse both Q/K paths despite the real model's opaque weight consumers."""
+    from vllm.scalar_type import scalar_types
+
+    driver = (compilation.artifact_dir / "driver.mlir").read_text()
+    opaque_names = set(re.findall(r'torch\.operator "([^"]+)"', driver))
+    assert any("gdn_attention_core" in name for name in opaque_names), (
+        "the compiled driver must retain the model's opaque GDN call"
+    )
+    fp8_consumers = set()
+    for node in source_graph.graph.nodes:
+        if node.op != "call_function":
+            continue
+        target = node.target
+        if isinstance(target, torch._ops.OpOverloadPacket):
+            target = target.default
+        if not isinstance(target, torch._ops.OpOverload):
+            continue
+        fp8_parameter = any(
+            input_node.op == "placeholder"
+            and isinstance(
+                value := input_node.meta.get(
+                    "val", input_node.meta.get("example_value")
+                ),
+                torch.Tensor,
+            )
+            and value.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+            for input_node in node.all_input_nodes
+        )
+        packed_fp8 = (
+            "marlin_gemm" in str(node.target)
+            and node.kwargs.get("b_q_type_id") == scalar_types.float8_e4m3fn.id
+        )
+        if fp8_parameter or packed_fp8:
+            schema = target._schema
+            name = "torch." + schema.name.replace("::", ".")
+            if schema.overload_name:
+                name += "." + schema.overload_name
+            fp8_consumers.add(name)
+    assert fp8_consumers & opaque_names, (
+        "an actual FP8 parameter consumer must remain opaque in the driver"
+    )
+
+    counts = json.loads(
+        (compilation.artifact_dir / "optimization-counts.json").read_text()
+    )
+    # The reduced model has one full-attention layer, with separate Q/K paths.
+    for name in ("kashi-sink-rotary-normalization", "kashi-fuse-whole-head-rope"):
+        assert counts[name] == 2, f"expected both Q/K paths to apply {name}: {counts}"
+    (report,) = report_dir.glob("kashi-optimization-report-*.md")
+    text = report.read_text()
+    assert f"Artifacts: `{compilation.artifact_dir.resolve()}`" in text
+    for name in ("kashi-sink-rotary-normalization", "kashi-fuse-whole-head-rope"):
+        assert f"| {name} | 2 |" in text
+
+
 def _compare(
     model_dir,
     compilation_config,
@@ -337,6 +395,10 @@ def test_qwen38_fp8_gpu_matches_uncompiled(
     if mode != "fx":
         from kashi.iree_backend import compile_iree_fx
 
+        # Reports are persistent cwd artifacts, unlike the compilation workspace.
+        monkeypatch.chdir(tmp_path)
+        if decompose:
+            monkeypatch.setenv("KASHI_OPTIMIZATION_REPORT", "1")
         monkeypatch.setenv("KASHI_IREE_EXECUTION", mode)
         if mode == "hip":
             from kashi import iree_hip as launcher
@@ -365,6 +427,8 @@ def test_qwen38_fp8_gpu_matches_uncompiled(
             assert result.hsaco_files if mode == "hip" else result.ptx_files
             assert result.vmfb_path is not None and result.vmfb_path.is_file()
             _assert_silu_decomposition(result, decompose=decompose)
+            if decompose:
+                _assert_qk_fusions(result, gm, tmp_path)
 
             def run(*args):
                 before = len(executions)

@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 
+import packed_effects_test_utils  # noqa: F401 -- process-wide test operator registration
 import pytest
 import torch
 from gpu_test_utils import skip_iree_gpu_on_macos
@@ -300,6 +301,8 @@ def _check_packed_rms_norm_and_rope(
     normalized intermediate; head-dim queries normalized heads directly and
     clean preserves the current decomposition case. CPU executes prefill and
     decode and bounds numerical error; CUDA/ROCm cases only cross-compile.
+    Live opaque weight reads and a zero-result writer of a fresh buffer must
+    not make unrelated packed inputs or normalization weights look mutable.
     """
     import vllm.model_executor.layers.rotary_embedding.mrope  # noqa: F401
     from kashi.importer import import_fx
@@ -331,7 +334,7 @@ def _check_packed_rms_norm_and_rope(
             # directly to a graph with a different placeholder ordering.
             result = compilation.graph(*args)
             executions.append(result)
-            return result[:4]
+            return result[:5]
 
         return execute
 
@@ -343,6 +346,11 @@ def _check_packed_rms_norm_and_rope(
         return (wide * inverse * (weight.to(torch.float32) + 1.0)).to(torch.bfloat16)
 
     def attention_inputs(packed, qw, kw, positions, cache):
+        weight = torch.ops.kashi_packed_effects.read_weights(qw, kw)
+        opaque_out = torch.empty_like(weight)
+        # Only opaque_out is written; packed and both original weights remain
+        # read-only even though all of them participate in opaque calls.
+        torch.ops.kashi_packed_effects.write(packed, weight, opaque_out)
         q_gate, k, v = packed.split([2 * q_width, k_width, k_width], dim=-1)
         q, gate = q_gate.view(-1, q_heads, 2 * head_size).chunk(2, dim=-1)
         q = norm(q.reshape(-1, q_width).view(-1, q_heads, head_size), qw).view(
@@ -357,7 +365,7 @@ def _check_packed_rms_norm_and_rope(
             torch.ops.vllm.mrope(
                 positions, q, k, cache, head_size, rotary_dim, *sections, True, True
             )
-        return q, k, v, gate.reshape(-1, q_width)
+        return q, k, v, gate.reshape(-1, q_width), opaque_out
 
     features = torch.arange(tokens * packed_width, dtype=torch.float32).reshape(
         tokens, packed_width
@@ -487,6 +495,14 @@ def _check_packed_rms_norm_and_rope(
         assert result.dtype == torch.bfloat16
     torch.testing.assert_close(actual[:2], expected[:2], rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(actual[2:4], expected[2:4], rtol=0, atol=0)
+    # Returning the written buffer keeps both opaque calls live and verifies
+    # genuine CPU mutation, independently of the packed Q/K reference.
+    opaque_expected = (
+        inputs[1].float()
+        + 2.0 * inputs[2].float()
+        + inputs[0].float().sum(0)[:head_size]
+    )
+    torch.testing.assert_close(actual[4], opaque_expected, rtol=0, atol=0)
     if kind == "partial-mrope":
         for result, heads, original in zip(actual[:2], normalized, raw, strict=True):
             tail = result.view_as(heads)[..., rotary_dim:]
@@ -497,12 +513,12 @@ def _check_packed_rms_norm_and_rope(
                 tail, original[..., rotary_dim:], rtol=2e-2, atol=2e-2
             )
     if metadata == "full-shape":
-        assert tuple(actual[4]) == (tokens, q_width)
-        assert tuple(actual[5]) == (tokens, k_width)
+        assert tuple(actual[5]) == (tokens, q_width)
+        assert tuple(actual[6]) == (tokens, k_width)
     elif metadata == "constant-dim":
-        assert actual[4:] == (q_width, k_width)
+        assert actual[5:] == (q_width, k_width)
     elif metadata == "head-dim":
-        assert actual[4:] == (tokens, tokens)
+        assert actual[5:] == (tokens, tokens)
 
 
 def test_partition_preserves_resource_payload_and_source_location(tmp_path):

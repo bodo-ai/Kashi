@@ -382,7 +382,7 @@ def _attention_lines(text):
 
 
 def _ssa_operands(line):
-    return re.search(r"\((.*?)\)\s*:", line).group(1).split(", ")
+    return re.search(r"\((.*?)\)", line).group(1).split(", ")
 
 
 def _result(line):

@@ -225,8 +225,8 @@ struct NormConstants {
 /// Emit one channel's normalization and optional position-dependent rotation.
 /// args supplies raw value, weight, shared row sum, sign selector, partner
 /// index, factor index, and optionally the active-channel mask, in that order.
-/// The inactive tail must still be normalized but must not read a partner or
-/// factor: those indices need not be valid outside the original rotary part.
+/// The inactive tail stays normalized. Substitute valid channel indices before
+/// speculative reads so a masked, out-of-range index never reaches memory.
 Value emitLane(OpBuilder &b, Location loc, const Normalization &norm,
                const Rotary &rope, ValueRange args,
                const NormConstants &constants) {
@@ -251,9 +251,28 @@ Value emitLane(OpBuilder &b, Location loc, const Normalization &norm,
     coordinates.push_back(linalg::IndexOp::create(b, loc, axis));
   }
   auto bf16 = b.getBF16Type();
+  // Keep channel control flow out of the generic so GPU codegen can vectorize.
+  // Nonempty factor rows allow harmless reads at zero for inactive channels;
+  // leading coordinates still obey the original pointwise indexing contract.
+  bool speculate =
+      !rope.active ||
+      (cast<RankedTensorType>(rope.cos.source.getType()).getShape().back() >
+           0 &&
+       cast<RankedTensorType>(rope.sin.source.getType()).getShape().back() > 0);
   auto rotate = [&]() {
-    Value p = arith::IndexCastOp::create(b, loc, b.getIndexType(), args[4]);
-    Value freq = arith::IndexCastOp::create(b, loc, b.getIndexType(), args[5]);
+    Value partner = args[4];
+    Value factor = args[5];
+    if (rope.active && speculate) {
+      auto safeIndex = [&](Value index) -> Value {
+        Value zero =
+            arith::ConstantOp::create(b, loc, b.getZeroAttr(index.getType()));
+        return arith::SelectOp::create(b, loc, args[6], index, zero);
+      };
+      partner = safeIndex(partner);
+      factor = safeIndex(factor);
+    }
+    Value p = arith::IndexCastOp::create(b, loc, b.getIndexType(), partner);
+    Value freq = arith::IndexCastOp::create(b, loc, b.getIndexType(), factor);
     coordinates.push_back(p);
     Value px = tensor::ExtractOp::create(b, loc, norm.raw, coordinates);
     Value pw = tensor::ExtractOp::create(b, loc, norm.weight, ValueRange{p});
@@ -283,9 +302,15 @@ Value emitLane(OpBuilder &b, Location loc, const Normalization &norm,
         arith::AddFOp::create(b, loc, roundBf16(b, loc, product), signedCross);
     return arith::TruncFOp::create(b, loc, bf16, rotated).getResult();
   };
-  if (!rope.active) {
-    return rotate();
+  if (speculate) {
+    Value rotated = rotate();
+    if (!rope.active) {
+      return rotated;
+    }
+    Value tail = arith::TruncFOp::create(b, loc, bf16, direct);
+    return arith::SelectOp::create(b, loc, args[6], rotated, tail);
   }
+  // Empty or dynamically sized factor rows cannot justify speculative reads.
   auto select = scf::IfOp::create(b, loc, TypeRange{bf16}, args[6], true);
   OpBuilder::InsertionGuard guard(b);
   b.setInsertionPointToStart(select.thenBlock());
@@ -378,30 +403,31 @@ Value emitLane(OpBuilder &b, Location loc, const Normalization &norm,
 //     ^bb0(%x: bf16, %w: f32, %s: f32, %first_lane: i1,
 //          %pi: i64, %fi: i64, %active_lane: i1, %dst: bf16):
 //       ... // Normalize current x using rsqrt(s / 128.0 + epsilon) and w.
-//       %lane = scf.if %active_lane -> (bf16) {
-//         %t = linalg.index 0 : index
-//         %h = linalg.index 1 : index
-//         %p = arith.index_cast %pi : i64 to index
-//         %f = arith.index_cast %fi : i64 to index
-//         %px = tensor.extract %raw[%t, %h, %p] : tensor<?x?x128xbf16>
-//         %pw = tensor.extract %gain[%p] : tensor<128xf32>
-//         %cos_lane = tensor.extract %cos[%t, %f] : tensor<?x?xf32>
-//         %sin_lane = tensor.extract %sin[%t, %f] : tensor<?x?xf32>
-//         ... // Normalize px with the SAME row sum, then rotate both lanes.
-//         scf.yield %rotated : bf16
-//       } else {
-//         scf.yield %normalized_current : bf16
-//       }
+//       %safe_pi = arith.select %active_lane, %pi, %zero : i64
+//       %safe_fi = arith.select %active_lane, %fi, %zero : i64
+//       %t = linalg.index 0 : index
+//       %h = linalg.index 1 : index
+//       %p = arith.index_cast %safe_pi : i64 to index
+//       %f = arith.index_cast %safe_fi : i64 to index
+//       %px = tensor.extract %raw[%t, %h, %p] : tensor<?x?x128xbf16>
+//       %pw = tensor.extract %gain[%p] : tensor<128xf32>
+//       %cos_lane = tensor.extract %cos[%t, %f] : tensor<?x32xf32>
+//       %sin_lane = tensor.extract %sin[%t, %f] : tensor<?x32xf32>
+//       ... // Normalize px with the SAME row sum, then rotate both lanes.
+//       %lane = arith.select %active_lane, %rotated, %normalized_current
 //       linalg.yield %lane : bf16
 //   } -> tensor<?x?x128xbf16>
 //
-// The tail remains normalized, not copied from raw, and it performs no partner
-// or factor-table reads. emitLane preserves the original BF16 rounding points
-// in normalization and rotary products; roundBf16 uses explicit integer RNE
-// arithmetic so later scalar promotion cannot erase those rounding boundaries.
-// Compact factor tables may also have shape [T,1,F]; their broadcast head axis
-// is indexed at zero. Raw heads may already be FP32 after a driver-side copy.
-// Obsolete full-head intermediates are erased only if they have no other users.
+// The tail remains normalized, not copied from raw. For nonempty factor rows,
+// inactive lanes use valid substitute indices and select the normalized tail,
+// keeping the epilogue branch-free for GPU distribution and vectorization.
+// Empty or dynamic factor rows retain conditional reads. emitLane preserves
+// BF16 rounding in normalization and rotary products; roundBf16 uses integer
+// RNE arithmetic so later scalar promotion cannot erase those rounding
+// boundaries. Compact factor tables may also have shape [T,1,F]; their
+// broadcast head axis is indexed at zero. Raw heads may already be FP32 after a
+// driver-side copy. Obsolete full-head intermediates are erased only if they
+// have no other users.
 Value buildEpilogue(linalg::GenericOp root, const Normalization &norm,
                     const Rotary &rope, const HeadMaps &maps) {
   OpBuilder b(root);
