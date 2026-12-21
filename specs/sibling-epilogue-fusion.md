@@ -4,7 +4,7 @@
 
 ## Intent
 
-Let IREE compile a reduction and an elementwise sibling that reads the reduction's input as one dispatch. The pass merges the sibling into the last op after the reduction, which then has more than one output. IREE's existing fusion rules then put the whole chain in one dispatch. Arithmetic and rounding are unchanged.
+Let IREE compile a reduction-like (reduction or matmul) and an elementwise sibling that reads the reduction's input as one dispatch. The pass merges the sibling into the last op after the reduction-like op, which then has more than one output. IREE's existing fusion rules then put the whole chain in one dispatch. Arithmetic and rounding are unchanged.
 
 The motivating case is the residual add + RMSNorm from vLLM's `_C::fused_add_rms_norm`. It currently compiles to two dispatches:
 

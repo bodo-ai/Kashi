@@ -1,3 +1,6 @@
+/// Merge siblings of reductions or matmuls into their epilogue to enable
+/// dispatch fusion.
+
 #include "fuse_sibling_epilogue.h"
 
 #include "iree/compiler/Dialect/Flow/IR/FlowOps.h"
@@ -22,12 +25,18 @@ using iree_compiler::IREE::Flow::DispatchWorkgroupsOp;
 using iree_compiler::IREE::TensorExt::ComputeBarrierEndOp;
 using linalg::GenericOp;
 
+/// The maximum number of operands/bindings allowed in a dispatch region.
+/// Copied from kIreeMaxOperandCount:
+/// https://github.com/iree-org/iree/blob/fa45ae416ca5d7d333ea965b14a063324845db89/compiler/src/iree/compiler/DispatchCreation/FusionUtils.h#L25
 constexpr size_t kMaxDispatchOperands = 16;
 
 bool isAllParallel(GenericOp op) {
   return op.getNumParallelLoops() == op.getNumLoops();
 }
 
+/// Return the last elementwise op in root's single-use consumer chain.
+/// The chain must stay within the same block and the tail must not have
+/// any Linalg consumers. Return an empty GenericOp if no such tail exists.
 GenericOp findTail(GenericOp root) {
   GenericOp tail = root;
   while (tail->getNumResults() == 1 && tail->hasOneUse()) {
@@ -37,6 +46,8 @@ GenericOp findTail(GenericOp root) {
     }
     tail = next;
   }
+  // Avoid merging into an intermediate epilogue that feeds another
+  // Linalg op, such as the second reduction in LayerNorm.
   if (tail == root ||
       llvm::any_of(tail->getUsers(), llvm::IsaPred<linalg::LinalgOp>)) {
     return {};
@@ -44,6 +55,10 @@ GenericOp findTail(GenericOp root) {
   return tail;
 }
 
+/// Walk backwards from tail through its producer chain to identify values
+/// whose shapes match tail's iteration space. Follow only identity indexing
+/// maps to guarantee shape equivalence, even when dimensions are dynamic.
+/// These values are used to identify siblings that can be merged into tail.
 llvm::DenseSet<Value> findValuesShapedLike(GenericOp tail) {
   llvm::DenseSet<Value> values;
   SmallVector<GenericOp> pending{tail};
@@ -66,6 +81,15 @@ llvm::DenseSet<Value> findValuesShapedLike(GenericOp tail) {
   return values;
 }
 
+/// Identify siblings of root that can be merged into tail.
+///
+/// A sibling must consume a value produced by one of root's upstream
+/// producers, but must not be a producer or consumer of root itself.
+/// The sibling must be an elementwise op with the same iteration space
+/// as tail and must occur before tail in the same block.
+///
+/// All users of the sibling must follow tail, except for compute barrier
+/// markers that can safely be moved after it.
 SmallVector<GenericOp> findSiblings(Operation *root, GenericOp tail) {
   BackwardSliceOptions options;
   options.omitBlockArguments = true;
@@ -77,6 +101,9 @@ SmallVector<GenericOp> findSiblings(Operation *root, GenericOp tail) {
   getForwardSlice(root, &dependents);
 
   llvm::DenseSet<Value> tailShaped = findValuesShapedLike(tail);
+  // Reading the same value through identity indexing maps guarantees that
+  // the sibling and tail have the same iteration space, even when tensor
+  // shapes are dynamic.
   auto readsSharedValue = [&](GenericOp op) {
     return llvm::any_of(op.getDpsInputOperands(), [&](OpOperand *input) {
       return producers.contains(input->get().getDefiningOp()) &&
@@ -86,8 +113,13 @@ SmallVector<GenericOp> findSiblings(Operation *root, GenericOp tail) {
   };
   DominanceInfo dominance;
   auto isAfterTail = [&](Operation *user) {
-    return dominance.properlyDominates(tail, user, false);
+    // enclosingOpOk false disallows uses of the sibling within the body of
+    // tail, since the merged result will not be available until after the tail.
+    return dominance.properlyDominates(tail, user, /* enclosingOpOk */ false);
   };
+  // Compute barrier end ops mark values leaving a computation region.
+  // They do not modify the tensor or have memory effects, so they can be
+  // moved with the sibling as long as all their users follow the tail.
   auto isMovableBarrier = [&](Operation *user) {
     return isa<ComputeBarrierEndOp>(user) &&
            user->getBlock() == tail->getBlock() &&
@@ -109,6 +141,12 @@ SmallVector<GenericOp> findSiblings(Operation *root, GenericOp tail) {
   return siblings;
 }
 
+/// Check whether merging the sibling into the tail would exceed the
+/// dispatch operand limit by estimating the number of inputs and outputs
+/// of the resulting fusion group.
+///
+/// This is an estimate rather than a correctness requirement, since
+/// IREE performs its own operand limit checks during dispatch formation.
 bool fitsDispatchOperandLimit(GenericOp root, Operation *tail,
                               Operation *sibling) {
   llvm::SetVector<Operation *> group;
@@ -138,6 +176,62 @@ bool fitsDispatchOperandLimit(GenericOp root, Operation *tail,
   return inputs.size() + results <= kMaxDispatchOperands;
 }
 
+/// Merge a sibling into the tail of a consumer chain, creating a
+/// multi-result linalg.generic with the combined operands, indexing maps,
+/// and scalar computations of both operations. The merged op returns the
+/// tail's results followed by the sibling's.
+///
+/// For example, consider a residual add followed by normalization, where
+/// both the original residual sum and the normalized result are cast to
+/// bf16.
+///
+/// Before:
+///
+///   #id = affine_map<(d0, d1) -> (d0, d1)>
+///
+///   // %sum: FP32 residual sum.
+///
+///   %resid = linalg.generic {
+///       indexing_maps = [#id, #id],
+///       iterator_types = ["parallel", "parallel"]
+///   } ins(%sum : tensor<?x5120xf32>)
+///     outs(%empty : tensor<?x5120xbf16>) {
+///   ^bb0(%in: f32, %out: bf16):
+///     %r = arith.truncf %in : f32 to bf16
+///     linalg.yield %r : bf16
+///   } -> tensor<?x5120xbf16>
+///
+///   // Reduction and epilogue operations producing %scaled.
+///
+///   %normed = linalg.generic {
+///       indexing_maps = [#id, #id],
+///       iterator_types = ["parallel", "parallel"]
+///   } ins(%scaled : tensor<?x5120xf32>)
+///     outs(%empty : tensor<?x5120xbf16>) {
+///   ^bb0(%in: f32, %out: bf16):
+///     %n = arith.truncf %in : f32 to bf16
+///     linalg.yield %n : bf16
+///   } -> tensor<?x5120xbf16>
+///
+///   return %resid, %normed : tensor<?x5120xbf16>, tensor<?x5120xbf16>
+///
+/// After:
+///
+///   // Residual sum, reduction, and epilogue operations are unchanged.
+///
+///   %merged:2 = linalg.generic {
+///       indexing_maps = [#id, #id, #id, #id],
+///       iterator_types = ["parallel", "parallel"]
+///   } ins(%scaled, %sum : tensor<?x5120xf32>, tensor<?x5120xf32>)
+///     outs(%empty, %empty : tensor<?x5120xbf16>, tensor<?x5120xbf16>) {
+///   ^bb0(%in0: f32, %in1: f32, %out0: bf16, %out1: bf16):
+///     %n = arith.truncf %in0 : f32 to bf16
+///     %r = arith.truncf %in1 : f32 to bf16
+///     linalg.yield %n, %r : bf16, bf16
+///   } -> (tensor<?x5120xbf16>, tensor<?x5120xbf16>)
+///
+///   return %merged#1, %merged#0
+///       : tensor<?x5120xbf16>, tensor<?x5120xbf16>
 GenericOp mergeIntoTail(IRRewriter &rewriter, GenericOp tail,
                         GenericOp sibling) {
   SmallVector<Value> inputs;
@@ -145,6 +239,8 @@ GenericOp mergeIntoTail(IRRewriter &rewriter, GenericOp tail,
   SmallVector<AffineMap> inputMaps;
   SmallVector<AffineMap> initMaps;
   SmallVector<Type> resultTypes;
+  // Linalg requires all input operands to come before destination operands,
+  // so collect them and their indexing maps separately.
   for (GenericOp op : {tail, sibling}) {
     llvm::append_range(inputs, op.getInputs());
     llvm::append_range(inits, op.getOutputs());
@@ -184,10 +280,14 @@ GenericOp mergeIntoTail(IRRewriter &rewriter, GenericOp tail,
   };
 
   rewriter.setInsertionPoint(tail);
+  // Both ops have the same iteration space and only parallel iterators,
+  // so we can reuse the tail's iterator types.
   auto merged = GenericOp::create(
       rewriter, rewriter.getFusedLoc({tail.getLoc(), sibling.getLoc()}),
       resultTypes, inputs, inits, maps, tail.getIteratorTypesArray(),
       buildBody);
+  // Move compute barriers after the merged op to preserve SSA dominance.
+  // The earlier analysis ensures that all barrier users follow the tail.
   for (Operation *user : sibling->getUsers()) {
     if (isa<ComputeBarrierEndOp>(user) &&
         user->getBlock() == merged->getBlock() &&

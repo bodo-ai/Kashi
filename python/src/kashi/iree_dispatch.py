@@ -200,12 +200,6 @@ def _offset_constants(body, binding_args, constant_indices, export):
                 definitions[result] = [source]
                 expressions[result] = source
             continue
-        if count and op == "linalg.generic":
-            refs = re.findall(_SSA, rhs)
-            for index in range(int(count)):
-                definitions[f"{name}#{index}"] = refs
-            operations.append((op, rhs))
-            continue
         if count:
             # Payload ops can return several tensors. Their math is opaque to
             # offset analysis, so conservatively share dependencies across results.

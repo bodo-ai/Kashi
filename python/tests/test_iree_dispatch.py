@@ -224,7 +224,8 @@ def test_stream_assumptions_preserve_offset_and_workload(assume, offset, workloa
         _offset_constants(shared, binding_args, constant_indices, "entry")
 
 
-def test_stream_offset_is_traced_through_multi_result_generic():
+def test_stream_offset_analysis_with_multi_result_generic():
+    """Offset-only constants are correctly identified with multi-result Linalg ops."""
     body = """
       %offset = arith.index_castui %arg1 : i32 to index
       %size = arith.index_castui %arg2 : i32 to index
@@ -243,7 +244,3 @@ def test_stream_offset_is_traced_through_multi_result_generic():
     shared = body.replace("ins(%size : index)", "ins(%offset : index)")
     with pytest.raises(NotImplementedError, match="stream offset also used"):
         _offset_constants(shared, binding_args, constant_indices, "test")
-
-    unknown = body.replace("linalg.generic", "test.unknown")
-    with pytest.raises(NotImplementedError, match="multi-result stream operation"):
-        _offset_constants(unknown, binding_args, constant_indices, "test")

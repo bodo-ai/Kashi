@@ -309,6 +309,7 @@ def test_cpu_segment_consumes_a_strided_slice(tmp_path):
 
 
 def test_cpu_fused_residual_rms_norm_is_one_dispatch(tmp_path):
+    """A RMS norm and a rounded residual sum are merged into the same dispatch region."""
     from kashi.iree_backend import compile_iree_fx
 
     compilations = []
