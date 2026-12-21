@@ -154,7 +154,7 @@ def main():
             "torch_profiler_dir": str(out / "profile"),
             "torch_profiler_use_gzip": True,
             "torch_profiler_dump_cuda_time_total": False,
-            "torch_profiler_with_stack": False
+            "torch_profiler_with_stack": False,
         },
         max_model_len=4096,
         max_num_seqs=args.batch_size,
