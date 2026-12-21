@@ -11,8 +11,8 @@ Example usage:
 import argparse
 import os
 import random
-from pathlib import Path
 import time
+from pathlib import Path
 
 MODEL = "Qwen/Qwen3.8-27B-FP8"
 
@@ -188,11 +188,14 @@ def main():
     t0 = time.time()
     llm.start_profile()
     try:
+        v0 = time.time()
         generate()
+        v1 = time.time()
     finally:
         llm.stop_profile()
     t1 = time.time()
     print(f"generate() execution time (with profiling): {t1 - t0:.4f} seconds")
+    print(f"generate() execution time (without profiling): {v1 - v0:.4f} seconds")
 
 
 if __name__ == "__main__":
