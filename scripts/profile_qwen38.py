@@ -54,32 +54,8 @@ def parse_args():
     parser.add_argument("--input-len", type=int, default=128)
     parser.add_argument("--output-len", type=int, default=32)
     parser.add_argument("--warmup-iters", type=int, default=5)
-    parser.add_argument(
-        "--with-stack",
-        action="store_true",
-        help="Collect Python stacks for diagnosis; substantially distorts timings.",
-    )
 
     return parser.parse_args()
-
-
-def _profiler_config(out: Path, *, with_stack: bool) -> dict:
-    """Configure vLLM tracing; expensive Python stacks are diagnostic-only."""
-    if with_stack:
-        warnings.warn(
-            "Stack collection can dominate profiling time in generated FX code; "
-            "do not use this trace for latency comparisons.",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-    return {
-        "profiler": "torch",
-        "torch_profiler_dir": str(out / "profile"),
-        "torch_profiler_use_gzip": True,
-        "torch_profiler_dump_cuda_time_total": False,
-        # vLLM defaults this to true, causing costly line lookups in long FX frames.
-        "torch_profiler_with_stack": with_stack,
-    }
 
 
 def main():
