@@ -11,7 +11,7 @@ Example usage:
 import argparse
 import os
 import random
-import warnings
+import time
 from pathlib import Path
 
 MODEL = "Qwen/Qwen3.8-27B-FP8"
@@ -173,7 +173,13 @@ def main():
         enable_prefix_caching=False,
         compilation_config=compilation_config,
         model_class_overrides=model_class_overrides,
-        profiler_config=_profiler_config(out, with_stack=args.with_stack),
+        profiler_config={
+            "profiler": "torch",
+            "torch_profiler_dir": str(out / "profile"),
+            "torch_profiler_use_gzip": True,
+            "torch_profiler_dump_cuda_time_total": False,
+            "torch_profiler_with_stack": False,
+        },
         max_model_len=4096,
         max_num_seqs=args.batch_size,
     )
@@ -203,11 +209,17 @@ def main():
         generate()
 
     # Profile single batch
+    t0 = time.time()
     llm.start_profile()
     try:
+        v0 = time.time()
         generate()
+        v1 = time.time()
     finally:
         llm.stop_profile()
+    t1 = time.time()
+    print(f"generate() execution time (with profiling): {t1 - t0:.4f} seconds")
+    print(f"generate() execution time (without profiling): {v1 - v0:.4f} seconds")
 
 
 if __name__ == "__main__":
