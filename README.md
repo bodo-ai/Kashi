@@ -33,6 +33,8 @@ pixi install --locked
 
 See the [Getting Started guide](docs/getting-started.md) for platform requirements and an end-to-end example of running Kashi with vLLM.
 
+See the [Architecture & compilation pipeline guide](docs/architecture_guide.md) for how Kashi partitions FX graphs, compiles regions with IREE, and launches kernels.
+
 ## Documentation
 
 | Document | Description |
