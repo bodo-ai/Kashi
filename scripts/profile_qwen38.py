@@ -12,6 +12,7 @@ import argparse
 import os
 import random
 from pathlib import Path
+import time
 
 MODEL = "Qwen/Qwen3.8-27B-FP8"
 
@@ -153,6 +154,7 @@ def main():
             "torch_profiler_dir": str(out / "profile"),
             "torch_profiler_use_gzip": True,
             "torch_profiler_dump_cuda_time_total": False,
+            "torch_profiler_with_stack": False
         },
         max_model_len=4096,
         max_num_seqs=args.batch_size,
@@ -183,11 +185,14 @@ def main():
         generate()
 
     # Profile single batch
+    t0 = time.time()
     llm.start_profile()
     try:
         generate()
     finally:
         llm.stop_profile()
+    t1 = time.time()
+    print(f"generate() execution time (with profiling): {t1 - t0:.4f} seconds")
 
 
 if __name__ == "__main__":
