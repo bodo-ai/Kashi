@@ -328,6 +328,7 @@ def _compare(
     atol=1e-5,
     gpu_device=None,
     unfused_fp8_activation=False,
+    unfused_qk_norm_rope=False,
 ):
     """Compare full-vocabulary scores on fixed prefixes in separate engines."""
     from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
@@ -338,12 +339,14 @@ def _compare(
         record_generation=True,
         gpu_device=gpu_device,
         unfused_fp8_activation=unfused_fp8_activation,
+        unfused_qk_norm_rope=unfused_qk_norm_rope,
     )
     reference = generate_qwen38(
         model_dir,
         CompilationConfig(mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE),
         gpu_device=gpu_device,
         unfused_fp8_activation=unfused_fp8_activation,
+        unfused_qk_norm_rope=unfused_qk_norm_rope,
     )
     _assert_hybrid_attention_layers(expect_fp8=expect_fp8)
     assert_outputs_match(
@@ -459,6 +462,7 @@ def test_qwen38_fp8_gpu_matches_uncompiled(
             expect_fp8=True,
             gpu_device=vllm_device,
             unfused_fp8_activation=mode != "fx",
+            unfused_qk_norm_rope=decompose,
             # FP8 can amplify BF16 rounding across layers in IREE comparisons.
             rtol=2e-2 if mode != "fx" else 1e-4,
             atol=2e-2 if mode != "fx" else 1e-5,
