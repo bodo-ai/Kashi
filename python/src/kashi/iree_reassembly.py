@@ -13,6 +13,8 @@ from typing import Any
 import torch
 from iree.compiler import ir
 
+from kashi.iree_dispatch import _empty_aligned
+
 ASYNC_SUFFIX = "$async"
 _ELEMENT_TYPE_TO_DTYPE = {
     "f64": torch.float64,
@@ -27,6 +29,22 @@ _ELEMENT_TYPE_TO_DTYPE = {
 }
 
 
+def _aligned_binding(tensor, alignment):
+    """Return a dense tensor meeting the dispatch's pointer-alignment contract.
+
+    Contiguous views can start inside an allocation: a BF16 half-row can be
+    element-aligned without meeting a CPU kernel's 64-byte promise. Copy only
+    those views that need realignment, using the same allocator as results.
+    This belongs in value-semantic Flow reassembly, not the direct launcher:
+    callers of the lower-level launch API must still supply valid bindings.
+    """
+    if tensor.data_ptr() % alignment:
+        return _empty_aligned(
+            tuple(tensor.shape), tensor.dtype, tensor.device, alignment
+        ).copy_(tensor)
+    return tensor
+
+
 def _view_root(value):
     """Find the FX value beneath operations that can preserve tensor storage."""
     while (
@@ -37,6 +55,7 @@ def _view_root(value):
             torch.ops.aten.view.default,
             torch.ops.aten.view.dtype,
             torch.ops.aten.contiguous.default,
+            _aligned_binding,
         )
     ):
         value = value.args[0]
@@ -304,6 +323,19 @@ class _SegmentConverter:
                             torch.ops.aten.clone.default, (arg,)
                         )
                     args[index] = copies[arg]
+            # Alignment is a property of each compiled binding, not merely of
+            # tensor contiguity. Tensor and scalar arguments may be interleaved;
+            # only tensors consume entries from the binding-alignment list.
+            alignments = iter(
+                getattr(self.kernels[key]._executor, "binding_alignments", ())
+            )
+            for index, value in enumerate(op.operands[args_start:args_end]):
+                if isinstance(value.type, ir.RankedTensorType):
+                    alignment = next(alignments, 1)
+                    if alignment > 1:
+                        args[index] = self.graph.call_function(
+                            _aligned_binding, (args[index], alignment)
+                        )
         kwargs = {"workload": workload}
         if self.kernel_factory is not None:
             # Flow separates dynamic result dimensions from kernel arguments.
@@ -331,6 +363,9 @@ class _SegmentConverter:
                 result_dtypes=dtypes,
                 tied_operands=tied,
             )
+            # Shape-derived constants can form dispatches with no tensor inputs.
+            if self.device is not None:
+                kwargs["result_device"] = self.device
         node = self.graph.call_function(self.kernels[key], tuple(args), kwargs)
         node.meta["iree_result_types"] = [str(result.type) for result in op.results]
         if any(t != -1 for t in tied):
