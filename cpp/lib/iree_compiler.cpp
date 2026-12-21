@@ -39,10 +39,12 @@
 #include "iree/compiler/mlir_interop.h"
 #include "mlir/CAPI/IR.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/Twine.h"
+#include "llvm/Support/Signals.h"
 #include "llvm/Support/raw_ostream.h"
 
 namespace kashi {
@@ -485,6 +487,18 @@ std::optional<std::string>
 compile(const std::string &assembly, const IreeCompileOptions &options,
         std::optional<IreeTestPipeline> testPipeline) {
   static const CompilerRuntime runtime;
+  static std::mutex handlerMutex;
+  static size_t activeCompilations = 0;
+  {
+    std::lock_guard lock(handlerMutex);
+    ++activeCompilations;
+  }
+  llvm::scope_exit restoreHandlers([] {
+    std::lock_guard lock(handlerMutex);
+    if (--activeCompilations == 0) {
+      llvm::sys::unregisterHandlers();
+    }
+  });
   const fs::path dir = fs::absolute(options.artifactDir);
   Diagnostics diagnostics(dir / "iree-compile.log");
   const auto &backend = getBackendConfig(options, diagnostics);

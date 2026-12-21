@@ -612,19 +612,17 @@ TEST_CASE("Native manifests map Flow exports to target images") {
         REQUIRE(flow.find(exported.first.str()) != std::string::npos);
         auto *kernel = exported.second.getAsObject();
         REQUIRE(kernel);
-        auto file = kernel->getString("file");
-        auto entry = kernel->getString("entry");
-        REQUIRE(file);
-        REQUIRE(entry);
-        REQUIRE_FALSE(entry->empty());
-        const auto image = artifacts.directory / file->str();
+        const auto file = kernel->getString("file").value_or("");
+        const auto entry = kernel->getString("entry").value_or("");
+        REQUIRE_FALSE(file.empty());
+        REQUIRE_FALSE(entry.empty());
+        const auto image = artifacts.directory / file.str();
         REQUIRE(fs::file_size(image) > 0);
         if (options.target == IreeBackend::LLVMCPU) {
           CHECK(image.extension() == fs::path(cpuImageName).extension());
         } else if (options.target == IreeBackend::CUDA) {
-          CHECK_THAT(readBinaryFile(image),
-                     Catch::Matchers::ContainsSubstring(".entry " +
-                                                        entry->str() + "("));
+          CHECK_THAT(readBinaryFile(image), Catch::Matchers::ContainsSubstring(
+                                                ".entry " + entry.str() + "("));
         } else {
           CHECK_THAT(readBinaryFile(image),
                      Catch::Matchers::StartsWith("\177ELF"));
