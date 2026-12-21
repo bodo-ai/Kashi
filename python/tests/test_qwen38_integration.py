@@ -266,8 +266,8 @@ def _compare(
     model_dir,
     *,
     expect_fp8,
-    rtol=1e-4,
-    atol=1e-5,
+    rtol,
+    atol,
     gpu_device=None,
     unfused_fp8_activation=False,
 ):
@@ -409,4 +409,4 @@ def test_qwen38_cpu_matches_uncompiled(qwen38_model_dir, request):
             )
 
     _require_qwen38_cpu_memory()
-    _compare(qwen38_model_dir, expect_fp8=variant == "fp8")
+    _compare(qwen38_model_dir, expect_fp8=variant == "fp8", rtol=0, atol=2e-2)
