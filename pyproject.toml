@@ -69,7 +69,6 @@ mold = "*"
 [tool.pixi.pypi-dependencies]
 kashi = { path = ".", editable = true }
 iree-base-compiler = ">=3.14.0"
-iree-base-runtime = ">=3.14.0"
 tabulate = "*"
 
 [tool.pixi.tasks]

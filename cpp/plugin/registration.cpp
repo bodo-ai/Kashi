@@ -7,7 +7,6 @@
 
 #include "iree/compiler/Dialect/Flow/IR/FlowOps.h"
 #include "iree/compiler/Dialect/HAL/IR/HALOps.h"
-#include "iree/compiler/Dialect/VM/IR/VMOps.h"
 #include "iree/compiler/PluginAPI/Client.h"
 #include "iree/compiler/PluginAPI/PluginEntryPoint.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -218,12 +217,6 @@ struct ProbeNvvm final : Probe<ProbeNvvm, NVVM::ThreadIdXOp> {
   StringRef getArgument() const override { return "kashi-probe-nvvm"; }
 };
 
-struct ProbeVm final : Probe<ProbeVm, IREE::VM::ModuleOp> {
-  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ProbeVm)
-  /// Identify the VM probe run before serialization.
-  StringRef getArgument() const override { return "kashi-probe-vm"; }
-};
-
 struct FailFlow final : PassWrapper<FailFlow, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FailFlow)
   /// Identify the failure injection used only by the Flow recovery test.
@@ -247,7 +240,6 @@ struct KashiSession : PluginSession<KashiSession> {
     PassRegistration<CollideFlowFunctions>();
     PassRegistration<ProbeConfigurations>();
     PassRegistration<ProbeNvvm>();
-    PassRegistration<ProbeVm>();
     PassRegistration<FailFlow>();
   }
   /// Make the internal dialect available in sessions using this plugin.

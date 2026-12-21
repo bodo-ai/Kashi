@@ -68,8 +68,8 @@ class IreeCompilation:
     ``graph`` preserves the original graph's inputs and output pytree.
     ``execution_mode`` identifies the direct CPU, CUDA, or HIP kernel launcher.
     ``artifact_dir`` contains partitioned and driver MLIR and, when there are
-    compiled segments, the VMFB module, compiler log, phase dumps and raw
-    kernel files. ``flow_ir`` and ``vmfb_path`` are None when no segments
+    compiled segments, the compiler log, phase dumps and raw kernel files.
+    ``flow_ir`` and ``kernel_manifest`` are None when no segments
     require compilation. ``kernels_ptx`` is None when no PTX was emitted.
     ``kernel_manifest`` maps Flow exports to their linked entry points.
     """
@@ -79,7 +79,6 @@ class IreeCompilation:
     flow_ir: Path | None
     ptx_files: tuple[Path, ...]
     kernels_ptx: Path | None
-    vmfb_path: Path | None
     execution_mode: str
     kernel_manifest: Path | None
     hsaco_files: tuple[Path, ...] = ()
@@ -242,7 +241,7 @@ def compile_iree_fx(
             MLIR artifacts are written with locations so IREE sees them.
 
     Returns:
-        The executable graph and paths to the flow IR, VMFB and kernel artifacts.
+        The executable graph and paths to the flow IR and kernel artifacts.
         If set, ``KASHI_IREE_EXECUTION`` must match the selected device: ``native``
         (CPU), ``cuda``, or ``hip``.
 
@@ -332,15 +331,12 @@ def compile_iree_fx(
     functions = _segment_functions(partitioned)
     if not functions:
         graph = rebuild_fx(driver, imported.out_spec, segment_handlers={})
-        return IreeCompilation(
-            graph, artifact_dir, None, (), None, None, native_mode, None
-        )
+        return IreeCompilation(graph, artifact_dir, None, (), None, native_mode, None)
 
     # Scalar-only segments have no tensor to reveal their device, so CPU graphs
     # need an explicit "cpu" hint.
     device = _source_device(gm, partition_device) or ("cpu" if cpu else None)
     flow_ir = artifact_dir / "flow.mlir"
-    vmfb_path = artifact_dir / "module.vmfb"
     kernel_manifest = artifact_dir / "kernel_manifest.json"
     manifest = json.loads(kernel_manifest.read_text())
     ptx_files = tuple(sorted(artifact_dir.glob("kernel_*.ptx")))
@@ -380,7 +376,6 @@ def compile_iree_fx(
         flow_ir,
         ptx_files,
         kernels_ptx,
-        vmfb_path,
         native_mode,
         kernel_manifest,
         hsaco_files,

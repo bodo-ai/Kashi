@@ -27,7 +27,6 @@ endif()
 target_link_libraries(kashi_iree_plugin PRIVATE
   iree::compiler::PluginAPI iree::compiler::PluginAPI::PluginEntryPoint
   iree::compiler::Dialect::Flow::IR iree::compiler::Dialect::HAL::IR
-  iree::compiler::Dialect::VM::IR
   iree::compiler::plugins::input::Torch::torch-mlir::TorchDialectIR
   MLIRFuncDialect MLIRNVVMDialect MLIRPass)
 iree_compiler_register_plugin(PLUGIN_ID kashi TARGET kashi_iree_plugin)

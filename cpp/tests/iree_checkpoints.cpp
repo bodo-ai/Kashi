@@ -49,7 +49,6 @@ struct Artifacts {
     std::error_code error;
     fs::remove_all(directory, error);
   }
-  /// Read an entire artifact, including binary VM bytecode.
   std::string read(const char *file) const {
     return readBinaryFile(directory / file);
   }
@@ -65,7 +64,6 @@ module {
 }
 )mlir";
 
-#ifdef KASHI_TEST_CUDA_CODEGEN
 constexpr auto twoSegments = R"mlir(
 module {
   func.func @main(%x: !torch.vtensor<[1024],f32>) -> !torch.vtensor<[1024],f32> {
@@ -76,7 +74,6 @@ module {
   }
 }
 )mlir";
-#endif
 
 /// Build a serialized CUDA executable fixture with a configurable export.
 mlir::OwningOpRef<mlir::ModuleOp>
@@ -216,7 +213,7 @@ TEST_CASE("A Flow pass failure does not poison the next embedded invocation") {
   Artifacts failed;
   Artifacts healthy;
   REQUIRE_THROWS_WITH(kashi::compileIreeForTesting(
-                          fixture, {failed.directory, IreeBackend::VMVX, {}},
+                          fixture, {failed.directory, IreeBackend::LLVMCPU, {}},
                           kashi::IreeTestPipeline::FailAtFlow),
                       Catch::Matchers::ContainsSubstring("pass at flow"));
   const auto log = failed.read("iree-compile.log");
@@ -227,26 +224,23 @@ TEST_CASE("A Flow pass failure does not poison the next embedded invocation") {
       previousLine == std::string::npos ? 0 : previousLine + 1;
   REQUIRE(log.compare(lineStart, 7, "error: ") == 0);
   REQUIRE(!fs::exists(failed.directory / "flow.mlir"));
-  kashi::compileIree(fixture, {healthy.directory, IreeBackend::VMVX, {}});
+  kashi::compileIree(fixture, {healthy.directory, IreeBackend::LLVMCPU, {}});
   REQUIRE(healthy.read("flow.mlir").find("flow.dispatch") != std::string::npos);
 }
 
-TEST_CASE("VMVX checkpoints produce a Flow snapshot without CUDA artifacts") {
+TEST_CASE("LLVM CPU checkpoints preserve native lowering snapshots") {
   Artifacts artifacts;
-  kashi::compileIreeForTesting(fixture,
-                               {artifacts.directory, IreeBackend::VMVX, {}},
-                               kashi::IreeTestPipeline::Checkpoints);
+  kashi::compileIree(fixture, {artifacts.directory, IreeBackend::LLVMCPU, {}});
   REQUIRE(artifacts.read("flow.mlir").find("flow.dispatch") !=
           std::string::npos);
-  REQUIRE(!fs::exists(artifacts.directory / "kernel_manifest.json"));
-  REQUIRE(!artifacts.read("module.vmfb").empty());
+  REQUIRE_FALSE(fs::exists(artifacts.directory / "module.vmfb"));
   REQUIRE(artifacts.read("phases/module.flow.mlir").find("flow.dispatch") !=
           std::string::npos);
   REQUIRE(!artifacts.read("phases/module.stream.mlir").empty());
   REQUIRE(!artifacts.read("phases/module.executable-targets.mlir").empty());
 }
 
-TEST_CASE("Only VMVX hoists computed constants out of segments") {
+TEST_CASE("Native segments compute constants locally") {
   // This mask has no runtime inputs, but unlike a splat it takes a computation
   // to produce. A direct launch must compute it without a VM initializer.
   constexpr auto constantMask = R"mlir(
@@ -267,11 +261,12 @@ module {
 )mlir";
   Artifacts artifacts;
   using Catch::Matchers::ContainsSubstring;
-  SECTION("VMVX can read the hoisted mask from a module global") {
+  SECTION("LLVM CPU computes the mask inside the segment") {
     kashi::compileIree(constantMask,
-                       {artifacts.directory, IreeBackend::VMVX, {}});
-    CHECK_THAT(artifacts.read("flow.mlir"),
-               ContainsSubstring("util.global.load"));
+                       {artifacts.directory, IreeBackend::LLVMCPU, {}});
+    const auto flow = artifacts.read("flow.mlir");
+    CHECK_THAT(flow, ContainsSubstring("flow.dispatch"));
+    CHECK_THAT(flow, !ContainsSubstring("util.global.load"));
   }
 #ifdef KASHI_TEST_CUDA_CODEGEN
   SECTION("direct CUDA computes the mask inside the segment") {
@@ -282,6 +277,17 @@ module {
     CHECK_THAT(flow, !ContainsSubstring("util.global.load"));
   }
 #endif
+}
+
+TEST_CASE("Empty LLVM CPU partitions produce no native artifacts") {
+  Artifacts artifacts;
+  REQUIRE_FALSE(
+      kashi::compileIree("module { func.func @main() { return } }",
+                         {artifacts.directory, IreeBackend::LLVMCPU, {}}));
+  REQUIRE(fs::exists(artifacts.directory / "driver.mlir"));
+  REQUIRE_FALSE(fs::exists(artifacts.directory / "module.vmfb"));
+  REQUIRE_FALSE(fs::exists(artifacts.directory / "kernel_manifest.json"));
+  REQUIRE_FALSE(fs::exists(artifacts.directory / cpuImageName));
 }
 
 TEST_CASE("Empty CUDA partitions skip target discovery and lowering") {
@@ -297,6 +303,7 @@ TEST_CASE("Empty CUDA partitions skip target discovery and lowering") {
   REQUIRE(fs::exists(artifacts.directory / "driver.mlir"));
   REQUIRE_FALSE(fs::exists(artifacts.directory / "module.vmfb"));
   REQUIRE_FALSE(fs::exists(artifacts.directory / "flow.mlir"));
+  REQUIRE_FALSE(fs::exists(artifacts.directory / "kernel_manifest.json"));
 }
 
 TEST_CASE("Nonempty CUDA partitions require a target after partitioning") {
@@ -341,7 +348,7 @@ module {
   }
 }
 )mlir";
-    kashi::compileIree(source, {artifacts.directory, IreeBackend::VMVX, {}});
+    kashi::compileIree(source, {artifacts.directory, IreeBackend::LLVMCPU, {}});
     const auto driver = artifacts.read("driver.mlir");
     const auto partitioned = artifacts.read("partitioned.mlir");
     CHECK((driver.find("torch.aten.to.dtype") != std::string::npos) ==
@@ -360,6 +367,7 @@ TEST_CASE("ROCm partitions defer target configuration until code is needed") {
       kashi::compileIree("module { func.func @main() { return } }", options));
   REQUIRE(fs::exists(empty.directory / "driver.mlir"));
   REQUIRE_FALSE(fs::exists(empty.directory / "module.vmfb"));
+  REQUIRE_FALSE(fs::exists(empty.directory / "kernel_manifest.json"));
 
   Artifacts nonempty;
   REQUIRE_THROWS_WITH(
@@ -374,21 +382,22 @@ TEST_CASE(
     "Compiler reports configuration and artifact failures at their stage") {
   Artifacts artifacts;
   const auto dir = artifacts.directory;
-  REQUIRE(kashi::parseIreeBackend("vmvx") == IreeBackend::VMVX);
+  REQUIRE_FALSE(kashi::parseIreeBackend("vmvx"));
+  REQUIRE(kashi::parseIreeBackend("llvm-cpu") == IreeBackend::LLVMCPU);
   REQUIRE(kashi::parseIreeBackend("cuda") == IreeBackend::CUDA);
   REQUIRE(kashi::parseIreeBackend("rocm") == IreeBackend::ROCM);
   REQUIRE_FALSE(kashi::parseIreeBackend("unknown"));
 
-  SECTION("CUDA architecture cannot be passed to VMVX") {
+  SECTION("CUDA architecture cannot be passed to LLVM CPU") {
     REQUIRE_THROWS_WITH(
-        kashi::compileIree(fixture, {dir, IreeBackend::VMVX, "sm_80"}),
+        kashi::compileIree(fixture, {dir, IreeBackend::LLVMCPU, "sm_80"}),
         Catch::Matchers::ContainsSubstring("configuration failed"));
     REQUIRE(artifacts.read("iree-compile.log")
                 .find("cuda_target is required only for CUDA") !=
             std::string::npos);
   }
-  SECTION("ROCm architecture cannot be passed to VMVX") {
-    kashi::IreeCompileOptions options{dir, IreeBackend::VMVX, {}};
+  SECTION("ROCm architecture cannot be passed to LLVM CPU") {
+    kashi::IreeCompileOptions options{dir, IreeBackend::LLVMCPU, {}};
     options.rocmTarget = "gfx942";
     REQUIRE_THROWS_WITH(
         kashi::compileIree(fixture, options),
@@ -400,35 +409,42 @@ TEST_CASE(
   SECTION("the diagnostic log cannot be opened") {
     fs::create_directory(dir / "iree-compile.log");
     REQUIRE_THROWS_WITH(
-        kashi::compileIree(fixture, {dir, IreeBackend::VMVX, {}}),
+        kashi::compileIree(fixture, {dir, IreeBackend::LLVMCPU, {}}),
         Catch::Matchers::ContainsSubstring("cannot open IREE diagnostic log"));
   }
   SECTION("the driver cannot be opened") {
     fs::create_directory(dir / "driver.mlir");
     REQUIRE_THROWS_WITH(
-        kashi::compileIree(fixture, {dir, IreeBackend::VMVX, {}}),
+        kashi::compileIree(fixture, {dir, IreeBackend::LLVMCPU, {}}),
         Catch::Matchers::ContainsSubstring("write driver.mlir failed"));
   }
-  SECTION("the VM bytecode cannot be opened") {
-    fs::create_directory(dir / "module.vmfb");
+  SECTION("the native image cannot be opened") {
+    REQUIRE(fs::create_directory(dir / cpuImageName));
     REQUIRE_THROWS_WITH(
-        kashi::compileIree(fixture, {dir, IreeBackend::VMVX, {}}),
-        Catch::Matchers::ContainsSubstring("write VM bytecode failed"));
+        kashi::compileIree(fixture, {dir, IreeBackend::LLVMCPU, {}}),
+        Catch::Matchers::ContainsSubstring(
+            "resolve linked CPU exports failed"));
+    REQUIRE_THAT(artifacts.read("iree-compile.log"),
+                 Catch::Matchers::ContainsSubstring(cpuImageName));
     REQUIRE(fs::exists(dir / "flow.mlir"));
+    REQUIRE_FALSE(fs::exists(dir / "kernel_manifest.json"));
+    REQUIRE_FALSE(fs::exists(dir / "module.vmfb"));
+    REQUIRE(fs::remove(dir / cpuImageName));
+    kashi::compileIree(fixture, {dir, IreeBackend::LLVMCPU, {}});
+    REQUIRE(fs::file_size(dir / cpuImageName) > 0);
   }
   SECTION("the entry point is not supported") {
     REQUIRE_THROWS_AS(
         kashi::compileIree("module { func.func private @other() }",
-                           {dir, IreeBackend::VMVX, {}}),
+                           {dir, IreeBackend::LLVMCPU, {}}),
         kashi::UnsupportedPartition);
     REQUIRE(artifacts.read("iree-compile.log")
                 .find("expected a single block in func.func @main") !=
             std::string::npos);
   }
-  SECTION("the backend is not recognized") {
+  SECTION("the retired backend is rejected") {
     REQUIRE_THROWS_WITH(
-        kashi::compileIree(fixture,
-                           {dir, kashi::parseIreeBackend("unknown"), {}}),
+        kashi::compileIree(fixture, {dir, kashi::parseIreeBackend("vmvx"), {}}),
         Catch::Matchers::ContainsSubstring("configuration failed"));
     REQUIRE(artifacts.read("iree-compile.log").find("llvm-cpu") !=
             std::string::npos);
@@ -479,7 +495,7 @@ TEST_CASE("CPU manifest rejects malformed executable binaries") {
   auto expected = "expected a byte array for the CPU executable";
 
   SECTION("unexpected executable format") {
-    binary.setFormatAttr(builder.getStringAttr("vmvx-bytecode-fb"));
+    binary.setFormatAttr(builder.getStringAttr("cuda-nvptx-fb"));
     expected = "expected a system LLVM CPU shared library";
   }
   SECTION("data is not dense integer elements") {
@@ -553,17 +569,69 @@ TEST_CASE("CPU manifest rejects a library without an IREE query") {
         "CPU executable is missing its library query");
 }
 
-#ifdef KASHI_TEST_LLVMCPU_CODEGEN
-TEST_CASE("LLVM CPU checkpoints materialize a linked manifest") {
-  Artifacts artifacts;
-  kashi::compileIree(fixture, {artifacts.directory, IreeBackend::LLVMCPU, {}});
-  CHECK(artifacts.read("flow.mlir").find("flow.dispatch") != std::string::npos);
-  CHECK_FALSE(artifacts.read("module.vmfb").empty());
-  auto json = llvm::json::parse(artifacts.read("kernel_manifest.json"));
-  REQUIRE(static_cast<bool>(json));
-  const auto *manifest = json->getAsObject();
-  REQUIRE(manifest);
-  CHECK_FALSE(manifest->empty());
+TEST_CASE("Native manifests map Flow exports to target images") {
+  kashi::IreeCompileOptions options{{}, IreeBackend::LLVMCPU, {}};
+  SECTION("LLVM CPU") {}
+#ifdef KASHI_TEST_CUDA_CODEGEN
+  SECTION("CUDA") {
+    options.target = IreeBackend::CUDA;
+    options.cudaTarget = "sm_80";
+  }
+#endif
+#ifdef KASHI_TEST_ROCM_CODEGEN
+  SECTION("ROCm") {
+    options.target = IreeBackend::ROCM;
+    options.rocmTarget = "gfx942";
+  }
+#endif
+  for (bool occupied : {false, true}) {
+    Artifacts artifacts;
+    options.artifactDir = artifacts.directory;
+    const auto stale = artifacts.directory / "module.vmfb";
+    if (occupied) {
+      REQUIRE(fs::create_directory(stale));
+      REQUIRE(fs::create_directory(stale / "keep"));
+    }
+    kashi::compileIree(fixture, options);
+    REQUIRE(fs::exists(stale) == occupied);
+    if (occupied) {
+      REQUIRE(fs::is_directory(stale / "keep"));
+    }
+    const auto flow = artifacts.read("flow.mlir");
+    auto manifest = llvm::json::parse(artifacts.read("kernel_manifest.json"));
+    REQUIRE(static_cast<bool>(manifest));
+    auto *executables = manifest->getAsObject();
+    REQUIRE(executables);
+    REQUIRE_FALSE(executables->empty());
+    for (const auto &executable : *executables) {
+      REQUIRE(flow.find(executable.first.str()) != std::string::npos);
+      auto *exports = executable.second.getAsObject();
+      REQUIRE(exports);
+      REQUIRE_FALSE(exports->empty());
+      for (const auto &exported : *exports) {
+        REQUIRE(flow.find(exported.first.str()) != std::string::npos);
+        auto *kernel = exported.second.getAsObject();
+        REQUIRE(kernel);
+        auto file = kernel->getString("file");
+        auto entry = kernel->getString("entry");
+        REQUIRE(file);
+        REQUIRE(entry);
+        REQUIRE_FALSE(entry->empty());
+        const auto image = artifacts.directory / file->str();
+        REQUIRE(fs::file_size(image) > 0);
+        if (options.target == IreeBackend::LLVMCPU) {
+          CHECK(image.extension() == fs::path(cpuImageName).extension());
+        } else if (options.target == IreeBackend::CUDA) {
+          CHECK_THAT(readBinaryFile(image),
+                     Catch::Matchers::ContainsSubstring(".entry " +
+                                                        entry->str() + "("));
+        } else {
+          CHECK_THAT(readBinaryFile(image),
+                     Catch::Matchers::StartsWith("\177ELF"));
+        }
+      }
+    }
+  }
 }
 
 TEST_CASE("LLVM CPU compiles a graph with runtime tensor concatenation") {
@@ -582,9 +650,9 @@ module {
 )mlir";
   Artifacts artifacts;
   kashi::compileIree(source, {artifacts.directory, IreeBackend::LLVMCPU, {}});
-  CHECK_FALSE(artifacts.read("module.vmfb").empty());
+  CHECK_FALSE(fs::exists(artifacts.directory / "module.vmfb"));
+  REQUIRE(fs::file_size(artifacts.directory / cpuImageName) > 0);
 }
-#endif
 
 TEST_CASE("CUDA manifest resolves entries in the selected serialized image") {
   constexpr auto entry = ".visible .entry/* split */\n kernel() { ret; }\n";
@@ -747,12 +815,12 @@ TEST_CASE("Compiler artifact write errors are recoverable") {
   Artifacts broken;
   fs::create_symlink("/dev/full", broken.directory / "flow.mlir");
   REQUIRE_THROWS_WITH(
-      kashi::compileIree(fixture, {broken.directory, IreeBackend::VMVX, {}}),
+      kashi::compileIree(fixture, {broken.directory, IreeBackend::LLVMCPU, {}}),
       Catch::Matchers::ContainsSubstring(stage));
   REQUIRE(broken.read("iree-compile.log").find(stage) != std::string::npos);
   REQUIRE(fs::exists(broken.directory / "driver.mlir"));
   Artifacts healthy;
-  kashi::compileIree(fixture, {healthy.directory, IreeBackend::VMVX, {}});
+  kashi::compileIree(fixture, {healthy.directory, IreeBackend::LLVMCPU, {}});
   REQUIRE(healthy.read("flow.mlir").find("flow.dispatch") != std::string::npos);
 }
 
@@ -761,7 +829,7 @@ TEST_CASE("Compiler artifact writes preserve the host signal handler") {
   struct sigaction before, after;
   REQUIRE(sigaction(SIGTERM, nullptr, &before) == 0);
   Artifacts artifacts;
-  kashi::compileIree(fixture, {artifacts.directory, IreeBackend::VMVX, {}});
+  kashi::compileIree(fixture, {artifacts.directory, IreeBackend::LLVMCPU, {}});
   REQUIRE(sigaction(SIGTERM, nullptr, &after) == 0);
   REQUIRE(after.sa_flags == before.sa_flags);
   if (before.sa_flags & SA_SIGINFO) {
@@ -777,18 +845,23 @@ TEST_CASE("Compiler errors identify an unwritable diagnostic log") {
   fs::create_symlink("/dev/full", artifacts.directory / "iree-compile.log");
   REQUIRE_THROWS_WITH(
       kashi::compileIree("module { invalid",
-                         {artifacts.directory, IreeBackend::VMVX, {}}),
+                         {artifacts.directory, IreeBackend::LLVMCPU, {}}),
       Catch::Matchers::ContainsSubstring(
           "parse failed; cannot write diagnostic log"));
 }
 #endif
 
-#ifdef KASHI_TEST_CUDA_CODEGEN
-// Colliding local names must link to distinct entries.
-TEST_CASE("CUDA checkpoints preserve colliding Flow export identities") {
+TEST_CASE("Native checkpoints preserve colliding Flow export identities") {
   Artifacts split;
-  kashi::compileIreeForTesting(twoSegments,
-                               {split.directory, IreeBackend::CUDA, "sm_80"},
+  kashi::IreeCompileOptions options{split.directory, IreeBackend::LLVMCPU, {}};
+  SECTION("LLVM CPU") {}
+#ifdef KASHI_TEST_CUDA_CODEGEN
+  SECTION("CUDA") {
+    options.target = IreeBackend::CUDA;
+    options.cudaTarget = "sm_80";
+  }
+#endif
+  kashi::compileIreeForTesting(twoSegments, options,
                                kashi::IreeTestPipeline::Checkpoints);
   auto flow = split.read("flow.mlir");
   auto first = flow.find("func.func @shared_kernel");
@@ -798,11 +871,16 @@ TEST_CASE("CUDA checkpoints preserve colliding Flow export identities") {
   auto manifest = split.read("kernel_manifest.json");
   REQUIRE(manifest.find("kashi_kernel_0") != std::string::npos);
   REQUIRE(manifest.find("kashi_kernel_1") != std::string::npos);
+  if (options.target == IreeBackend::LLVMCPU) {
+    REQUIRE(fs::file_size(split.directory / cpuImageName) > 0);
+    return;
+  }
   auto ptx = split.read("kernel_0.ptx");
   REQUIRE(ptx.find(".entry kashi_kernel_0(") != std::string::npos);
   REQUIRE(ptx.find(".entry kashi_kernel_1(") != std::string::npos);
 }
 
+#ifdef KASHI_TEST_CUDA_CODEGEN
 TEST_CASE("CUDA compilation reports manifest output failures") {
   Artifacts artifacts;
   REQUIRE(fs::create_directory(artifacts.directory / "kernel_manifest.json"));
@@ -840,36 +918,5 @@ TEST_CASE("ROCm manifest rejects malformed binaries") {
       mlir::failed(kashi::writeHipManifest(*module, artifacts.directory, {})));
   CHECK_THAT(diagnostic, Catch::Matchers::ContainsSubstring(expected));
   CHECK_FALSE(fs::exists(artifacts.directory / "kernel_manifest.json"));
-}
-
-TEST_CASE("ROCm manifest maps Flow exports to linked kernels") {
-  Artifacts artifacts;
-  kashi::IreeCompileOptions options{artifacts.directory, IreeBackend::ROCM, {}};
-  options.rocmTarget = "gfx942";
-  kashi::compileIree(fixture, options);
-
-  const auto flow = artifacts.read("flow.mlir");
-  auto manifest = llvm::json::parse(artifacts.read("kernel_manifest.json"));
-  REQUIRE(static_cast<bool>(manifest));
-  auto *executables = manifest->getAsObject();
-  REQUIRE(executables);
-  REQUIRE_FALSE(executables->empty());
-  for (const auto &executable : *executables) {
-    REQUIRE(flow.find(executable.first.str()) != std::string::npos);
-    auto *exports = executable.second.getAsObject();
-    REQUIRE(exports);
-    REQUIRE_FALSE(exports->empty());
-    for (const auto &exported : *exports) {
-      REQUIRE(flow.find(exported.first.str()) != std::string::npos);
-      auto *kernel = exported.second.getAsObject();
-      REQUIRE(kernel);
-      auto file = kernel->getString("file");
-      auto entry = kernel->getString("entry");
-      REQUIRE(file);
-      REQUIRE(entry);
-      REQUIRE_FALSE(entry->empty());
-      REQUIRE(fs::file_size(artifacts.directory / file->str()) > 0);
-    }
-  }
 }
 #endif

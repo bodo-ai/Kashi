@@ -44,7 +44,6 @@ else()
     iree::compiler::API::StaticImpl
     iree::compiler::Dialect::Flow::IR
     iree::compiler::Dialect::HAL::IR
-    iree::compiler::Dialect::VM::Target::Bytecode
     iree::hal::utils::executable_header
     iree::schemas::cuda_executable_def_c_fbs
     iree::schemas::executable_debug_info_c_fbs
@@ -58,9 +57,6 @@ else()
     "${CMAKE_CURRENT_BINARY_DIR}/iree/llvm-project/include"
     "${CMAKE_CURRENT_BINARY_DIR}/iree/llvm-project/tools/mlir/include")
   target_include_directories(kashi_core SYSTEM PRIVATE ${KASHI_IREE_INCLUDE_DIRS})
-endif()
-if(IREE_TARGET_BACKEND_LLVM_CPU)
-  target_compile_definitions(kashi_core PRIVATE KASHI_ENABLE_LLVMCPU_CODEGEN)
 endif()
 if(IREE_TARGET_BACKEND_ROCM)
   target_compile_definitions(kashi_core PRIVATE KASHI_ENABLE_ROCM_CODEGEN)
