@@ -3,6 +3,8 @@ Profile vLLM in offline mode on a single batch of prompts using settings compara
 
 Profiles are written to:
     profiles/<PLATFORM>_<BACKEND>_<MODEL>_cudagraphs-<CUDA_GRAPH_MODE>_bs-<BATCH_SIZE>_in-<INPUT_LEN>_out-<OUTPUT_LEN>
+An un-profiled benchmark is run after warmup, before profiling; results are written to:
+    profiles/timings.csv
 
 Example usage:
     python profile_qwen38.py --platform MI350x --use-kashi
