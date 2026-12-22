@@ -71,7 +71,6 @@ extractCudaBinary(mlir::iree_compiler::IREE::HAL::ExecutableBinaryOp binary,
                   llvm::StringMap<KernelLocation> &locations);
 
 #ifdef KASHI_ENABLE_ROCM_CODEGEN
-/// Write the HSACO images and index their ELF entries by stable export name.
 mlir::LogicalResult
 extractHipBinary(mlir::iree_compiler::IREE::HAL::ExecutableBinaryOp binary,
                  const std::filesystem::path &directory, std::size_t &nextImage,

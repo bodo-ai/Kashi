@@ -13,8 +13,8 @@
 
 #ifdef KASHI_ENABLE_ROCM_CODEGEN
 #include "iree/schemas/hip_executable_def_builder.h"
-#include "llvm/Object/ELFTypes.h"
-#include <algorithm>
+#include <fstream>
+#include <iterator>
 #endif
 
 namespace {
@@ -79,11 +79,11 @@ struct BinaryFixture {
 
 #ifdef KASHI_ENABLE_ROCM_CODEGEN
   Binary hip(llvm::StringRef bytes, uint32_t ordinal = 0,
-             llvm::StringRef stable = {}) {
+             llvm::StringRef stable = {}, llvm::StringRef kernel = "linked") {
     FlatbufferBuilder fb;
     REQUIRE(iree_hal_hip_ExecutableDef_start_as_root(fb) == 0);
     auto image = iree_hal_hip_ModuleDef_create(fb, fb.createString(bytes));
-    auto name = fb.createString("linked");
+    auto name = fb.createString(kernel);
     iree_hal_debug_ExportDef_ref_t debug = 0;
     if (!stable.empty()) {
       auto original = fb.createString(stable);
@@ -152,98 +152,38 @@ TEST_CASE_METHOD(BinaryFixture, "CUDA rejects empty or truncated PTX images") {
 }
 
 #ifdef KASHI_ENABLE_ROCM_CODEGEN
-namespace ELF = llvm::ELF;
-using Elf = llvm::object::ELF64LE;
-
-struct Hsaco {
-  Elf::Ehdr header{};
-  Elf::Shdr sections[4]{};
-  Elf::Sym symbols[2]{};
-  char strings[18] = "\0linked\0linked.kd";
-
-  Hsaco() {
-    std::copy_n(ELF::ElfMagic, 4, header.e_ident);
-    header.e_ident[ELF::EI_CLASS] = ELF::ELFCLASS64;
-    header.e_ident[ELF::EI_DATA] = ELF::ELFDATA2LSB;
-    header.e_ident[ELF::EI_VERSION] = ELF::EV_CURRENT;
-    header.e_version = ELF::EV_CURRENT;
-    header.e_type = ELF::ET_DYN;
-    header.e_machine = ELF::EM_AMDGPU;
-    header.e_ehsize = sizeof(header);
-    header.e_shoff = offsetof(Hsaco, sections);
-    header.e_shentsize = sizeof(Elf::Shdr);
-    header.e_shnum = 4;
-    sections[1].sh_type = ELF::SHT_PROGBITS;
-    sections[2].sh_type = ELF::SHT_STRTAB;
-    sections[2].sh_offset = offsetof(Hsaco, strings);
-    sections[2].sh_size = sizeof(strings);
-    sections[3].sh_type = ELF::SHT_DYNSYM;
-    sections[3].sh_offset = offsetof(Hsaco, symbols);
-    sections[3].sh_size = sizeof(symbols);
-    sections[3].sh_entsize = sizeof(Elf::Sym);
-    sections[3].sh_link = 2;
-    symbols[1].st_name = 1;
-    symbols[1].setBindingAndType(ELF::STB_GLOBAL, ELF::STT_FUNC);
-    symbols[1].st_shndx = 1;
-  }
-
-  llvm::StringRef bytes() const {
-    return {reinterpret_cast<const char *>(this), sizeof(*this)};
-  }
-};
-
-TEST_CASE_METHOD(BinaryFixture,
-                 "HIP keeps the stable export key after linking") {
-  Hsaco image;
-  auto binary = hip(image.bytes(), 0, "stable");
+TEST_CASE_METHOD(BinaryFixture, "HIP preserves opaque images and export metadata") {
+  llvm::StringRef bytes("a\0b", 3);
+  llvm::StringRef stable;
+  SECTION("linked name only") {}
+  SECTION("renamed export") { stable = "stable"; }
+  auto binary = hip(bytes, 0, stable);
   REQUIRE(mlir::succeeded(kashi::detail::extractHipBinary(
       *binary, directory, nextImage, locations)));
-  REQUIRE(locations.contains("stable"));
-  CHECK(locations.at("stable").entry == "linked");
-  CHECK_FALSE(locations.contains("linked"));
+  llvm::StringRef key = stable.empty() ? llvm::StringRef("linked") : stable;
+  REQUIRE(locations.contains(key));
+  CHECK(locations.size() == 1);
+  const auto &location = locations.at(key);
+  CHECK(location.entry == "linked");
+  CHECK(location.bindingCount == 1);
+  CHECK(location.constantWordCount == 2);
+  std::ifstream image(directory / location.file, std::ios::binary);
+  std::string contents(std::istreambuf_iterator<char>{image}, {});
+  CHECK(contents == bytes.str());
 }
 
-TEST_CASE_METHOD(BinaryFixture,
-                 "HIP requires a visible defined AMDGPU dynamic symbol") {
-  Hsaco image;
-  auto &symbol = image.symbols[1];
-  bool accepted = false;
+TEST_CASE_METHOD(BinaryFixture, "HIP rejects incomplete serialized exports") {
+  llvm::StringRef bytes = "image";
+  llvm::StringRef name = "linked";
   uint32_t ordinal = 0;
-  auto bytes = image.bytes();
-  SECTION("global function") { accepted = true; }
-  SECTION("protected weak descriptor") {
-    symbol.st_name = 8;
-    symbol.setBindingAndType(ELF::STB_WEAK, ELF::STT_OBJECT);
-    symbol.st_other = ELF::STV_PROTECTED;
-    accepted = true;
-  }
-  SECTION("not an ELF") { bytes = "not an ELF"; }
-  SECTION("truncated section table") { bytes = bytes.take_front(100); }
-  SECTION("wrong architecture") { image.header.e_machine = ELF::EM_X86_64; }
-  SECTION("invalid string offset") { symbol.st_name = UINT32_MAX; }
-  SECTION("invalid string table") { image.sections[3].sh_link = 4; }
-  SECTION("truncated symbols") { image.sections[3].sh_size = 4096; }
-  SECTION("static symbols") { image.sections[3].sh_type = ELF::SHT_SYMTAB; }
-  SECTION("undefined") { symbol.st_shndx = ELF::SHN_UNDEF; }
-  SECTION("invalid section") { symbol.st_shndx = 4; }
-  SECTION("hidden") { symbol.st_other = ELF::STV_HIDDEN; }
-  SECTION("local") { symbol.setBinding(ELF::STB_LOCAL); }
-  SECTION("not a descriptor") { symbol.setType(ELF::STT_OBJECT); }
+  SECTION("empty image") { bytes = ""; }
   SECTION("invalid module") { ordinal = 1; }
-  auto binary = hip(bytes, ordinal);
-  auto result =
-      kashi::detail::extractHipBinary(*binary, directory, nextImage, locations);
-  INFO(diagnostic);
-  REQUIRE(mlir::succeeded(result) == accepted);
-  if (accepted) {
-    REQUIRE(locations.contains("linked"));
-    const auto &location = locations.at("linked");
-    CHECK(location.bindingCount == 1);
-    CHECK(location.constantWordCount == 2);
-  } else {
-    CHECK(locations.empty());
-  }
+  SECTION("empty entry") { name = ""; }
+  SECTION("embedded null") { name = llvm::StringRef("a\0b", 3); }
+  auto binary = hip(bytes, ordinal, "stable", name);
+  CHECK(mlir::failed(kashi::detail::extractHipBinary(
+      *binary, directory, nextImage, locations)));
+  CHECK(locations.empty());
 }
-
 #endif
 } // namespace
