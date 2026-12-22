@@ -45,7 +45,7 @@ GenericOp findTail(GenericOp root) {
   }
   // Avoid merging into an intermediate epilogue that feeds another
   // Linalg op, such as the second reduction in LayerNorm to avoid potentially
-  // breaking other fusion opportunities. See "Sibling merges into the last
+  // breaking other fusion opportunities. See test "Sibling merges into the last
   // epilogue of a LayerNorm" as an example.
   if (tail == root ||
       llvm::any_of(tail->getUsers(), llvm::IsaPred<linalg::LinalgOp>)) {
@@ -101,8 +101,7 @@ SmallVector<GenericOp> findSiblings(Operation *root, GenericOp tail) {
 
   llvm::DenseSet<Value> tailShaped = findValuesShapedLike(tail);
   // Reading the same value through identity indexing maps guarantees that
-  // the sibling and tail have the same iteration space, even when tensor
-  // shapes are dynamic.
+  // the sibling and tail have the same iteration space.
   auto readsSharedValue = [&](GenericOp op) {
     return llvm::any_of(op.getDpsInputOperands(), [&](OpOperand *input) {
       return producers.contains(input->get().getDefiningOp()) &&
@@ -153,8 +152,7 @@ SmallVector<GenericOp> findSiblings(Operation *root, GenericOp tail) {
 /// tensors from outside the group, including tensors read inside op bodies,
 /// excluding tensor.empty/linalg.fill results, and outputs: results produced by
 /// the group that are used outside of it. Mirrors counting logic from
-/// FusionGroup::wouldExceedOperandLimit in
-/// DispatchCreation/FormDispatchRegions.cpp
+/// https://github.com/iree-org/iree/blob/5332c68297a68fafd596277d7686f91009ebf1cb/compiler/src/iree/compiler/DispatchCreation/FormDispatchRegions.cpp#L229
 bool fitsDispatchOperandLimit(GenericOp root, Operation *tail,
                               Operation *sibling) {
   llvm::SetVector<Operation *> group;
