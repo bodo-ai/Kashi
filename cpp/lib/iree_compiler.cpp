@@ -487,18 +487,6 @@ std::optional<std::string>
 compile(const std::string &assembly, const IreeCompileOptions &options,
         std::optional<IreeTestPipeline> testPipeline) {
   static const CompilerRuntime runtime;
-  static std::mutex handlerMutex;
-  static size_t activeCompilations = 0;
-  {
-    std::lock_guard lock(handlerMutex);
-    ++activeCompilations;
-  }
-  llvm::scope_exit restoreHandlers([] {
-    std::lock_guard lock(handlerMutex);
-    if (--activeCompilations == 0) {
-      llvm::sys::unregisterHandlers();
-    }
-  });
   const fs::path dir = fs::absolute(options.artifactDir);
   Diagnostics diagnostics(dir / "iree-compile.log");
   const auto &backend = getBackendConfig(options, diagnostics);
