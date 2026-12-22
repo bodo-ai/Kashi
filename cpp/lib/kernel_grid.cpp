@@ -22,6 +22,7 @@
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/SymbolTable.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Target/LLVMIR/Dialect/Builtin/BuiltinToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
@@ -58,6 +59,12 @@ constexpr char library[] = "grid.dylib";
 constexpr char library[] = "grid.so";
 #endif
 
+bool needsArithmeticGuard(Operation &op) {
+  return isa<arith::DivSIOp, arith::DivUIOp, arith::RemSIOp, arith::RemUIOp,
+             arith::CeilDivSIOp, arith::CeilDivUIOp, arith::FloorDivSIOp,
+             arith::ShLIOp, arith::ShRSIOp, arith::ShRUIOp>(op);
+}
+
 bool supportedCalculation(Operation &op) {
   if (isa<affine::AffineApplyOp, affine::AffineMinOp, affine::AffineMaxOp>(
           op)) {
@@ -77,19 +84,14 @@ bool supportedCalculation(Operation &op) {
     }
     return valid;
   }
-  if (!isa<arith::ConstantOp, arith::AddIOp, arith::SubIOp, arith::MulIOp,
-           arith::DivSIOp, arith::DivUIOp, arith::RemSIOp, arith::RemUIOp,
-           arith::CeilDivSIOp, arith::CeilDivUIOp, arith::FloorDivSIOp,
-           arith::MaxSIOp, arith::MaxUIOp, arith::MinSIOp, arith::MinUIOp,
-           arith::CmpIOp, arith::SelectOp, arith::AndIOp, arith::OrIOp,
-           arith::XOrIOp, arith::ShLIOp, arith::ShRSIOp, arith::ShRUIOp,
-           arith::IndexCastOp, arith::IndexCastUIOp, arith::ExtSIOp,
-           arith::ExtUIOp, arith::TruncIOp>(op)) {
+  if (op.getName().getDialectNamespace() != arith::ArithDialect::getDialectNamespace() ||
+      (!needsArithmeticGuard(op) && !isPure(&op))) {
     return false;
   }
-  Type type = op.getResult(0).getType();
-  return type.isIndex() ||
-         (type.isSignlessInteger() && type.getIntOrFloatBitWidth() <= 64);
+  return llvm::all_of(op.getResultTypes(), [](Type type) {
+    return type.isIndex() ||
+           (type.isSignlessInteger() && type.getIntOrFloatBitWidth() <= 64);
+  });
 }
 
 LogicalResult cloneCalculation(ModuleOp host, HAL::ExecutableExportOp exportOp,
@@ -198,9 +200,7 @@ LogicalResult guardCalculation(func::FuncOp fn,
     }
     op.removeAttr("isExact");
     op.removeAttr("nonNeg");
-    if (!isa<arith::DivSIOp, arith::DivUIOp, arith::RemSIOp, arith::RemUIOp,
-             arith::CeilDivSIOp, arith::CeilDivUIOp, arith::FloorDivSIOp,
-             arith::ShLIOp, arith::ShRSIOp, arith::ShRUIOp>(op)) {
+    if (!needsArithmeticGuard(op)) {
       continue;
     }
     if (op.getResult(0).getType().isSignlessInteger(1)) {

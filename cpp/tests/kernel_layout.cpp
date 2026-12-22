@@ -20,7 +20,11 @@ namespace {
 using namespace mlir;
 using namespace mlir::iree_compiler;
 using Catch::Matchers::ContainsSubstring;
+using kashi::ElementKind;
 using kashi::KernelIdentity;
+using kashi::ScalarKind;
+using kashi::TensorAccess;
+using kashi::TensorArgument;
 
 struct LayoutFixture {
   MLIRContext context;
@@ -89,27 +93,43 @@ TEST_CASE_METHOD(LayoutFixture, "Flow aliases retain ordered typed arguments",
     CHECK(kernel.stableName != "kashi_kernel_0");
     const auto &args = kernel.arguments;
     REQUIRE(args.size() == 7);
-    CHECK(args[0].access == "readonly");
-    CHECK(args[0].kind == "bf16");
-    CHECK(args[0].shape == std::vector<int64_t>{2, -1, 0});
-    CHECK(args[1].access.empty());
-    CHECK(args[1].kind == "i32");
-    CHECK(args[2].kind == "f32");
-    CHECK(args[3].kind == "i64");
-    CHECK(args[4].kind == "index");
-    CHECK(args[5].access == "readwrite");
-    CHECK(args[5].kind == "ui16");
-    CHECK(args[5].shape.empty());
-    CHECK(args[6].access == "writeonly");
-    CHECK(args[6].kind == "i8");
+    const auto &input = std::get<TensorArgument>(args[0]);
+    CHECK(input.access == TensorAccess::ReadOnly);
+    CHECK(input.element == ElementKind::BF16);
+    CHECK(input.shape == std::vector<int64_t>{2, -1, 0});
+    CHECK(std::get<ScalarKind>(args[1]) == ScalarKind::I32);
+    CHECK(std::get<ScalarKind>(args[2]) == ScalarKind::F32);
+    CHECK(std::get<ScalarKind>(args[3]) == ScalarKind::I64);
+    CHECK(std::get<ScalarKind>(args[4]) == ScalarKind::Index);
+    const auto &inout = std::get<TensorArgument>(args[5]);
+    CHECK(inout.access == TensorAccess::ReadWrite);
+    CHECK(inout.element == ElementKind::UI16);
+    CHECK(inout.shape.empty());
+    const auto &output = std::get<TensorArgument>(args[6]);
+    CHECK(output.access == TensorAccess::WriteOnly);
+    CHECK(output.element == ElementKind::I8);
   }
 }
 
 TEST_CASE_METHOD(LayoutFixture,
                  "Flow preserves tensor integer signedness and precision",
                  "[iree][layout]") {
-  for (const char *kind : {"i1", "i8", "i16", "i32", "i64", "ui8", "ui16",
-                           "ui32", "ui64", "f16", "bf16", "f32", "f64"}) {
+  constexpr std::pair<const char *, ElementKind> kinds[] = {
+      {"i1", ElementKind::I1},
+      {"i8", ElementKind::I8},
+      {"i16", ElementKind::I16},
+      {"i32", ElementKind::I32},
+      {"i64", ElementKind::I64},
+      {"ui8", ElementKind::UI8},
+      {"ui16", ElementKind::UI16},
+      {"ui32", ElementKind::UI32},
+      {"ui64", ElementKind::UI64},
+      {"f16", ElementKind::F16},
+      {"bf16", ElementKind::BF16},
+      {"f32", ElementKind::F32},
+      {"f64", ElementKind::F64},
+  };
+  for (auto [kind, expected] : kinds) {
     CAPTURE(kind);
     auto kernels = identify(std::string(R"mlir(
         flow.executable private @example {
@@ -119,7 +139,8 @@ TEST_CASE_METHOD(LayoutFixture,
                             kind + ">>) { return } } }");
     REQUIRE(kernels.size() == 1);
     REQUIRE(kernels.front().arguments.size() == 1);
-    CHECK(kernels.front().arguments.front().kind == kind);
+    const auto &arg = kernels.front().arguments.front();
+    CHECK(std::get<TensorArgument>(arg).element == expected);
   }
 }
 
@@ -142,13 +163,12 @@ TEST_CASE_METHOD(LayoutFixture, "Unsupported Flow argument types fail early",
 TEST_CASE_METHOD(LayoutFixture,
                  "Stream uses independent binding and word ordinals",
                  "[iree][layout]") {
-  KernelIdentity kernel{"example",
-                        "entry",
-                        "stable",
-                        {{"f32", "readonly", {-1}},
-                         {"i32", {}, {}},
-                         {"f32", "writeonly", {-1}},
-                         {"i64", {}, {}}}};
+  KernelIdentity kernel{
+      "example", "entry", "stable",
+      {TensorArgument{ElementKind::F32, TensorAccess::ReadOnly, {-1}},
+       ScalarKind::I32,
+       TensorArgument{ElementKind::F32, TensorAccess::WriteOnly, {-1}},
+       ScalarKind::I64}};
   auto module = parse(R"mlir(
     stream.executable private @example {
       builtin.module {
@@ -173,16 +193,17 @@ TEST_CASE_METHOD(LayoutFixture,
   )mlir");
   REQUIRE(succeeded(kashi::collectStream(*module, kernel)));
   CHECK(kernel.alignments == std::vector<uint64_t>{16, 8});
-  CHECK(kernel.constantCount == 5);
-  CHECK(kernel.offsetWords == std::vector<uint32_t>{1, 2});
+  CHECK(kernel.constantWordCount == 5);
+  CHECK(kernel.bufferOffsetWordIndices == std::vector<uint32_t>{1, 2});
 }
 
 TEST_CASE_METHOD(LayoutFixture,
                  "Stream layouts join by stable name across executables",
                  "[iree][layout]") {
   std::vector<KernelIdentity> kernels{
-      {"a", "entry", "tensor", {{"i1", "readwrite", {4}}}},
-      {"b", "entry", "scalar", {{"index", {}, {}}, {"f32", {}, {}}}}};
+      {"a", "entry", "tensor",
+       {TensorArgument{ElementKind::I1, TensorAccess::ReadWrite, {4}}}},
+      {"b", "entry", "scalar", {ScalarKind::Index, ScalarKind::F32}}};
   auto module = parse(R"mlir(
     stream.executable private @b {
       builtin.module { func.func @scalar(%lo: i32, %hi: i32, %z: i32) { return } }
@@ -196,17 +217,18 @@ TEST_CASE_METHOD(LayoutFixture,
   )mlir");
   REQUIRE(succeeded(kashi::collectStream(*module, kernels)));
   CHECK(kernels[0].alignments == std::vector<uint64_t>{1});
-  CHECK(kernels[0].constantCount == 0);
+  CHECK(kernels[0].constantWordCount == 0);
   CHECK(kernels[1].alignments.empty());
-  CHECK(kernels[1].constantCount == 3);
-  CHECK(kernels[1].offsetWords.empty());
+  CHECK(kernels[1].constantWordCount == 3);
+  CHECK(kernels[1].bufferOffsetWordIndices.empty());
 }
 
 TEST_CASE_METHOD(LayoutFixture,
                  "Stream rejects malformed alignments and signatures",
                  "[iree][layout]") {
   KernelIdentity tensor{
-      "example", "entry", "stable", {{"f32", "readonly", {4}}}};
+      "example", "entry", "stable",
+      {TensorArgument{ElementKind::F32, TensorAccess::ReadOnly, {4}}}};
   for (const char *alignment :
        {"3 : index", "0 : i32", "-8 : i64", "8 : i16", "\"16\""}) {
     CAPTURE(alignment);
@@ -242,10 +264,10 @@ TEST_CASE_METHOD(LayoutFixture,
 
 TEST_CASE_METHOD(LayoutFixture, "Repeated offset uses share one zero-fill word",
                  "[iree][layout]") {
-  KernelIdentity kernel{"example",
-                        "entry",
-                        "stable",
-                        {{"i32", "readonly", {4}}, {"i32", "writeonly", {4}}}};
+  KernelIdentity kernel{
+      "example", "entry", "stable",
+      {TensorArgument{ElementKind::I32, TensorAccess::ReadOnly, {4}},
+       TensorArgument{ElementKind::I32, TensorAccess::WriteOnly, {4}}}};
   auto module = parse(R"mlir(
     stream.executable private @example {
       builtin.module {
@@ -262,14 +284,15 @@ TEST_CASE_METHOD(LayoutFixture, "Repeated offset uses share one zero-fill word",
     }
   )mlir");
   REQUIRE(succeeded(kashi::collectStream(*module, kernel)));
-  CHECK(kernel.constantCount == 1);
-  CHECK(kernel.offsetWords == std::vector<uint32_t>{0});
+  CHECK(kernel.constantWordCount == 1);
+  CHECK(kernel.bufferOffsetWordIndices == std::vector<uint32_t>{0});
 }
 
 TEST_CASE_METHOD(LayoutFixture, "Stream rejects nonzero and unproven offsets",
                  "[iree][layout]") {
   KernelIdentity tensor{
-      "example", "entry", "stable", {{"f32", "readonly", {4}}}};
+      "example", "entry", "stable",
+      {TensorArgument{ElementKind::F32, TensorAccess::ReadOnly, {4}}}};
   for (const char *expression :
        {"arith.constant 4 : index", "arith.addi %word, %four : index",
         "arith.divui %word, %four : index"}) {
@@ -295,7 +318,8 @@ TEST_CASE_METHOD(LayoutFixture,
                  "Stream offset words cannot affect payload or shape",
                  "[iree][layout]") {
   KernelIdentity tensor{
-      "example", "entry", "stable", {{"f32", "readonly", {-1}}}};
+      "example", "entry", "stable",
+      {TensorArgument{ElementKind::F32, TensorAccess::ReadOnly, {-1}}}};
   for (const char *extra :
        {"%v = arith.addi %n, %n : i32", "%v = arith.addi %index, %one : index",
         "%v = arith.addi %pair#0, %one : index",

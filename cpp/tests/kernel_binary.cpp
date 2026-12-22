@@ -13,7 +13,6 @@
 
 #ifdef KASHI_ENABLE_ROCM_CODEGEN
 #include "iree/schemas/hip_executable_def_builder.h"
-#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "llvm/Object/ELFTypes.h"
 #include <algorithm>
 #endif
@@ -46,7 +45,7 @@ struct BinaryFixture {
     fs::remove_all(directory, ec);
   }
 
-  Binary cuda(llvm::StringRef text, bool second = false) {
+  Binary cuda(llvm::StringRef text) {
     FlatbufferBuilder fb;
     REQUIRE(iree_hal_cuda_ExecutableDef_start_as_root(fb) == 0);
     auto image = iree_hal_cuda_ModuleDef_create(fb, fb.createString(text));
@@ -66,9 +65,7 @@ struct BinaryFixture {
       return iree_hal_cuda_ExportDef_end(fb);
     };
     auto entry = addExport("stable", 1, "linked");
-    auto exports = second
-                       ? fb.createOffsetVec({entry, addExport("b", 0, "other")})
-                       : fb.createOffsetVec({entry});
+    auto exports = fb.createOffsetVec({entry, addExport("b", 0, "other")});
     auto modules = fb.createOffsetVec({image});
     REQUIRE(iree_hal_cuda_ExecutableDef_modules_add(fb, modules) == 0);
     REQUIRE(iree_hal_cuda_ExecutableDef_exports_add(fb, exports) == 0);
@@ -123,18 +120,12 @@ struct BinaryFixture {
 };
 
 TEST_CASE_METHOD(BinaryFixture,
-                 "CUDA resolves each top-level PTX signature independently") {
+                 "CUDA tracks the serialized layout of each linked export") {
   auto binary = cuda(R"ptx(
-    .file 1 "an escaped \" .entry linked() {}"
     .entry other(.param .u64 .ptr .global pointer) { ret; }
-    // .entry linked() {}
-    .entry linked_extra() { ret; }
-    .visible .entry linked(
-      .param .u64 /* .align 0 */ .ptr .global .align 32 pointer,
-      .param .b32 word
-    ) .reqntid 64, 1, 1 { ret; }
-  )ptx",
-                     true);
+    .entry linked(.param .u64 .ptr .global .align 32 pointer,
+                  .param .b32 word) { ret; }
+  )ptx");
   REQUIRE(mlir::succeeded(kashi::detail::extractCudaBinary(
       *binary, directory, nextImage, locations)));
   REQUIRE(locations.contains("stable"));
@@ -143,45 +134,20 @@ TEST_CASE_METHOD(BinaryFixture,
   auto &second = locations.at("b");
   CHECK(first.entry == "linked");
   CHECK(first.file == second.file);
-  CHECK(first.alignments == std::vector<uint64_t>{32});
-  CHECK(first.constantCount == 1);
+  CHECK(first.bindingCount == 1);
+  CHECK(first.constantWordCount == 1);
   CHECK(second.entry == "other");
-  CHECK(second.alignments == std::vector<uint64_t>{1});
-  CHECK(second.constantCount == 0);
+  CHECK(second.bindingCount == 1);
+  CHECK(second.constantWordCount == 0);
 }
 
-TEST_CASE_METHOD(BinaryFixture,
-                 "CUDA rejects malformed or mismatched PTX parameters") {
-  for (
-      auto ptx :
-      {".entry linked",
-       ".entry linked() {}",
-       ".entry linked(.param .b32 n, .param .u64 .ptr .global p) {}",
-       ".entry linked(.param .u32 .ptr .global p, .param .b32 n) {}",
-       ".entry linked(.param .u64 .global p, .param .b32 n) {}",
-       ".entry linked(.param .u64 .ptr .shared p, .param .b32 n) {}",
-       ".entry linked(.param .u64 .ptr .global .align 0 p, .param .b32 n) {}",
-       ".entry linked(.param .u64 .ptr .global .align 3 p, .param .b32 n) {}",
-       R"(.entry linked(.param .u64 .ptr .global .align bad p, .param .b32 n) {})",
-       R"(.entry linked(.param .u64 .ptr .global .align 18446744073709551616 p, .param .b32 n) {})",
-       ".entry linked(.param .u64 .ptr .global p) {}",
-       R"(.entry linked(.param .u64 .ptr .global p, .param .b32 n, .param .b32 m) {})",
-       ".entry linked(.param .u64 .ptr .global p, .param .b64 n) {}",
-       ".entry linked(.param .u64 .ptr .global p, .param .b32 p) {}",
-       ".entry linked(.param .u64 .ptr .global p, .param .b32) {}",
-       ".entry linked(.param .u64 .ptr .global p, .param .b32 n[2]) {}",
-       ".entry linked(.param .u64 .ptr .global p .param .b32 n) {}",
-       ".entry linked(.param .u64 .ptr .global p, .param .b32 n {}",
-       ".entry linked(.param .u64 .ptr .global p, .param .b32 n,) {}",
-       ".entry linked(.param .u64 .ptr .global p, .param .b32 n) ;",
-       ".entry linked(.param .u64 .ptr .global p, .param .b32 n) {",
-       R"(.entry linked(.param .u64 .ptr .global p, .param .b32 n) {}
-           .entry linked(.param .u64 .ptr .global p, .param .b32 n) {})"}) {
-    CAPTURE(ptx);
-    auto binary = cuda(ptx);
-    CHECK(mlir::failed(kashi::detail::extractCudaBinary(*binary, directory,
-                                                        nextImage, locations)));
+TEST_CASE_METHOD(BinaryFixture, "CUDA rejects empty or truncated PTX images") {
+  for (auto text : {llvm::StringRef(), llvm::StringRef("a\0b", 3)}) {
+    auto binary = cuda(text);
+    CHECK(mlir::failed(kashi::detail::extractCudaBinary(
+        *binary, directory, nextImage, locations)));
     CHECK(locations.empty());
+    CHECK(fs::is_empty(directory));
   }
 }
 
@@ -272,60 +238,12 @@ TEST_CASE_METHOD(BinaryFixture,
   if (accepted) {
     REQUIRE(locations.contains("linked"));
     const auto &location = locations.at("linked");
-    CHECK(location.alignments == std::vector<uint64_t>{1});
-    CHECK(location.constantCount == 2);
+    CHECK(location.bindingCount == 1);
+    CHECK(location.constantWordCount == 2);
   } else {
     CHECK(locations.empty());
   }
 }
 
-TEST_CASE_METHOD(BinaryFixture,
-                 "HIP checks the typed kernel ABI before linking") {
-  using namespace mlir;
-  context.loadDialect<LLVM::LLVMDialect>();
-  kashi::KernelIdentity identity{"original", "foo", "linked"};
-  identity.alignments = {8, 32};
-  identity.constantCount = 1;
-  auto global = LLVM::LLVMPointerType::get(&context, 1);
-  SmallVector<Type> params{global, global, builder.getI32Type()};
-  Type result = LLVM::LLVMVoidType::get(&context);
-  Attribute marker = builder.getUnitAttr();
-  Attribute alignment = builder.getI32IntegerAttr(16);
-  StringRef attribute = "llvm.noalias";
-  unsigned index = 0;
-  bool accepted = false;
-  SECTION("strongest alignment per binding") { accepted = true; }
-  SECTION("missing marker") { marker = {}; }
-  SECTION("disabled marker") { marker = builder.getBoolAttr(false); }
-  SECTION("nonvoid") { result = builder.getI32Type(); }
-  SECTION("wrong count") { identity.constantCount = 2; }
-  SECTION("wrong address space") {
-    params[0] = LLVM::LLVMPointerType::get(&context, 3);
-  }
-  SECTION("wrong constant type") { params[2] = builder.getI64Type(); }
-  SECTION("unsupported attribute") { attribute = "llvm.byval"; }
-  SECTION("zero alignment") { alignment = builder.getI32IntegerAttr(0); }
-  SECTION("non-power-of-two alignment") {
-    alignment = builder.getI32IntegerAttr(3);
-  }
-  SECTION("noninteger alignment") { alignment = builder.getUnitAttr(); }
-  SECTION("constant alignment") { index = 2; }
-  auto type = LLVM::LLVMFunctionType::get(result, params);
-  OwningOpRef<LLVM::LLVMFuncOp> kernel(LLVM::LLVMFuncOp::create(
-      builder, builder.getUnknownLoc(), "linked", type));
-  if (marker) {
-    (*kernel)->setAttr("rocdl.kernel", marker);
-  }
-  kernel->setArgAttr(0, attribute, builder.getUnitAttr());
-  kernel->setArgAttr(index, "llvm.align", alignment);
-  kernel->setArgAttr(1, "llvm.align", builder.getI32IntegerAttr(16));
-  auto checked =
-      kashi::detail::checkHipTarget(kernel->getOperation(), identity);
-  INFO(diagnostic);
-  REQUIRE(succeeded(checked) == accepted);
-  if (accepted) {
-    CHECK(identity.alignments == std::vector<uint64_t>{16, 32});
-  }
-}
 #endif
 } // namespace

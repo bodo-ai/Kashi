@@ -29,6 +29,10 @@
 namespace {
 namespace fs = std::filesystem;
 using kashi::IreeBackend;
+using kashi::ElementKind;
+using kashi::ScalarKind;
+using kashi::TensorAccess;
+using kashi::TensorArgument;
 
 /// Read the bytes at `path` unchanged, failing the test if it cannot be opened.
 std::string readBinaryFile(const fs::path &path) {
@@ -515,7 +519,8 @@ TEST_CASE("CPU manifest resolves both exports from a shared library") {
       {{"original",
         "second",
         "fixture_dispatch_second",
-        {{"f32", "readonly", {-1, 8}}, {"index", "", {}}},
+        {TensorArgument{ElementKind::F32, TensorAccess::ReadOnly, {-1, 8}},
+         ScalarKind::Index},
         {16},
         3,
         {1}},
@@ -563,12 +568,14 @@ TEST_CASE("CPU manifest rejects inconsistent linked dispatch records") {
   kashi::KernelIdentity record{"original",
                                "second",
                                "fixture_dispatch_second",
-                               {{"i64", "", {}}, {"f32", "writeonly", {8}}},
+                               {ScalarKind::I64,
+                                TensorArgument{ElementKind::F32,
+                                               TensorAccess::WriteOnly, {8}}},
                                {16},
                                3,
                                {1}};
   SECTION("binding count") { record.alignments.clear(); }
-  SECTION("constant count") { record.constantCount = 2; }
+  SECTION("constant word count") { record.constantWordCount = 2; }
   SECTION("bad stream alignment") { record.alignments[0] = 12; }
   SECTION("unmatched symbol") { record.stableName = "missing"; }
   REQUIRE(mlir::failed(
@@ -695,33 +702,20 @@ module {
 }
 #endif
 
-TEST_CASE("CUDA manifest resolves entries in the selected serialized image") {
-  constexpr auto entry = ".visible .entry/* split */\n kernel() { ret; }\n";
+TEST_CASE("CUDA manifest checks module indices and serialized entry names") {
+  constexpr auto ptx = ".visible .entry kernel() { ret; }\n";
   struct Scenario {
-    std::string_view ptx;
-    uint32_t ordinal;
+    uint32_t moduleIndex;
+    std::string_view kernel;
     bool resolves;
-    std::string_view kernel = "kernel";
   };
-  for (const auto &[ptx, ordinal, resolves, kernel] :
-       {Scenario{entry, 0, true}, Scenario{entry, 1, false},
-        Scenario{"/* .entry kernel() */\n.entry other() { ret; }\n", 0, false},
-        Scenario{".file 1 \"a .entry kernel() b\"\n", 0, false},
-        Scenario{".entrypoint kernel() {}", 0, false},
-        Scenario{".entry x() {}", 0, true, "x"},
-        Scenario{".entry _x() {}", 0, true, "_x"},
-        Scenario{".entry _() {}", 0, false, "_"},
-        Scenario{"// .entry kernel() {}", 0, false},
-        Scenario{".func other() {{ } .entry kernel() {}}", 0, false},
-        Scenario{".func other() {{}} .entry kernel() {}", 0, true},
-        Scenario{"} .entry kernel() {}", 0, true},
-        Scenario{R"ptx(.file 1 "a\" .entry kernel() {}")ptx", 0, false},
-        Scenario{R"ptx(.file 1 "a\\" .entry kernel() {})ptx", 0, true},
-        Scenario{R"ptx(.file 1 "a .entry kernel() {}\)ptx", 0, false}}) {
-    CAPTURE(ptx, ordinal, kernel);
+  for (const auto &[moduleIndex, kernel, resolves] :
+       {Scenario{0, "kernel", true}, Scenario{1, "kernel", false},
+        Scenario{0, "", false}, Scenario{0, {"a\0b", 3}, false}}) {
+    CAPTURE(moduleIndex, kernel);
     Artifacts artifacts;
     mlir::MLIRContext context;
-    auto module = makeCudaExecutable(context, ptx, ordinal, kernel);
+    auto module = makeCudaExecutable(context, ptx, moduleIndex, kernel);
 
     std::string diagnostic;
     mlir::ScopedDiagnosticHandler handler(
@@ -746,7 +740,7 @@ TEST_CASE("CUDA manifest resolves entries in the selected serialized image") {
       REQUIRE(exported->getString("entry") == llvm::StringRef(kernel));
     } else {
       REQUIRE(mlir::failed(result));
-      REQUIRE(diagnostic == "serialized CUDA export has no matching PTX entry");
+      REQUIRE(diagnostic == "invalid serialized CUDA module index or entry name");
       REQUIRE(!fs::exists(manifest));
     }
   }

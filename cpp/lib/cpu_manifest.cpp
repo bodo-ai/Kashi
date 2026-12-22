@@ -23,7 +23,7 @@ LogicalResult extractCpuBinary(IREE::HAL::ExecutableBinaryOp binary,
   if (!suffix) {
     return binary.emitError("expected a system LLVM CPU shared library");
   }
-  auto bytes = binaryBytes(binary, "CPU");
+  auto bytes = binaryBytes(binary, ManifestBackend::CPU);
   if (!bytes) {
     return failure();
   }
@@ -68,10 +68,8 @@ LogicalResult extractCpuBinary(IREE::HAL::ExecutableBinaryOp binary,
     auto name =
         StringAttr::get(binary.getContext(), exports->names[i]).getValue();
     const auto &attrs = exports->attrs[i];
-    KernelLocation location{*file, name,
-                            std::vector<uint64_t>(attrs.binding_count, 1),
-                            attrs.constant_count};
-    if (failed(recordLocation(binary, "CPU", locations, name,
+    KernelLocation location{*file, name, attrs.binding_count, attrs.constant_count};
+    if (failed(recordLocation(binary, ManifestBackend::CPU, locations, name,
                               std::move(location)))) {
       return failure();
     }

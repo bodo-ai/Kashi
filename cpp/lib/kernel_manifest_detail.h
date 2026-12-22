@@ -27,13 +27,27 @@ collectTargets(mlir::ModuleOp module, const std::filesystem::path &directory,
 
 namespace kashi::detail {
 
+enum class ManifestBackend { CUDA, HIP, CPU };
+
+inline llvm::StringRef backendName(ManifestBackend backend) {
+  switch (backend) {
+  case ManifestBackend::CUDA:
+    return "CUDA";
+  case ManifestBackend::HIP:
+    return "HIP";
+  case ManifestBackend::CPU:
+    return "CPU";
+  }
+  llvm_unreachable("unknown manifest backend");
+}
+
 struct KernelLocation {
   // Image filename relative to the artifact directory.
   std::string file;
   // Actual entry symbol, kept alive by the HAL binary or the MLIR context.
   llvm::StringRef entry;
-  std::vector<uint64_t> alignments;
-  uint32_t constantCount = 0;
+  size_t bindingCount;
+  uint32_t constantWordCount = 0;
 };
 
 mlir::LogicalResult readSignature(mlir::Operation *function,
@@ -57,9 +71,6 @@ extractCudaBinary(mlir::iree_compiler::IREE::HAL::ExecutableBinaryOp binary,
                   llvm::StringMap<KernelLocation> &locations);
 
 #ifdef KASHI_ENABLE_ROCM_CODEGEN
-mlir::LogicalResult checkHipTarget(mlir::Operation *function,
-                                   KernelIdentity &identity);
-
 /// Write the HSACO images and index their ELF entries by stable export name.
 mlir::LogicalResult
 extractHipBinary(mlir::iree_compiler::IREE::HAL::ExecutableBinaryOp binary,

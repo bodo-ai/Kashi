@@ -1,11 +1,7 @@
 #include "binary_detail.h"
-#include "kashi/kernel_manifest.h"
-
-#include <algorithm>
 
 #include "iree/schemas/hip_executable_def_reader.h"
 #include "iree/schemas/hip_executable_def_verifier.h"
-#include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Object/ELF.h"
@@ -13,63 +9,6 @@
 namespace kashi::detail {
 using namespace mlir;
 using namespace mlir::iree_compiler;
-
-LogicalResult checkHipTarget(Operation *function, KernelIdentity &identity) {
-  using Dialect = LLVM::LLVMDialect;
-  using ROCDL = mlir::ROCDL::ROCDLDialect;
-  auto kernel = dyn_cast<LLVM::LLVMFuncOp>(function);
-  if (!kernel ||
-      !function->hasAttrOfType<UnitAttr>(ROCDL::getKernelFuncAttrName())) {
-    return function->emitError("expected a ROCDL kernel for ")
-           << identity.stableName;
-  }
-  auto type = kernel.getFunctionType();
-  size_t bindings = identity.alignments.size();
-  if (!isa<LLVM::LLVMVoidType>(type.getReturnType()) || type.isVarArg() ||
-      type.getNumParams() != bindings + identity.constantCount) {
-    return kernel.emitError("invalid ROCDL kernel signature for ")
-           << identity.stableName;
-  }
-  auto signature = cast<FunctionOpInterface>(function);
-  for (auto [index, param] : llvm::enumerate(type.getParams())) {
-    auto ptr = dyn_cast<LLVM::LLVMPointerType>(param);
-    bool validType =
-        index < bindings
-            ? ptr && ptr.getAddressSpace() == ROCDL::kGlobalMemoryAddressSpace
-            : param.isSignlessInteger(32);
-    if (!validType) {
-      return kernel.emitError("invalid ROCDL parameter type at index ")
-             << index;
-    }
-    for (auto attr : signature.getArgAttrs(index)) {
-      auto name = attr.getName().getValue();
-      if (name == Dialect::getAlignAttrName()) {
-        auto alignment = dyn_cast<IntegerAttr>(attr.getValue());
-        if (!ptr || !alignment || !alignment.getValue().isStrictlyPositive() ||
-            !alignment.getValue().isPowerOf2() ||
-            alignment.getValue().getActiveBits() > 64) {
-          return kernel.emitError("invalid ROCDL parameter alignment at index ")
-                 << index;
-        }
-        identity.alignments[index] = std::max(
-            identity.alignments[index], alignment.getValue().getZExtValue());
-        continue;
-      }
-      bool allowed = name == Dialect::getInRegAttrName() ||
-                     name == Dialect::getNoUndefAttrName() ||
-                     (ptr && (name == Dialect::getNoAliasAttrName() ||
-                              name == Dialect::getNonNullAttrName() ||
-                              name == Dialect::getReadonlyAttrName() ||
-                              name == Dialect::getWriteOnlyAttrName() ||
-                              name == Dialect::getNoCaptureAttrName()));
-      if (!allowed || !isa<UnitAttr>(attr.getValue())) {
-        return kernel.emitError("unsupported ROCDL parameter attribute ")
-               << name;
-      }
-    }
-  }
-  return success();
-}
 
 namespace {
 using HipEntries = llvm::DenseSet<StringRef>;
@@ -139,7 +78,8 @@ LogicalResult extractHipBinary(IREE::HAL::ExecutableBinaryOp binary,
                                size_t &nextImage,
                                llvm::StringMap<KernelLocation> &locations) {
   auto flatbuffer =
-      readGpuHeader(binary, "HIP", iree_hal_hip_ExecutableDef_file_identifier);
+      readGpuHeader(binary, ManifestBackend::HIP,
+                    iree_hal_hip_ExecutableDef_file_identifier);
   if (!flatbuffer) {
     return failure();
   }
@@ -171,12 +111,12 @@ LogicalResult extractHipBinary(IREE::HAL::ExecutableBinaryOp binary,
   }
   for (size_t i = 0, e = iree_hal_hip_ExportDef_vec_len(exports); i < e; ++i) {
     auto entry = iree_hal_hip_ExportDef_vec_at(exports, i);
-    auto ordinal = iree_hal_hip_ExportDef_module_ordinal(entry);
+    auto moduleIndex = iree_hal_hip_ExportDef_module_ordinal(entry);
     auto kernel = iree_hal_hip_ExportDef_kernel_name(entry);
     auto name = kernel ? StringRef(kernel, flatbuffers_string_len(kernel))
                        : StringRef();
-    if (!validGpuEntry(ordinal, images.size(), name) ||
-        !images[ordinal].entries.contains(name)) {
+    if (!validGpuEntry(moduleIndex, images.size(), name) ||
+        !images[moduleIndex].entries.contains(name)) {
       return binary.emitError(
                  "serialized HIP export has no matching HSACO entry: ")
              << name;
@@ -187,10 +127,9 @@ LogicalResult extractHipBinary(IREE::HAL::ExecutableBinaryOp binary,
         original ? StringRef(original, flatbuffers_string_len(original)) : name;
     auto bindings = iree_hal_hip_BindingBits_vec_len(
         iree_hal_hip_ExportDef_binding_flags(entry));
-    KernelLocation location{images[ordinal].file, name,
-                            std::vector<uint64_t>(bindings, 1),
+    KernelLocation location{images[moduleIndex].file, name, bindings,
                             iree_hal_hip_ExportDef_constant_count(entry)};
-    if (failed(recordLocation(binary, "HIP", locations, stable,
+    if (failed(recordLocation(binary, ManifestBackend::HIP, locations, stable,
                               std::move(location)))) {
       return failure();
     }

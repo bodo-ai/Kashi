@@ -10,6 +10,7 @@
 #include "mlir/Dialect/Affine/IR/AffineDialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Parser/Parser.h"
 
 namespace {
@@ -90,12 +91,87 @@ TEST_CASE("HAL constant counts need no host image") {
   auto op = grids.add(fixedGrid);
   op.setWorkgroupSizeAttr(grids.builder.getIndexArrayAttr({64, 2, 1}));
   op.setWorkgroupLocalMemoryAttr(grids.builder.getIndexAttr(256));
-  REQUIRE(succeeded(grids.compile(kashi::IreeBackend::CUDA)));
+  REQUIRE(succeeded(grids.compile()));
   auto &record = grids.records.front();
   CHECK(std::get<Counts>(record.grid) == Counts{4, 2, 2});
   CHECK(record.workgroupSize == Counts{64, 2, 1});
-  CHECK(record.localMemory == 256);
+  CHECK(record.workgroupLocalMemoryBytes == 256);
   CHECK(fs::is_empty(grids.dir));
+}
+
+TEST_CASE("GPU exports validate the lowered LLVM definition before linking") {
+  Grids grids;
+  auto &builder = grids.builder;
+  auto &context = grids.context;
+  context.loadDialect<LLVM::LLVMDialect>();
+  auto op = grids.add(fixedGrid);
+  op.setWorkgroupSizeAttr(builder.getIndexArrayAttr({64, 1, 1}));
+  auto &identity = grids.records.front();
+  identity.alignments = {8, 32};
+  identity.constantWordCount = 1;
+  auto backend = kashi::IreeBackend::CUDA;
+  auto global = LLVM::LLVMPointerType::get(&context, 1);
+  SmallVector<Type> params{global, global, builder.getI32Type()};
+  Type result = LLVM::LLVMVoidType::get(&context);
+  Attribute marker;
+  Attribute alignment = builder.getI32IntegerAttr(16);
+  StringRef attribute = "llvm.noalias";
+  unsigned index = 0;
+  bool accepted = false;
+  bool declaration = false;
+  bool variadic = false;
+  SECTION("CUDA needs no kernel marker") { accepted = true; }
+  SECTION("unused binding") {
+    attribute = "llvm.readnone";
+    accepted = true;
+  }
+  SECTION("declaration only") { declaration = true; }
+  SECTION("variadic") { variadic = true; }
+  SECTION("nonvoid") { result = builder.getI32Type(); }
+  SECTION("wrong count") { identity.constantWordCount = 2; }
+  SECTION("wrong address space") {
+    params[0] = LLVM::LLVMPointerType::get(&context, 3);
+  }
+  SECTION("constant before binding") { std::swap(params[0], params[2]); }
+  SECTION("wrong constant type") { params[2] = builder.getI64Type(); }
+  SECTION("unsupported attribute") { attribute = "llvm.byval"; }
+  SECTION("zero alignment") { alignment = builder.getI32IntegerAttr(0); }
+  SECTION("non-power-of-two alignment") {
+    alignment = builder.getI32IntegerAttr(3);
+  }
+  SECTION("noninteger alignment") { alignment = builder.getUnitAttr(); }
+  SECTION("constant alignment") { index = 2; }
+#ifdef KASHI_ENABLE_ROCM_CODEGEN
+  SECTION("HIP requires a unit kernel marker") {
+    backend = kashi::IreeBackend::ROCM;
+    SECTION("missing marker") {}
+    SECTION("disabled marker") { marker = builder.getBoolAttr(false); }
+    SECTION("marked HIP kernel") {
+      marker = builder.getUnitAttr();
+      attribute = "llvm.inreg";
+      accepted = true;
+    }
+  }
+#endif
+  builder.setInsertionPointToEnd(&grids.variant.getBlock());
+  auto inner = ModuleOp::create(builder, grids.loc);
+  builder.setInsertionPointToStart(inner.getBody());
+  auto type = LLVM::LLVMFunctionType::get(result, params, variadic);
+  auto kernel = LLVM::LLVMFuncOp::create(builder, grids.loc, op.getSymName(), type);
+  if (!declaration) {
+    builder.setInsertionPointToStart(kernel.addEntryBlock(builder));
+    LLVM::ReturnOp::create(builder, grids.loc, ValueRange{});
+  }
+  if (marker) {
+    kernel->setAttr("rocdl.kernel", marker);
+  }
+  kernel.setArgAttr(0, attribute, builder.getUnitAttr());
+  kernel.setArgAttr(index, "llvm.align", alignment);
+  kernel.setArgAttr(1, "llvm.align", builder.getI32IntegerAttr(16));
+  REQUIRE(succeeded(grids.compile(backend)) == accepted);
+  if (accepted) {
+    CHECK(identity.alignments == std::vector<uint64_t>{16, 32});
+  }
 }
 
 TEST_CASE("HAL host grids preserve arithmetic and isolate invalid workloads") {
@@ -120,6 +196,15 @@ TEST_CASE("HAL host grids preserve arithmetic and isolate invalid workloads") {
     %one = arith.constant 1 : index
     return %x, %one, %one : index, index, index
   )mlir");
+  grids.add(R"mlir(
+    %a = arith.index_cast %n : index to i64
+    %b = arith.index_cast %d : index to i64
+    %sum, %carry = arith.addui_extended %a, %b : i64, i1
+    %x = arith.index_cast %sum : i64 to index
+    %y = arith.index_castui %carry : i1 to index
+    %z = arith.shli %n, %d : index
+    return %x, %y, %z : index, index, index
+  )mlir");
   REQUIRE(succeeded(grids.compile()));
   CHECK(isa<HAL::ReturnOp>(original.getWorkgroupCountBody()->getTerminator()));
   CHECK(std::get<Counts>(grids.records.front().grid) == Counts{4, 2, 2});
@@ -130,7 +215,7 @@ TEST_CASE("HAL host grids preserve arithmetic and isolate invalid workloads") {
   auto run = [&](size_t i, std::array<int64_t, 2> input) {
     const auto &grid = std::get<kashi::DynamicGrid>(grids.records[i].grid);
     REQUIRE(grid.file == file);
-    REQUIRE(grid.workloadCount == 2);
+    REQUIRE(grid.workloadArgCount == 2);
     auto fn = reinterpret_cast<void (*)(const int64_t *, int64_t *)>(
         dlsym(handle.get(), grid.entry.c_str()));
     REQUIRE(fn);
@@ -152,6 +237,10 @@ TEST_CASE("HAL host grids preserve arithmetic and isolate invalid workloads") {
   CHECK(run(3, {128, 64}) == Counts{2, 1, 1});
   CHECK(run(3, {129, 64}) == Counts{3, 1, 1});
   CHECK(run(3, {INT64_C(1) << 40, INT64_C(1) << 32}) == Counts{256, 1, 1});
+  CHECK(run(4, {3, 2}) == Counts{5, 0, 12});
+  CHECK(run(4, {-1, 1}) == Counts{0, 1, -2});
+  CHECK(run(4, {1, 64}) == invalid);
+  CHECK(run(4, {1, -1}) == invalid);
 }
 
 TEST_CASE("Invalid HAL launches fail before host linking") {
@@ -164,6 +253,11 @@ TEST_CASE("Invalid HAL launches fail before host linking") {
   SECTION("duplicate target") {
     auto op = grids.add(fixedGrid);
     grids.add(fixedGrid).setSymNameAttr(op.getSymNameAttr());
+  }
+  SECTION("missing GPU definition") {
+    backend = kashi::IreeBackend::CUDA;
+    grids.add(fixedGrid).setWorkgroupSizeAttr(
+        grids.builder.getIndexArrayAttr({64, 1, 1}));
   }
   SECTION("missing GPU dimensions") {
     backend = kashi::IreeBackend::CUDA;
@@ -198,6 +292,16 @@ TEST_CASE("Invalid HAL launches fail before host linking") {
   SECTION("short return") {
     grids.add(fixedGrid).getWorkgroupCountBody()->getTerminator()->eraseOperand(
         1);
+  }
+  SECTION("floating point arithmetic") {
+    grids.add("%x = arith.constant 1.0 : f32\n return %n,%n,%d : index,index,index");
+  }
+  SECTION("wide integer") {
+    grids.add("%x = arith.constant 1 : i128\n return %n,%n,%d : index,index,index");
+  }
+  SECTION("vector arithmetic") {
+    grids.add("%x = arith.constant dense<1> : vector<2xi32>\n"
+              "return %n,%n,%d : index,index,index");
   }
   SECTION("negative count") {
     grids.add(

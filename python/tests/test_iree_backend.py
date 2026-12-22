@@ -202,9 +202,18 @@ def test_compile_iree_fx_reassembles_real_ptx_and_custom_boundary(
         path = compiled.artifact_dir / kernel["file"]
         linked_files.add(path)
         assert path in compiled.ptx_files
-        assert re.search(
-            rf"\.entry\s+{re.escape(kernel['entry'])}\s*\(", path.read_text()
+        entry = re.search(
+            rf"\.entry\s+{re.escape(kernel['entry'])}\s*\(([^)]*)\)", path.read_text()
         )
+        assert entry
+        params = [p.split() for p in entry[1].split(",") if p.strip()]
+        alignments = kernel["binding_alignments"]
+        assert len(params) == len(alignments) + kernel["constant_count"]
+        for i, alignment in enumerate(alignments):
+            assert params[i][:5] == [".param", ".u64", ".ptr", ".global", ".align"]
+            assert alignment % int(params[i][5]) == 0
+        for param in params[len(alignments) :]:
+            assert param[:2] == [".param", ".b32"]
         assert node.meta["iree_ptx_file"] == path
         assert node.meta["iree_ptx_entry"] == kernel["entry"]
         assert node.meta["iree_stable_export"] == kernel["stable"]
