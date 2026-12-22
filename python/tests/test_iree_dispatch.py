@@ -87,10 +87,11 @@ def test_missing_metadata_requires_recompilation(tmp_path, field):
         ("grid", [0, 1 << 32, 1]),
         ("grid", [1, 1, 1.5]),
         ("grid", {"file": "grid.so", "entry": "grid", "workload_count": 1}),
-        ("grid", {"file": "grid.o", "entry": "grid"}),
-        ("grid", {"file": "grid.o", "entry": "grid", "workload_count": -1}),
+        ("grid", {"file": "grid.o", "entry": "grid", "workload_count": 1}),
+        ("grid", {"file": "grid.bc", "entry": "grid"}),
+        ("grid", {"file": "grid.bc", "entry": "grid", "workload_count": -1}),
         ("grid", {"file": "", "entry": "grid", "workload_count": 1}),
-        ("grid", {"file": "grid.o", "entry": "", "workload_count": 1}),
+        ("grid", {"file": "grid.bc", "entry": "", "workload_count": 1}),
     ],
 )
 def test_invalid_layout_rejected_before_loading_images(tmp_path, field, value):
@@ -222,10 +223,10 @@ def _launch_files(compiled, directory, backend):
     records = [record for group in exports.values() for record in group.values()]
     grids = [record["grid"] for record in records if isinstance(record["grid"], dict)]
     assert len(grids) >= 2 and len(grids) < len(records)
-    assert {grid["file"] for grid in grids} == {"grid.o"}
+    assert {grid["file"] for grid in grids} == {"grid.bc"}
     assert len({grid["entry"] for grid in grids}) == len(grids)
     shutil.copy(manifest_path, directory)
-    for file in {record["file"] for record in records} | {"grid.o"}:
+    for file in {record["file"] for record in records} | {"grid.bc"}:
         shutil.copy(compiled.artifact_dir / file, directory)
     manifest = _KernelManifest(directory, backend)
     for executable, group in exports.items():
@@ -244,18 +245,18 @@ def _launch_files(compiled, directory, backend):
     return manifest
 
 
-def test_grid_object_errors_and_callable_lifetime(tmp_path):
-    grid = {"file": "grid.o", "entry": "missing_grid", "workload_count": 1}
+def test_grid_bitcode_errors_and_callable_lifetime(tmp_path):
+    grid = {"file": "grid.bc", "entry": "missing_grid", "workload_count": 1}
     _write_manifest(tmp_path, _record() | {"grid": grid})
     manifest = _KernelManifest(tmp_path, "cpu")
     record = manifest.record("original", "alias")
-    path = tmp_path / "grid.o"
-    path.write_bytes(b"not an object")
-    with pytest.raises(RuntimeError, match="original::alias:.*grid.o.*missing_grid"):
+    path = tmp_path / "grid.bc"
+    path.write_bytes(b"not bitcode")
+    with pytest.raises(RuntimeError, match="original::alias:.*grid.bc.*missing_grid"):
         manifest.grid(record)
     compiled = _compile_mixed(tmp_path / "compiled")
-    shutil.copy(compiled.artifact_dir / "grid.o", path)
-    with pytest.raises(RuntimeError, match="original::alias:.*grid.o.*missing_grid"):
+    shutil.copy(compiled.artifact_dir / "grid.bc", path)
+    with pytest.raises(RuntimeError, match="original::alias:.*grid.bc.*missing_grid"):
         create_cpu_kernel("original", "alias", artifact_dir=tmp_path, manifest=manifest)
     exports = json.loads(compiled.kernel_manifest.read_text())
     grid = next(

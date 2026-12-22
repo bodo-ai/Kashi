@@ -19,7 +19,7 @@ include(cmake/KashiIreeSetup.cmake)
 set(KASHI_LIB_SOURCES
   cpp/lib/cpu_manifest.cpp
   cpp/lib/cuda_manifest.cpp
-  cpp/lib/grid_object.cpp
+  cpp/lib/grid_module.cpp
   cpp/lib/iree_compiler.cpp
   cpp/lib/iree_partition.cpp
   cpp/lib/kernel_grid.cpp
@@ -51,7 +51,7 @@ else()
     MLIRAffineToStandard MLIRArithTransforms MLIRArithToLLVM MLIRFuncToLLVM
     MLIRReconcileUnrealizedCasts MLIRLLVMToLLVMIRTranslation MLIRTargetLLVMIRExport
     MLIRBuiltinToLLVMIRTranslation
-    LLVMOrcJIT LLVMJITLink
+    LLVMBitReader LLVMBitWriter LLVMOrcJIT LLVMJITLink
     iree::compiler::Dialect::VM::Target::Bytecode
     iree::hal::utils::executable_header
     iree::schemas::cuda_executable_def_c_fbs

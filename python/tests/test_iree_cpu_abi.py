@@ -126,12 +126,12 @@ def test_cpu_kernel_rejects_inconsistent_dispatch_metadata(
         kernel(torch.zeros(4), **(metadata | overrides))
 
 
-def test_missing_grid_object_identifies_export(cpu_relu_artifacts, tmp_path):
+def test_missing_grid_bitcode_identifies_export(cpu_relu_artifacts, tmp_path):
     directory, executable, export, record = cpu_relu_artifacts
     image = record["file"]
     (tmp_path / image).symlink_to(directory / image)
     grid = {
-        "file": "grid.o",
+        "file": "grid.bc",
         "entry": "absent_grid_entry",
         "workload_count": 1,
     }

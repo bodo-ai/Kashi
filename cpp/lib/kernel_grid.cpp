@@ -3,10 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
-#include <memory>
-#include <string>
 
-#include "kashi/grid_object.h"
 #include "kashi/kernel_manifest.h"
 #include "mlir/Conversion/AffineToStandard/AffineToStandard.h"
 #include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
@@ -26,14 +23,9 @@
 #include "mlir/Target/LLVMIR/Export.h"
 #include "mlir/Transforms/Passes.h"
 #include "llvm/ADT/SmallVectorExtras.h"
+#include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/IR/LLVMContext.h"
-#include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
-#include "llvm/MC/TargetRegistry.h"
-#include "llvm/Support/FileSystem.h"
-#include "llvm/Support/ToolOutputFile.h"
-#include "llvm/Target/TargetMachine.h"
-#include "llvm/TargetParser/Host.h"
 
 namespace kashi::detail {
 namespace {
@@ -41,7 +33,7 @@ using namespace mlir;
 namespace HAL = mlir::iree_compiler::IREE::HAL;
 namespace fs = std::filesystem;
 
-constexpr char gridObject[] = "grid.o";
+constexpr char gridBitcode[] = "grid.bc";
 
 /// Extract IREE's workgroup size calculation into a standalone function we can call
 LogicalResult extractGridFunction(ModuleOp host,
@@ -92,7 +84,7 @@ LogicalResult extractGridFunction(ModuleOp host,
       b.clone(op, mapping);
     }
   }
-  identity.grid = DynamicGrid{gridObject, std::move(entry), workloads.size()};
+  identity.grid = DynamicGrid{gridBitcode, std::move(entry), workloads.size()};
   return success();
 }
 
@@ -149,7 +141,7 @@ LogicalResult classifyGrid(SymbolTable &symbols, KernelIdentity &identity) {
   return success();
 }
 
-LogicalResult emitObject(ModuleOp host, const fs::path &directory) {
+LogicalResult emitBitcode(ModuleOp host, const fs::path &directory) {
   auto *context = host.getContext();
   registerBuiltinDialectTranslation(*context);
   registerLLVMDialectTranslation(*context);
@@ -165,41 +157,8 @@ LogicalResult emitObject(ModuleOp host, const fs::path &directory) {
   if (!ir) {
     return host.emitError("cannot translate host grid module to LLVM IR");
   }
-  if (!initializeGridTarget()) {
-    return host.emitError("native LLVM code generation unavailable for grid");
-  }
-  llvm::Triple triple(llvm::sys::getProcessTriple());
-  std::string error;
-  auto *target = llvm::TargetRegistry::lookupTarget(triple, error);
-  if (!target) {
-    return host.emitError("cannot resolve host grid target: ") << error;
-  }
-  std::unique_ptr<llvm::TargetMachine> machine(target->createTargetMachine(
-      triple, "generic", "", llvm::TargetOptions(), llvm::Reloc::PIC_));
-  if (!machine) {
-    return host.emitError("cannot create native grid target machine");
-  }
-  ir->setTargetTriple(triple);
-  ir->setDataLayout(machine->createDataLayout());
-  std::error_code ec;
-  llvm::ToolOutputFile object((directory / gridObject).string(), ec,
-                              llvm::sys::fs::OF_None);
-  if (ec) {
-    return host.emitError("cannot open grid object: ") << ec.message();
-  }
-  llvm::legacy::PassManager codegen;
-  if (machine->addPassesToEmitFile(codegen, object.os(), nullptr,
-                                   llvm::CodeGenFileType::ObjectFile)) {
-    return host.emitError("cannot generate native grid object");
-  }
-  codegen.run(*ir);
-  object.os().close();
-  if (object.os().has_error()) {
-    object.os().clear_error();
-    return host.emitError("cannot write grid object");
-  }
-  object.keep();
-  return success();
+  return writeFile(host, directory / gridBitcode,
+                   [&](auto &out) { llvm::WriteBitcodeToFile(*ir, out); });
 }
 
 } // namespace
@@ -228,7 +187,7 @@ LogicalResult compileGrids(ModuleOp module, const fs::path &directory,
       return failure();
     }
   }
-  return host->getBody()->empty() ? success() : emitObject(*host, directory);
+  return host->getBody()->empty() ? success() : emitBitcode(*host, directory);
 }
 
 } // namespace kashi::detail

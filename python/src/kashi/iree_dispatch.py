@@ -159,7 +159,7 @@ def _decode(raw, backend, executable, export):
     )
     grid = raw.get("grid")
     if isinstance(grid, dict):
-        if grid.get("file") != "grid.o":
+        if grid.get("file") != "grid.bc":
             _invalid(label, "grid.file")
         grid = _DynamicGrid(
             grid["file"],
@@ -190,7 +190,7 @@ class _KernelManifest:
         self.directory = Path(directory)
         self.backend = backend
         self._records = None
-        self._grid_object = None
+        self._grid_module = None
         self._functions = {}
         self._images = {}
 
@@ -230,16 +230,16 @@ class _KernelManifest:
             return lambda workload: grid
         if grid.entry not in self._functions:
             try:
-                if self._grid_object is None:
-                    self._grid_object = _native._GridObject(self.directory / grid.file)
-                address = self._grid_object.lookup(grid.entry)
+                if self._grid_module is None:
+                    self._grid_module = _native._GridModule(self.directory / grid.file)
+                address = self._grid_module.lookup(grid.entry)
             except RuntimeError as error:
                 raise RuntimeError(
                     f"{record.label}: cannot load grid {grid.file} entry {grid.entry}: {error}"
                 ) from error
             self._functions[grid.entry] = _GridABI(address)
         return _GridFunction(
-            self._grid_object,
+            self._grid_module,
             self._functions[grid.entry],
             grid.workload_count,
             record.label,
@@ -252,8 +252,8 @@ _GridABI = ctypes.CFUNCTYPE(
 
 
 class _GridFunction:
-    def __init__(self, grid_object, function, workload_count, label):
-        self.grid_object = grid_object
+    def __init__(self, grid_module, function, workload_count, label):
+        self.grid_module = grid_module
         self.function = function
         self.workload_count = workload_count
         self.label = label

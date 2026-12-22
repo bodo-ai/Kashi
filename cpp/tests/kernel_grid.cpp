@@ -6,7 +6,7 @@
 
 #include "iree/compiler/Dialect/HAL/IR/HALDialect.h"
 #include "iree/compiler/Dialect/HAL/IR/HALOps.h"
-#include "kashi/grid_object.h"
+#include "kashi/grid_module.h"
 #include "mlir/Dialect/Affine/IR/AffineDialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -218,14 +218,14 @@ TEST_CASE("HAL host grids preserve IREE arithmetic for valid workloads") {
   CHECK(isa<HAL::ReturnOp>(original.getWorkgroupCountBody()->getTerminator()));
   CHECK(std::get<Counts>(grids.records.front().grid) == Counts{4, 2, 2});
   const auto &file = std::get<kashi::DynamicGrid>(grids.records[1].grid).file;
-  REQUIRE(file == "grid.o");
-  kashi::GridObject object(grids.dir / file);
-  REQUIRE_THROWS_AS(object.lookup("missing_grid"), std::runtime_error);
+  REQUIRE(file == "grid.bc");
+  kashi::GridModule module(grids.dir / file);
+  REQUIRE_THROWS_AS(module.lookup("missing_grid"), std::runtime_error);
   auto run = [&](size_t i, std::array<int64_t, 2> input) {
     const auto &grid = std::get<kashi::DynamicGrid>(grids.records[i].grid);
     REQUIRE(grid.file == file);
     REQUIRE(grid.workloadArgCount == 2);
-    auto fn = object.lookup(grid.entry);
+    auto fn = module.lookup(grid.entry);
     Counts result{};
     fn(input.data(), result.data());
     return result;
@@ -243,7 +243,7 @@ TEST_CASE("HAL host grids preserve IREE arithmetic for valid workloads") {
   CHECK(run(5, {15, 1}) == Counts{7, 1, 1});
 }
 
-TEST_CASE("Invalid HAL launches fail before host object emission") {
+TEST_CASE("Invalid HAL launches fail before grid bitcode emission") {
   Grids grids;
   auto backend = kashi::IreeBackend::LLVMCPU;
   SECTION("missing body") { grids.add(""); }

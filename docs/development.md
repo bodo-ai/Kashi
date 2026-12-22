@@ -150,9 +150,10 @@ ROCm is selected automatically when `/dev/kfd` exists, or set
 `KASHI_ENABLE_ROCM=1` when building without an AMD device. An SDK built with
 ROCm codegen can also compile ROCm graphs.
 Direct launches use `kernel_manifest.json` and the linked kernel images. Dynamic
-workgroup counts also require the generated host object (`grid.o`). Recompile
-old artifacts before loading them. LLVM ORC loads this native code in memory;
-grid compilation and loading require no external linker or SDK discovery.
+workgroup counts also require the generated LLVM bitcode (`grid.bc`). Recompile
+old artifacts before loading them. LLVM ORC compiles the module for the host
+on first grid lookup. Bound kernels reuse the generated code without invoking
+an external linker or discovering an SDK.
 ROCm compilation invokes IREE's packaged `iree-lld` executable. Kashi temporarily
 prepends its directory to the process-wide `PATH` while compiling, then restores
 the previous value; other threads launching processes can observe that change.
