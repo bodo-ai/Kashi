@@ -24,6 +24,7 @@ set(KASHI_LIB_SOURCES
   cpp/lib/kernel_manifest.cpp)
 if(IREE_TARGET_BACKEND_ROCM)
   list(APPEND KASHI_LIB_SOURCES cpp/lib/hip_manifest.cpp)
+  set_property(SOURCE cpp/lib/hip_manifest.cpp APPEND PROPERTY COMPILE_OPTIONS -fno-rtti)
 endif()
 if(KASHI_COVERAGE)
   # Keep every translation unit in the test binary, even if no test calls it.

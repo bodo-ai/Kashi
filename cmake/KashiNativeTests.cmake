@@ -34,12 +34,19 @@ if(KASHI_TEST_SOURCES)
     target_include_directories(kashi_native_tests SYSTEM PRIVATE ${KASHI_IREE_INCLUDE_DIRS})
     target_link_libraries(kashi_native_tests PRIVATE
       kashi_core Catch2::Catch2WithMain
+      iree::compiler::Dialect::Flow::IR
       iree::compiler::Dialect::HAL::IR
+      iree::compiler::Dialect::TensorExt::IR
       iree::compiler::Utils
       iree::compiler::plugins::input::Torch::torch-mlir::TorchDialectIR
+      MLIRArithDialect
       MLIRFuncDialect
+      MLIRLinalgDialect
+      MLIRMathDialect
       MLIRParser
       MLIRSparseTensorDialect
+      MLIRTensorDialect
+      MLIRTransformUtils
       iree::schemas::cuda_executable_def_c_fbs
       iree::schemas::executable_debug_info_c_fbs)
   endif()
