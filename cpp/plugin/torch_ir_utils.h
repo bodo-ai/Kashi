@@ -11,6 +11,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
@@ -125,7 +126,7 @@ struct Gather {
 };
 
 /// Match a lowered last-axis gather: out[..., c] = source[..., indices[c]].
-/// Require an all-parallel linalg.generic of rank at least two that reads a
+/// Require an all-parallel linalg.generic of rank at least one that reads a
 /// rank-one i64 index tensor and yields a tensor.extract from a captured source
 /// in the same enclosing block. Leading coordinates keep their loop indices,
 /// or use zero for axes proven size one in both source and output, as in
@@ -224,16 +225,46 @@ inline bool hasCanonicalLayout(mlir::Value input) {
          constantInt(clone.getMemoryFormat()) == contiguousFormat;
 }
 
+/// Read schema-proven writes for an opaque call with fresh tensor/scalar
+/// results. Fresh results do not alias inputs, even when the call writes an
+/// output buffer. Containers and unknown/alias-returning calls keep the
+/// conservative analysis. Return a null attribute when the schema proof is
+/// missing or unsupported.
+inline mlir::DenseI64ArrayAttr getSchemaMutableOperands(mlir::Operation *op) {
+  using namespace mlir;
+  using namespace mlir::torch::Torch;
+  if (!op || !isa<OperatorOp>(op) ||
+      !op->getAttrOfType<UnitAttr>("kashi.schema_fresh_results")) {
+    return {};
+  }
+  auto writes =
+      op->getAttrOfType<DenseI64ArrayAttr>("kashi.schema_mutable_operands");
+  if (!writes ||
+      llvm::any_of(writes.asArrayRef(),
+                   [&](int64_t index) {
+                     return index < 0 || static_cast<uint64_t>(index) >=
+                                             op->getNumOperands();
+                   }) ||
+      llvm::any_of(op->getResultTypes(), [](Type type) {
+        return !isa<BaseTensorType>(type) && mayCarryAlias(type);
+      })) {
+    return {};
+  }
+  return writes;
+}
+
 /// Return a conservative set of values whose aliases can reach a mutation or
 /// an object-identity test.
 ///
 /// Seed the search at possible observers, then follow operand/result
 /// connections in both directions through operations without HasValueSemantics.
 /// That trait permits reasoning from values rather than tensor identity or
-/// shared storage; such operations stop this search. Other unfamiliar
-/// operations conservatively connect all alias-capable inputs and outputs,
-/// which can retain safe-to-remove views. This is not a precise storage-alias
-/// analysis, and it only supports the single, unnested block accepted by
+/// shared storage; such operations stop this search. Schema-proven fresh opaque
+/// results also stop alias propagation, while their written operands still seed
+/// observation. Other unfamiliar operations conservatively connect all
+/// alias-capable inputs and outputs, which can retain safe-to-remove views.
+/// This is not a precise storage-alias analysis, and it only supports the
+/// single, unnested block accepted by
 /// getStraightLineBody. Returns are handled separately by findEscapes because
 /// callers can observe returned metadata.
 inline llvm::DenseSet<mlir::Value> findObservedAliases(mlir::Block &body) {
@@ -251,7 +282,8 @@ inline llvm::DenseSet<mlir::Value> findObservedAliases(mlir::Block &body) {
 
   auto visit = [&](Operation *op) {
     if (!op || op->hasTrait<TorchTraits::HasValueSemantics>() ||
-        isa<func::ReturnOp>(op) || !visited.insert(op).second) {
+        isa<func::ReturnOp>(op) || !visited.insert(op).second ||
+        getSchemaMutableOperands(op)) {
       return;
     }
     // A read-only view still connects its result to the source tensor's
@@ -270,6 +302,13 @@ inline llvm::DenseSet<mlir::Value> findObservedAliases(mlir::Block &body) {
   };
 
   for (Operation &op : body.without_terminator()) {
+    if (auto writes = getSchemaMutableOperands(&op)) {
+      // Read-only operands cannot observe a mutation to a fresh output buffer.
+      for (int64_t index : writes.asArrayRef()) {
+        mark(op.getOperand(index));
+      }
+      continue;
+    }
     // The Python-graph importer can use vtensor (value-tensor) types even at
     // runtime calls that mutate tensors. The type alone is therefore not a
     // no-mutation guarantee: use operation traits and memory effects, and also

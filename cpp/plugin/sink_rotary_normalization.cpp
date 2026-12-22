@@ -1,5 +1,6 @@
 #include "sink_rotary_normalization.h"
 #include "../lib/iree_dtype_cast.h"
+#include "optimization_pass.h"
 #include "torch_ir_utils.h"
 
 #include "mlir/IR/BuiltinOps.h"
@@ -17,7 +18,8 @@ using namespace kashi::torch_ir;
 /// changing them; the later Linalg fusion pass checks the numerical recipe.
 /// Do not collect driver-side _to_copy conversions, which may handle strides.
 /// The caller restores original block order before moving the collected ops.
-SmallVector<Operation *, 10> normChain(Value normalized) {
+/// Set shapeSource only when broadcasting cannot change the raw head shape.
+SmallVector<Operation *, 10> normChain(Value normalized, Value &shapeSource) {
   auto type = dyn_cast<ValueTensorType>(normalized.getType());
   if (!type || !type.hasSizes() || type.getSizes().size() != 3 ||
       !type.hasDtype() || !type.getDtype().isBF16()) {
@@ -74,6 +76,24 @@ SmallVector<Operation *, 10> normChain(Value normalized) {
     chain.push_back(gain);
     appendPromotion(gain.getSelf());
   }
+  auto wideType = dyn_cast<ValueTensorType>(scaled.getSelf().getType());
+  auto gainType = dyn_cast<ValueTensorType>(weighted.getOther().getType());
+  bool keepdim;
+  if (wideType && wideType.hasSizes() &&
+      wideType.getSizes() == type.getSizes() && gainType &&
+      gainType.hasSizes() && gainType.getSizes().size() == 1 &&
+      type.getSizes().back() > 0 &&
+      gainType.getSizes().front() == type.getSizes().back() &&
+      matchPattern(mean.getKeepdim(), m_TorchConstantBool(&keepdim)) &&
+      keepdim) {
+    // A last-axis, keepdim reduction and channel-only gain preserve every
+    // extent. Read metadata before widening so its user cannot pin the cast.
+    shapeSource = scaled.getSelf();
+    auto widen = shapeSource.getDefiningOp<AtenToDtypeOp>();
+    if (widen && llvm::is_contained(chain, widen.getOperation())) {
+      shapeSource = widen.getSelf();
+    }
+  }
   return chain;
 }
 
@@ -83,6 +103,8 @@ SmallVector<Operation *, 10> normChain(Value normalized) {
 /// put it in a different compiled segment: the lookup can remain in the
 /// Python driver and split the graph. Move the matched producers next to
 /// their rotary readers before partitioning; see specs/partitioning.md.
+/// Size-only readers use the raw head's identical shape, not its elements.
+/// Unlike an earlier data reader, they need not force normalized storage.
 ///
 /// Before (abridged Torch IR; scalar/default operands omitted):
 /// \code
@@ -125,7 +147,7 @@ SmallVector<Operation *, 10> normChain(Value normalized) {
 /// Moving only within a straight-line block preserves operand availability.
 /// This target-independent move enables fusion but does not itself merge
 /// segments, remove the lookup, or assign GPU threads.
-void sinkNormalization(AtenAddTensorOp rotated,
+bool sinkNormalization(AtenAddTensorOp rotated,
                        const llvm::DenseSet<Value> &observed) {
   auto direct = rotated.getSelf().getDefiningOp<AtenMulTensorOp>();
   auto sign = rotated.getOther().getDefiningOp<AtenWhereSelfOp>();
@@ -134,28 +156,34 @@ void sinkNormalization(AtenAddTensorOp rotated,
   auto partner = cross ? cross.getSelf().getDefiningOp<AtenIndexSelectOp>()
                        : AtenIndexSelectOp{};
   if (!direct || !partner || partner.getSelf() != direct.getSelf()) {
-    return;
+    return false;
   }
   Value normalized = direct.getSelf();
+  Value shapeSource;
+  auto chain = normChain(normalized, shapeSource);
+  if (chain.empty()) {
+    return false;
+  }
+  llvm::SmallPtrSet<Operation *, 4> shapeQueries;
   Operation *first = direct;
   for (Operation *user : normalized.getUsers()) {
     if (user->getBlock() != rotated->getBlock()) {
-      return;
+      return false;
+    }
+    if (shapeSource && isa<AtenSizeOp, AtenSizeIntOp>(user)) {
+      shapeQueries.insert(user);
+      continue;
     }
     if (user != direct && user != partner) {
       auto tail = dyn_cast<AtenWhereSelfOp>(user);
       if (!tail || tail.getSelf() != rotated.getResult() ||
           tail.getOther() != normalized) {
-        return;
+        return false;
       }
     }
     if (user->isBeforeInBlock(first)) {
       first = user;
     }
-  }
-  auto chain = normChain(normalized);
-  if (chain.empty()) {
-    return;
   }
   llvm::SmallPtrSet<Operation *, 10> members(chain.begin(), chain.end());
   for (Operation *op : chain) {
@@ -165,23 +193,48 @@ void sinkNormalization(AtenAddTensorOp rotated,
           return observed.contains(v) ||
                  llvm::any_of(v.getUsers(), [&](Operation *user) {
                    return !members.contains(user) &&
+                          !shapeQueries.contains(user) &&
                           (user->getBlock() != first->getBlock() ||
                            user->isBeforeInBlock(first));
                  });
         })) {
-      return;
+      return false;
+    }
+  }
+  bool changed = false;
+  for (Operation *query : shapeQueries) {
+    if (query->getOperand(0) != shapeSource) {
+      query->setOperand(0, shapeSource);
+      changed = true;
     }
   }
   // Traverse in original topological order, which also handles shared inputs.
   llvm::sort(chain,
              [](Operation *a, Operation *b) { return a->isBeforeInBlock(b); });
-  for (Operation *op : chain) {
-    op->moveBefore(first);
+  // Already contiguous producers need no move. Moving them one at a time
+  // would temporarily reorder the chain without changing its final position.
+  Operation *next = first;
+  bool contiguous = true;
+  for (Operation *op : llvm::reverse(chain)) {
+    if (op->getNextNode() != next) {
+      contiguous = false;
+      break;
+    }
+    next = op;
   }
+  if (!contiguous) {
+    for (Operation *op : chain) {
+      op->moveBefore(first);
+    }
+    changed = true;
+  }
+  return changed;
 }
 
 struct SinkRotaryNormalization final
-    : PassWrapper<SinkRotaryNormalization, OperationPass<ModuleOp>> {
+    : kashi::OptimizationPass<SinkRotaryNormalization> {
+  explicit SinkRotaryNormalization(std::uint64_t *applications = nullptr)
+      : OptimizationPass(applications) {}
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(SinkRotaryNormalization)
 
   /// Identify the pre-partition pass in the checkpoint pipeline.
@@ -203,7 +256,7 @@ struct SinkRotaryNormalization final
       if (!rotations.empty()) {
         auto observed = findObservedAliases(*body);
         for (auto rotated : rotations) {
-          sinkNormalization(rotated, observed);
+          recordApplication(sinkNormalization(rotated, observed));
         }
       }
     }
@@ -211,6 +264,7 @@ struct SinkRotaryNormalization final
 };
 } // namespace
 
-std::unique_ptr<mlir::Pass> kashi::createSinkRotaryNormalizationPass() {
-  return std::make_unique<SinkRotaryNormalization>();
+std::unique_ptr<mlir::Pass>
+kashi::createSinkRotaryNormalizationPass(std::uint64_t *applications) {
+  return std::make_unique<SinkRotaryNormalization>(applications);
 }

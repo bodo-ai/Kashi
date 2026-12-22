@@ -1,4 +1,5 @@
 set(_kashi_plugin_sources
+  "${CMAKE_CURRENT_LIST_DIR}/fold_identity_dtype_casts.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/fold_inverse_views.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/fuse_whole_head_rope.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/registration.cpp"

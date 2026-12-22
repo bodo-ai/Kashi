@@ -11,6 +11,7 @@ from iree.compiler.extras.fx_importer import (
     FxImporter,
     GraphNodeImporter,
     IrType,
+    node_canonicalize,
 )
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import get_opaque_type_name, register_opaque_type
@@ -151,7 +152,7 @@ def _import_fx(
 
 
 class _LayoutNodeImporter(GraphNodeImporter):
-    """Preserve storage-layout evidence when FX nodes become Torch MLIR.
+    """Preserve storage layout and opaque-operator contracts in Torch MLIR.
 
     Torch tensor types retain shapes and element types but not strides.
     The tensor interface between driver and partitioned segments is dense
@@ -169,6 +170,43 @@ class _LayoutNodeImporter(GraphNodeImporter):
             torch.ops.aten.unsqueeze.default,
         }
     )
+
+    def _import_torch_op_overload(self, loc, node, concrete_target=None):
+        """Import a call and preserve schema-proven writes and fresh results.
+
+        Operand indices follow the schema, including keyword/default arguments.
+        Alias-returning calls remain conservative. This hook also sees kernels
+        with no results, for which ``bind_node_value`` is never called.
+        """
+        # Canonicalization can drop a call or change its target; annotate only
+        # the operation actually emitted, using that target's schema.
+        if concrete_target is None:
+            node = node_canonicalize(node)
+            if node is None:
+                return
+            concrete_target = node.target
+        super()._import_torch_op_overload(loc, node, concrete_target)
+        schema = concrete_target._schema
+        if any(result.alias_info is not None for result in schema.returns):
+            return
+        operation = self._b.operations[-1].operation
+        if operation.name != "torch.operator":
+            return
+        # Generic Torch operators lack effect interfaces; keep the real schema
+        # so a read-only weight cannot poison every model parameter as mutable.
+        operation.attributes["kashi.schema_mutable_operands"] = (
+            ir.DenseI64ArrayAttr.get(
+                [
+                    index
+                    for index, argument in enumerate(schema.arguments)
+                    if argument.alias_info is not None and argument.alias_info.is_write
+                ],
+                context=self._c,
+            )
+        )
+        operation.attributes["kashi.schema_fresh_results"] = ir.UnitAttr.get(
+            context=self._c
+        )
 
     def bind_node_value(self, node, value, result_index=0):
         """Bind FX ``node`` to MLIR ``value``, then attach any dense-view proof.

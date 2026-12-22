@@ -1,6 +1,7 @@
 #ifndef KASHI_FUSE_WHOLE_HEAD_ROPE_H
 #define KASHI_FUSE_WHOLE_HEAD_ROPE_H
 
+#include <cstdint>
 #include <memory>
 
 namespace mlir {
@@ -14,7 +15,10 @@ namespace kashi {
 /// This pass replaces those gathers with “gather a raw value and normalize it.”
 /// This means that all the gathered tensors can be eliminated and the
 /// work to create them can then be fused into the subsequent operations.
-std::unique_ptr<mlir::Pass> createFuseWholeHeadRopePass();
+/// If nonnull, applications accumulates one per fused root and must outlive
+/// the pass and any clones.
+std::unique_ptr<mlir::Pass>
+createFuseWholeHeadRopePass(std::uint64_t *applications = nullptr);
 } // namespace kashi
 
 #endif // KASHI_FUSE_WHOLE_HEAD_ROPE_H

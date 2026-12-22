@@ -25,6 +25,8 @@ struct IreeCompileOptions {
   std::function<std::optional<bool>(std::string_view)> schema;
   // Required for nonempty ROCm partitions; invalid for other backends.
   std::optional<std::string> rocmTarget;
+  // Emit per-rewrite totals for the Python compilation-completion report.
+  bool collectOptimizationCounts = false;
 };
 
 std::optional<std::string> compileIree(const std::string &assembly,

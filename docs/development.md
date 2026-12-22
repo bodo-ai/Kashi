@@ -155,6 +155,19 @@ ROCm compilation invokes IREE's packaged `iree-lld` executable. Kashi temporaril
 prepends its directory to the process-wide `PATH` while compiling, then restores
 the previous value; other threads launching processes can observe that change.
 
+Set `KASHI_OPTIMIZATION_REPORT=1` to write an optimization report after each
+successful FX compilation, including driver-only graphs. Reports are persistent
+Markdown files in the current working directory, named
+`kashi-optimization-report-YYYY-MM-DD_HH-MM-SS-microsecondsZ-<unique>.md` with UTC
+timestamps. Each report includes the compilation time, graph and artifact
+context, and successful applications of all five enabled Kashi optimizations,
+including zeros, sorted by descending count and then name. Counts aggregate the
+original graph and all lowered segments. Executing an already compiled graph
+does not create another report. Unset, empty, and `0` disable reporting; any
+other nonempty value enables it. Failed compilation or FX reconstruction does
+not produce a report. Report I/O errors propagate, and partial reports are
+removed; reports remain after temporary backend artifacts are cleaned up.
+
 ## Formatting and Linting
 
 Run all check-only tasks with `pixi run --locked lint`. The Linux CI job

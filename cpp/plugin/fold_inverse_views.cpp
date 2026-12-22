@@ -7,9 +7,11 @@
 // [partitioning](../../specs/partitioning.md#flattenunflatten-round-trip-removal).
 
 #include "fold_inverse_views.h"
+#include "optimization_pass.h"
 #include "torch_ir_utils.h"
 
 #include <cstdint>
+#include <iterator>
 #include <optional>
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -27,17 +29,18 @@ using kashi::torch_ir::constantInt;
 using kashi::torch_ir::findEscapes;
 using kashi::torch_ir::findObservedAliases;
 using kashi::torch_ir::getStraightLineBody;
+using kashi::torch_ir::normalizeAxis;
+using kashi::torch_ir::staticElementCount;
 
-/// Return the product of the explicitly specified dimensions, or no proof if
-/// the shape is outside the supported pattern. Read the actual shape list, not
-/// just the result type: lists are mutable, so their construction operands are
-/// not reliable if another operation can change the list before the view uses
-/// it.
+/// Return a shape-product proof, or no proof for unsupported view operands.
+/// Dynamic shapes compare explicit products; fully static shapes compare total
+/// element counts, including a -1 whose inferred extent has been specialized.
+/// Read the shape list, not just the result type: a mutation can invalidate
+/// its construction operands before the view uses them.
 ///
 /// Every explicit dimension must be a positive integer literal matching the
-/// type. At most one dimension may be unknown in the type, and its list entry
-/// must be -1: Torch infers that dimension by dividing the tensor's element
-/// count by the product returned here.
+/// type. At most one list entry may be -1, and an unknown type extent must use
+/// it: Torch infers that dimension from the other dimensions and element count.
 /// Reject multiple inferred dimensions, unsupported dimension expressions,
 /// and products that overflow int64_t rather than using a wrapped product
 /// as evidence that two shapes agree.
@@ -51,18 +54,22 @@ std::optional<int64_t> getViewShapeFactor(Value shape, ArrayRef<int64_t> sizes,
   int64_t factor = 1;
   bool inferred = false;
   for (auto [dim, size] : llvm::zip_equal(list->getOperands(), sizes)) {
-    if (size == kUnknownSize) {
-      if (inferred || constantInt(dim) != -1) {
+    auto specified = constantInt(dim);
+    if (size == kUnknownSize || specified == -1) {
+      if (inferred || specified != -1 ||
+          (hasDynamicExtent && size != kUnknownSize)) {
         return std::nullopt;
       }
       inferred = true;
-    } else if (size <= 0 || constantInt(dim) != size ||
+    } else if (size <= 0 || specified != size ||
                llvm::MulOverflow(factor, size, factor)) {
       return std::nullopt;
     }
   }
-  return inferred == hasDynamicExtent ? std::optional<int64_t>(factor)
-                                      : std::nullopt;
+  if (!hasDynamicExtent) {
+    return staticElementCount(sizes);
+  }
+  return inferred ? std::optional<int64_t>(factor) : std::nullopt;
 }
 
 /// Match two views that restore the original shape and linear element order.
@@ -104,8 +111,66 @@ AtenViewOp findInverseView(AtenViewOp outer, ValueTensorType intermediate,
   return inner;
 }
 
-struct FoldInverseViews final
-    : PassWrapper<FoldInverseViews, OperationPass<ModuleOp>> {
+/// Resolve metadata reads on the intermediate of a proven inverse view pair.
+/// Equal explicit shape products prove the sole inferred extent comes from
+/// the original tensor's unknown axis, even if the view moves that axis.
+/// Size queries remain runtime reads; they no longer keep the flat view alive.
+void foldIntermediateSizes(AtenViewOp view, Value source,
+                           ValueTensorType intermediate,
+                           ValueTensorType original) {
+  auto sizes = intermediate.getSizes();
+  auto sourceSizes = original.getSizes();
+  auto unknown = llvm::find(sourceSizes, kUnknownSize);
+  int64_t sourceAxis = std::distance(sourceSizes.begin(), unknown);
+  for (Operation *user :
+       llvm::make_early_inc_range(view.getResult().getUsers())) {
+    auto allSizes = dyn_cast<AtenSizeOp>(user);
+    auto oneSize = dyn_cast<AtenSizeIntOp>(user);
+    if (!allSizes && !oneSize) {
+      continue;
+    }
+    int64_t axis = 0;
+    if (oneSize) {
+      auto selected =
+          normalizeAxis(oneSize.getDim(), static_cast<int64_t>(sizes.size()));
+      if (!selected) {
+        continue;
+      }
+      axis = *selected;
+    }
+    OpBuilder b(user);
+    Location loc = user->getLoc();
+    auto integer = IntType::get(b.getContext());
+    auto constant = [&](int64_t value) -> Value {
+      return ConstantIntOp::create(b, loc, integer, b.getI64IntegerAttr(value));
+    };
+    auto dimension = [&](int64_t index) -> Value {
+      if (sizes[index] != kUnknownSize) {
+        return constant(sizes[index]);
+      }
+      return AtenSizeIntOp::create(b, loc, integer, source,
+                                   constant(sourceAxis));
+    };
+    Value replacement;
+    if (oneSize) {
+      replacement = dimension(axis);
+    } else {
+      SmallVector<Value> dimensions;
+      for (int64_t index = 0; index < static_cast<int64_t>(sizes.size());
+           ++index) {
+        dimensions.push_back(dimension(index));
+      }
+      replacement =
+          PrimListConstructOp::create(b, loc, allSizes.getType(), dimensions);
+    }
+    user->getResult(0).replaceAllUsesWith(replacement);
+    user->erase();
+  }
+}
+
+struct FoldInverseViews final : kashi::OptimizationPass<FoldInverseViews> {
+  explicit FoldInverseViews(std::uint64_t *applications = nullptr)
+      : OptimizationPass(applications) {}
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FoldInverseViews)
 
   /// Return the registered name for the pre-partition pipeline.
@@ -135,11 +200,14 @@ struct FoldInverseViews final
   /// \code
   ///   %flat = torch.aten.view %heads, %flat_shape {kashi.dense_view}
   ///       // shape [-1,1024]; [T,4,256] -> [T,1024]
+  ///   %shape = torch.aten.size %flat
   ///   %round_trip = torch.aten.view %flat, %head_shape {kashi.dense_view}
   ///       // shape [-1,4,256]; [T,1024] -> [T,4,256]
   ///   %out = torch.aten.relu %round_trip
   ///
-  /// After (if %flat has no other users):
+  /// After (if %flat has no other data users):
+  ///   %tokens = torch.aten.size.int %heads, %zero
+  ///   %shape = torch.prim.ListConstruct %tokens, %int1024
   ///   %out = torch.aten.relu %heads
   /// \endcode
   ///
@@ -156,17 +224,14 @@ struct FoldInverseViews final
   /// an alias is observable, or if it can reach a return: a returned view can
   /// have independent shape and strides (storage steps per index) even when
   /// their elements are shared.
-  /// Mutable or observed shape lists also prevent the proof. If %flat has other
-  /// users, redirect only %round_trip's users and leave %flat in place.
-  static void rewriteViews(Block &body) {
+  /// Mutable or observed shape lists also prevent the proof. Resolve size reads
+  /// using the proven shape relationship; retain %flat for other data users.
+  void rewriteViews(Block &body) {
     const auto observed = findObservedAliases(body);
     const auto escaped = findEscapes(body);
-    for (Operation &op :
-         llvm::make_early_inc_range(body.without_terminator())) {
-      auto outer = dyn_cast<AtenViewOp>(op);
-      if (!outer) {
-        continue;
-      }
+    // Size folding can erase the next block operation, invalidating even an
+    // early-increment iterator. Only current or earlier views can be erased.
+    for (auto outer : llvm::to_vector(body.getOps<AtenViewOp>())) {
       Value input = outer->getOperand(0);
       Value result = outer->getResult(0);
       if (escaped.contains(result) || observed.contains(input) ||
@@ -185,17 +250,21 @@ struct FoldInverseViews final
         // available at every replaced use. Rewiring does not move computations
         // across intervening runtime operations; the alias checks protect any
         // observable identity or mutation effects of those operations.
-        result.replaceAllUsesWith(inner->getOperand(0));
+        Value source = inner->getOperand(0);
+        result.replaceAllUsesWith(source);
         outer.erase();
+        foldIntermediateSizes(inner, source, intermediate, target);
         if (input.use_empty()) {
           inner.erase();
         }
+        recordApplication();
       }
     }
   }
 };
 } // namespace
 
-std::unique_ptr<mlir::Pass> kashi::createFoldInverseViewsPass() {
-  return std::make_unique<FoldInverseViews>();
+std::unique_ptr<mlir::Pass>
+kashi::createFoldInverseViewsPass(std::uint64_t *applications) {
+  return std::make_unique<FoldInverseViews>(applications);
 }
