@@ -39,7 +39,6 @@
 #include "iree/compiler/mlir_interop.h"
 #include "mlir/CAPI/IR.h"
 #include "llvm/ADT/ArrayRef.h"
-#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
