@@ -2,6 +2,7 @@ set(_kashi_plugin_sources
   "${CMAKE_CURRENT_LIST_DIR}/fold_identity_dtype_casts.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/fold_inverse_views.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/fuse_whole_head_rope.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/fuse_sibling_epilogue.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/registration.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/redundant_resize.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/sink_rotary_normalization.cpp"
@@ -31,7 +32,7 @@ endif()
 target_link_libraries(kashi_iree_plugin PRIVATE
   iree::compiler::PluginAPI iree::compiler::PluginAPI::PluginEntryPoint
   iree::compiler::Dialect::Flow::IR iree::compiler::Dialect::HAL::IR
-  iree::compiler::Dialect::VM::IR
+  iree::compiler::Dialect::TensorExt::IR iree::compiler::Dialect::VM::IR
   iree::compiler::plugins::input::Torch::torch-mlir::TorchDialectIR
   MLIRArithDialect MLIRFuncDialect MLIRLinalgDialect MLIRMathDialect
   MLIRNVVMDialect MLIRPass MLIRSCFDialect MLIRTensorDialect MLIRTransformUtils)
