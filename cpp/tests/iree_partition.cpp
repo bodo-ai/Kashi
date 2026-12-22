@@ -33,13 +33,15 @@ struct PartitionFixture {
     return module;
   }
 
-  /// Partition a fixture and verify both resulting modules.
   kashi::Partition partition(ModuleOp module) {
     auto result = kashi::partitionTorchModule(module);
     REQUIRE(succeeded(result));
     // FailureOr hides has_value(); Catch aborts this test on failure above.
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-    return std::move(*result);
+    auto partitioned = std::move(*result);
+    REQUIRE(partitioned.module == module);
+    REQUIRE(succeeded(verify(partitioned.module)));
+    return partitioned;
   }
 
   /// Check that invalid input emits the expected diagnostic.
@@ -67,7 +69,7 @@ std::string print(ModuleOp module) {
 } // namespace
 
 TEST_CASE_METHOD(PartitionFixture,
-                 "Allocation stays in the driver with the original device",
+                 "Allocation stays in @main with the original device",
                  "[partition]") {
   auto source = parse(R"mlir(
 module {
@@ -84,19 +86,17 @@ module {
 )mlir");
   const auto before = print(*source);
   auto result = partition(*source);
-  CHECK(succeeded(verify(*result.segments)));
-  CHECK(succeeded(verify(*result.driver)));
   CHECK(result.sourceDevice == "cuda:2");
   CHECK(print(*source) == before);
-  CHECK(result.segments->getBody()->empty());
-  CHECK_THAT(print(*result.driver),
+  CHECK(llvm::hasSingleElement(*result.module.getBody()));
+  CHECK_THAT(print(result.module),
              ContainsSubstring("torch.aten.empty.memory_format"));
-  CHECK_THAT(print(*result.driver),
+  CHECK_THAT(print(result.module),
              ContainsSubstring("torch.constant.device \"cuda:2\""));
 }
 
 TEST_CASE_METHOD(PartitionFixture,
-                 "Zero allocation stays in the driver across mutation",
+                 "Zero allocation stays in @main across mutation",
                  "[partition]") {
   // GDN writes only part of its output, so the unmodified elements must stay
   // zero and the custom op must receive the original PyTorch allocation.
@@ -115,8 +115,8 @@ module {
 }
 )mlir");
   auto result = partition(*source);
-  CHECK(result.segments->getBody()->empty());
-  auto main = result.driver->lookupSymbol<func::FuncOp>("main");
+  CHECK(llvm::hasSingleElement(*result.module.getBody()));
+  auto main = result.module.lookupSymbol<func::FuncOp>("main");
   REQUIRE(main);
   Operation *allocation = nullptr;
   Operation *mutation = nullptr;
@@ -134,8 +134,8 @@ module {
         allocation->getResult(0));
 }
 
-TEST_CASE_METHOD(PartitionFixture,
-                 "Partition preserves a non-CUDA device clone", "[partition]") {
+TEST_CASE_METHOD(PartitionFixture, "Partition preserves a non-CUDA device",
+                 "[partition]") {
   auto source = parse(R"mlir(
 module {
   func.func @main() -> !torch.vtensor<[4],f32> {
@@ -151,8 +151,8 @@ module {
 )mlir");
   auto result = partition(*source);
   CHECK(result.sourceDevice == "meta");
-  CHECK(result.segments->getBody()->empty());
-  CHECK_THAT(print(*result.driver),
+  CHECK(llvm::hasSingleElement(*result.module.getBody()));
+  CHECK_THAT(print(result.module),
              ContainsSubstring("torch.constant.device \"meta\""));
 }
 
@@ -173,9 +173,7 @@ module {
 )mlir");
   auto result = partition(*source);
   CHECK_FALSE(result.sourceDevice.has_value());
-  CHECK(succeeded(verify(*result.segments)));
-  CHECK(succeeded(verify(*result.driver)));
-  auto segment = result.segments->lookupSymbol<func::FuncOp>("segment_0");
+  auto segment = result.module.lookupSymbol<func::FuncOp>("segment_0");
   REQUIRE(segment);
   CHECK(segment.getNumArguments() == 0);
   CHECK(segment.getFunctionType().getNumResults() == 1);
@@ -288,19 +286,12 @@ module {
 }
 )mlir");
   auto result = partition(*source);
-  CHECK(succeeded(verify(*result.segments)));
-  CHECK(succeeded(verify(*result.driver)));
-  CHECK(llvm::hasSingleElement(result.segments->getBody()->getOperations()));
-  auto segment = result.segments->lookupSymbol<func::FuncOp>("segment_2");
+  auto segment = result.module.lookupSymbol<func::FuncOp>("segment_2");
   REQUIRE(segment);
-  CHECK(llvm::range_size(result.driver->getBody()->getOperations()) == 2);
-  auto declaration = result.driver->lookupSymbol<func::FuncOp>("segment_2");
-  REQUIRE(declaration);
-  CHECK(declaration.isPrivate());
-  CHECK(declaration.isExternal());
-  CHECK(declaration.getFunctionType() == segment.getFunctionType());
+  CHECK(llvm::range_size(result.module.getBody()->getOperations()) == 2);
+  CHECK_FALSE(segment.isExternal());
 
-  auto main = result.driver->lookupSymbol<func::FuncOp>("main");
+  auto main = result.module.lookupSymbol<func::FuncOp>("main");
   REQUIRE(main);
   auto &body = main.getBody().front();
   REQUIRE(llvm::range_size(body) == 5);
@@ -335,12 +326,12 @@ module {
 }
 )mlir");
   auto result = partition(*source);
-  CHECK(result.segments->getBody()->empty());
-  auto text = print(*result.driver);
+  CHECK(llvm::hasSingleElement(*result.module.getBody()));
+  auto text = print(result.module);
   CHECK_THAT(text, ContainsSubstring("torch.aten.split_with_sizes"));
   CHECK_THAT(text, ContainsSubstring("torch.prim.ListUnpack"));
   CHECK_THAT(text, ContainsSubstring("torch.test.mutate"));
-  auto main = result.driver->lookupSymbol<func::FuncOp>("main");
+  auto main = result.module.lookupSymbol<func::FuncOp>("main");
   REQUIRE(main);
   auto &body = main.getBody().front();
   Operation *split = nullptr;
@@ -365,11 +356,10 @@ module {
   auto &ret = body.back();
   CHECK(ret.getOperand(0) == body.getArgument(0));
   CHECK(ret.getOperand(1) == unpack->getResult(0));
-  CHECK(succeeded(verify(*result.driver)));
 }
 
-TEST_CASE_METHOD(PartitionFixture,
-                 "Dynamic shapes and lists stay in the driver", "[partition]") {
+TEST_CASE_METHOD(PartitionFixture, "Dynamic shapes and lists stay in @main",
+                 "[partition]") {
   auto source = parse(R"mlir(
 module {
   func.func @main(%x: !torch.vtensor<[?],f32>, %dim: !torch.int) -> !torch.vtensor<[?],f32> {
@@ -381,12 +371,11 @@ module {
 }
 )mlir");
   auto result = partition(*source);
-  CHECK(result.segments->getBody()->empty());
-  auto text = print(*result.driver);
+  CHECK(llvm::hasSingleElement(*result.module.getBody()));
+  auto text = print(result.module);
   CHECK_THAT(text, ContainsSubstring("torch.aten.size.int"));
   CHECK_THAT(text, ContainsSubstring("torch.prim.ListConstruct"));
   CHECK_THAT(text, ContainsSubstring("torch.aten.view"));
-  CHECK(succeeded(verify(*result.driver)));
 }
 
 TEST_CASE_METHOD(PartitionFixture,
@@ -409,11 +398,9 @@ module {
 }
 )mlir");
   auto result = partition(*source);
-  CHECK(succeeded(verify(*result.segments)));
-  CHECK(succeeded(verify(*result.driver)));
-  CHECK(llvm::hasSingleElement(result.segments->getOps<func::FuncOp>()));
+  CHECK(llvm::range_size(result.module.getOps<func::FuncOp>()) == 2);
 
-  auto main = result.driver->lookupSymbol<func::FuncOp>("main");
+  auto main = result.module.lookupSymbol<func::FuncOp>("main");
   REQUIRE(main);
   auto &body = main.getBody().front();
   // Both readers must stay with the view. Return their fresh computed tensors,
@@ -421,15 +408,28 @@ module {
   auto calls = body.getOps<func::CallOp>();
   REQUIRE(llvm::hasSingleElement(calls));
   auto call = *calls.begin();
-  const auto driver = print(*result.driver);
-  CHECK_THAT(driver, !ContainsSubstring("torch.aten.select.int"));
-  CHECK_THAT(driver, !ContainsSubstring("torch.aten.unsqueeze"));
+  auto segment = result.module.lookupSymbol<func::FuncOp>(call.getCallee());
+  REQUIRE(segment);
+  REQUIRE_FALSE(segment.isExternal());
+  auto &ret = segment.getBody().front().back();
+  REQUIRE(ret.getNumOperands() == 2);
+  auto *positive = ret.getOperand(0).getDefiningOp();
+  auto *negative = ret.getOperand(1).getDefiningOp();
+  REQUIRE(positive);
+  REQUIRE(negative);
+  CHECK(positive->getName().getStringRef() == "torch.aten.relu");
+  CHECK(negative->getName().getStringRef() == "torch.aten.neg");
+  CHECK(positive->getOperand(0) == negative->getOperand(0));
+  for (Operation &op : body) {
+    CHECK(op.getName().getStringRef() != "torch.aten.select.int");
+    CHECK(op.getName().getStringRef() != "torch.aten.unsqueeze");
+  }
   CHECK(call.getOperand(0) == body.getArgument(0));
   CHECK(body.back().getOperands() == call.getResults());
 }
 
 TEST_CASE_METHOD(PartitionFixture,
-                 "Dense view with a runtime shape stays in the driver",
+                 "Dense view with a runtime shape stays in @main",
                  "[partition]") {
   // The marker proves contiguous storage, not a compile-time shape. Even with
   // local readers, this runtime list cannot enter the supported view lowering.
@@ -445,10 +445,8 @@ module {
 }
 )mlir");
   auto result = partition(*source);
-  CHECK(succeeded(verify(*result.segments)));
-  CHECK(succeeded(verify(*result.driver)));
 
-  auto main = result.driver->lookupSymbol<func::FuncOp>("main");
+  auto main = result.module.lookupSymbol<func::FuncOp>("main");
   REQUIRE(main);
   auto &body = main.getBody().front();
   REQUIRE(llvm::range_size(body) == 4);
@@ -464,18 +462,66 @@ module {
   CHECK(consumer.getOperand(0) == view.getResult(0));
 }
 
+TEST_CASE_METHOD(PartitionFixture,
+                 "Calls share live values across a retained operation",
+                 "[partition]") {
+  auto source = parse(R"mlir(
+module {
+  func.func @main(%x: !torch.vtensor<[4],f32>) -> (!torch.vtensor<[4],f32>, !torch.vtensor<[4],f32>, !torch.vtensor<[4],f32>) {
+    %one = torch.constant.int 1
+    %a = torch.aten.relu %x : !torch.vtensor<[4],f32> -> !torch.vtensor<[4],f32>
+    %b = torch.operator "torch.test.custom"(%a, %one) : (!torch.vtensor<[4],f32>, !torch.int) -> !torch.vtensor<[4],f32>
+    %c = torch.aten.add.Tensor %b, %a, %one : !torch.vtensor<[4],f32>, !torch.vtensor<[4],f32>, !torch.int -> !torch.vtensor<[4],f32>
+    return %c, %a, %c : !torch.vtensor<[4],f32>, !torch.vtensor<[4],f32>, !torch.vtensor<[4],f32>
+  }
+}
+)mlir");
+  auto main = source->lookupSymbol<func::FuncOp>("main");
+  auto &body = main.getBody().front();
+  auto *custom = body.back().getPrevNode()->getPrevNode();
+  auto result = partition(*source);
+  REQUIRE(result.module.lookupSymbol<func::FuncOp>("main") == main);
+  REQUIRE(llvm::range_size(body) == 5);
+  auto op = body.begin();
+  auto &one = *op++;
+  auto first = dyn_cast<func::CallOp>(&*op++);
+  REQUIRE(first);
+  REQUIRE(&*op++ == custom);
+  auto second = dyn_cast<func::CallOp>(&*op++);
+  REQUIRE(second);
+  CHECK(first.getCallee() == "segment_0");
+  CHECK(second.getCallee() == "segment_1");
+  CHECK(custom->getOperand(0) == first.getResult(0));
+  CHECK(custom->getOperand(1) == one.getResult(0));
+  REQUIRE(second.getNumOperands() == 2);
+  CHECK(second.getOperand(0) == custom->getResult(0));
+  CHECK(second.getOperand(1) == first.getResult(0));
+  CHECK(op->getOperand(0) == second.getResult(0));
+  CHECK(op->getOperand(1) == first.getResult(0));
+  CHECK(op->getOperand(2) == second.getResult(0));
+  auto segment = result.module.lookupSymbol<func::FuncOp>(second.getCallee());
+  REQUIRE(segment);
+  REQUIRE_FALSE(segment.isExternal());
+  auto &outlined = segment.getBody().front();
+  REQUIRE(llvm::range_size(outlined) == 3);
+  auto *add = outlined.back().getPrevNode();
+  CHECK(add->getOperand(0) == outlined.getArgument(0));
+  CHECK(add->getOperand(1) == outlined.getArgument(1));
+  CHECK(add->getOperand(2) == outlined.front().getResult(0));
+  CHECK(outlined.front().getAttrs() == one.getAttrs());
+}
+
 TEST_CASE_METHOD(PartitionFixture, "An empty graph has no outlined segments",
                  "[partition]") {
   auto source = parse("module { func.func @main() { return } }");
   auto result = partition(*source);
-  CHECK(result.segments->getBody()->empty());
-  CHECK(succeeded(verify(*result.driver)));
+  CHECK(llvm::hasSingleElement(*result.module.getBody()));
 }
 
 TEST_CASE_METHOD(PartitionFixture,
                  "Schema metadata is cached and controls boundaries",
                  "[partition]") {
-  auto source = parse(R"mlir(
+  constexpr auto text = R"mlir(
 module {
   func.func @main(%x: !torch.vtensor<[4],f32>) -> !torch.vtensor<[4],f32> {
     %a = torch.aten.relu %x : !torch.vtensor<[4],f32> -> !torch.vtensor<[4],f32>
@@ -483,7 +529,8 @@ module {
     return %b : !torch.vtensor<[4],f32>
   }
 }
-)mlir");
+)mlir";
+  auto source = parse(text);
   int queries = 0;
   auto result =
       kashi::partitionTorchModule(*source, [&](std::string_view name) {
@@ -496,22 +543,23 @@ module {
   // FailureOr hides has_value(); REQUIRE above aborts if the value is absent.
   // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
   auto partition = std::move(*result);
-  CHECK(partition.segments->getBody()->empty());
-  CHECK(succeeded(verify(*partition.driver)));
+  CHECK(llvm::hasSingleElement(*partition.module.getBody()));
+  CHECK(succeeded(verify(partition.module)));
 
   std::string diagnostics;
   ScopedDiagnosticHandler handler(&context, [&](Diagnostic &diagnostic) {
     diagnostics = diagnostic.str();
     return success();
   });
+  auto fresh = parse(text);
   auto unknown = kashi::partitionTorchModule(
-      *source,
+      *fresh,
       [](std::string_view) -> std::optional<bool> { return std::nullopt; });
   CHECK(failed(unknown));
   CHECK_THAT(diagnostics, ContainsSubstring("unknown ATen schema"));
 }
 
-TEST_CASE_METHOD(PartitionFixture, "Clone remains a driver allocation",
+TEST_CASE_METHOD(PartitionFixture, "Clone remains an allocation in @main",
                  "[partition]") {
   auto source = parse(R"mlir(
 module {
@@ -523,7 +571,6 @@ module {
 }
 )mlir");
   auto result = partition(*source);
-  CHECK(result.segments->getBody()->empty());
-  CHECK_THAT(print(*result.driver), ContainsSubstring("torch.aten.clone"));
-  CHECK(succeeded(verify(*result.driver)));
+  CHECK(llvm::hasSingleElement(*result.module.getBody()));
+  CHECK_THAT(print(result.module), ContainsSubstring("torch.aten.clone"));
 }

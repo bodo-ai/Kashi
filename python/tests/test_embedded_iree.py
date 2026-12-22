@@ -7,6 +7,7 @@ import pytest
 import torch
 from iree.compiler import ir
 from kashi import _native
+from partition_test_utils import read_partition
 
 
 def test_parse_error_does_not_poison_next_invocation(tmp_path):
@@ -29,16 +30,27 @@ def test_parse_error_does_not_poison_next_invocation(tmp_path):
         str(good),
         target="vmvx",
     )
-    assert "func.func @main" in (good / "driver.mlir").read_text()
-    assert (good / "flow.mlir").is_file()
+    assert not (good / "driver.mlir").exists()
+    _, _, segments = read_partition(good)
+    assert set(segments) == {"segment_0"}
+    flow = ir.Module.parse((good / "flow.mlir").read_text(), ir.Context())
+    functions = {
+        ir.StringAttr(op.attributes["sym_name"]).value
+        for op in flow.body.operations
+        if op.operation.name in {"func.func", "util.func"}
+    }
+    assert "segment_0" in functions and "main" not in functions
 
 
-def test_rocm_driver_only_graph_requires_no_gpu_or_target(tmp_path):
-    """Driver-only ROCm graphs need neither a GPU nor ROCm code generation."""
+def test_rocm_retained_graph_requires_no_gpu_or_target(tmp_path):
+    """Fully retained ROCm graphs need neither a GPU nor ROCm code generation."""
     _native.compile_iree(
         "module { func.func @main() { return } }", str(tmp_path), target="rocm"
     )
-    assert (tmp_path / "driver.mlir").is_file()
+    _, _, segments = read_partition(tmp_path)
+    assert not segments
+    assert not (tmp_path / "driver.mlir").exists()
+    assert not (tmp_path / "flow.mlir").exists()
     assert not (tmp_path / "module.vmfb").exists()
 
 
@@ -70,7 +82,7 @@ def test_rocm_compiler_emits_hsaco_without_system_rocm(tmp_path, monkeypatch):
 
 
 def test_partition_preserves_resource_payload_and_source_location(tmp_path):
-    """Both partition artifacts retain resource bytes and source locations."""
+    """The partition snapshot retains resource bytes and source locations."""
     assembly = """
 module {
   func.func @main() -> !torch.vtensor<[4],f32> {
@@ -84,12 +96,11 @@ module {
 #-}
 """
     _native.compile_iree(assembly, str(tmp_path), target="vmvx")
-    for artifact in ("partitioned.mlir", "driver.mlir"):
-        text = (tmp_path / artifact).read_text()
-        module = ir.Module.parse(text, ir.Context())
-        assert module.operation.verify()
-        assert 'loc("fixture.py":7:3)' in text
-        assert "0x040000000000803f000080bf00000040000000c0" in text.lower()
+    text = (tmp_path / "partitioned.mlir").read_text()
+    module = ir.Module.parse(text, ir.Context())
+    assert module.operation.verify()
+    assert 'loc("fixture.py":7:3)' in text
+    assert "0x040000000000803f000080bf00000040000000c0" in text.lower()
 
 
 @pytest.mark.parametrize("chain", [False, True], ids=["identity", "chain-and-slice"])
@@ -120,15 +131,17 @@ def test_native_compiler_eliminates_redundant_resizes_on_cpu(tmp_path, chain):
             "torch.aten.neg %slice", "torch.aten.neg %view"
         )
     _native.compile_iree(assembly, str(tmp_path), target="vmvx")
-    artifacts = "\n".join(
-        (tmp_path / artifact).read_text()
-        for artifact in ("partitioned.mlir", "driver.mlir")
-    )
-    assert artifacts.count("torch.aten.view") == int(chain)
-    assert "torch.aten.reshape" not in artifacts
-    assert "torch.aten.slice.Tensor" not in artifacts
+    _, main, segments = read_partition(tmp_path)
+    names = [
+        op.operation.name
+        for block in (main, *segments.values())
+        for op in block.operations
+    ]
+    assert names.count("torch.aten.view") == int(chain)
+    assert "torch.aten.reshape" not in names
+    assert "torch.aten.slice.Tensor" not in names
     if chain:
-        # The surviving view runs in the driver, not the compiled segment.
+        assert any(op.operation.name == "torch.aten.view" for op in main.operations)
         return
 
     config = rt.Config("local-task")
@@ -158,8 +171,12 @@ def test_symbolic_views_preserve_independent_inputs(tmp_path):
         model, (torch.zeros(2, 3, 4), torch.ones(3, 8)), dynamic_shapes=({1: n}, {0: n})
     ).graph_module
     compiled = compile_iree_fx(graph, output_dir=tmp_path)
-    driver = (compiled.artifact_dir / "driver.mlir").read_text()
-    assert "!torch.vtensor<[2,?,2,2],f32>" not in driver
+    _module, main, _ = read_partition(compiled.artifact_dir)
+    assert all(
+        str(value.type) != "!torch.vtensor<[2,?,2,2],f32>"
+        for op in main.operations
+        for value in op.results
+    )
     for rows in (0, 1, 5):
         x = torch.arange(rows * 8, dtype=torch.float32).reshape(2, rows, 4)
         y = torch.ones(rows + 1, 8)
@@ -213,11 +230,14 @@ def test_native_compiler_collapses_symbolic_view_chain_on_cpu(tmp_path, case):
         graph.recompile()
     imported = _import_fx(graph)
     _native.compile_iree(str(imported.module), str(tmp_path), target="vmvx")
-    driver = (tmp_path / "driver.mlir").read_text()
-    partitioned = (tmp_path / "partitioned.mlir").read_text()
-    assert ("!torch.vtensor<[?,128,32],f32>" not in driver + partitioned) == (
-        case == "bound"
+    partitioned, main, segments = read_partition(tmp_path)
+    intermediate = any(
+        str(value.type) == "!torch.vtensor<[?,128,32],f32>"
+        for block in (main, *segments.values())
+        for op in block.operations
+        for value in op.results
     )
+    assert intermediate == (case != "bound")
 
     config = rt.Config("local-task")
     module = rt.VmModule.copy_buffer(
@@ -237,7 +257,7 @@ def test_native_compiler_collapses_symbolic_view_chain_on_cpu(tmp_path, case):
         return [graph.call_function(run_segment, tuple(args))]
 
     run = rebuild_fx(
-        ir.Module.parse(driver, ir.Context()),
+        partitioned,
         imported.out_spec,
         segment_handlers={segment: bind_segment},
     )

@@ -20,7 +20,7 @@ A segment is not a GPU kernel. IREE subsequently decides how many kernel dispatc
    - `kashi-fold-inverse-views`: removes proven flatten/unflatten round trips; see [inverse views](#flattenunflatten-round-trip-removal).
    - `kashi-eliminate-redundant-resize`: removes proven redundant reshape/view/slice operations and collapses supported resize chains. Its implementation and local IR examples are in [`redundant_resize.cpp`](../cpp/plugin/redundant_resize.cpp).
    - `kashi-fold-identity-dtype-casts`: removes conversions proven to return their input unchanged; see [identity casts](#identity-cast-removal).
-3. **Classify and outline.** The native partitioner produces `partitioned.mlir` with segment definitions and `driver.mlir` with their calls and retained operations.
+3. **Classify and outline.** `partitioned.mlir` contains `@main` with calls and retained operations alongside the segment definitions. When nothing compiles, only `@main` remains.
 4. **Lower segments and rebuild execution.** IREE lowers only the segment module. [`iree_backend.py`](../python/src/kashi/iree_backend.py) and [`iree_reassembly.py`](../python/src/kashi/iree_reassembly.py) splice the resulting dispatches into the reconstructed FX driver. The importer's saved output tree description restores the original nested Python result structure.
 
 ## Partitioning algorithm
@@ -32,8 +32,8 @@ The native entry point accepts one module containing only a single-block `func.f
 1. Walk the source block in order. Record tentative boundaries using the [boundary rules](#boundary-rules), and record constants separately. Recognize `torch.constant.*`, Torch value-tensor literals, and non-boundary `torch.prim.ListConstruct` operations whose operands are all already recorded constants. Constants with operands are rejected, except for these constant lists. Record and check source-device literals during this walk.
 2. Reconsider tentative boundaries for [internal dense views](#internal-dense-views). Walk backward so consumers are classified before their producers. This can remove a view boundary but does not erase the view operation.
 3. Walk forward again to form runs. Each retained boundary starts a new run; constants belong to the separate constant pool rather than to a run. Only now assign nonconstant operations to segments, so removed view boundaries do not leave obsolete cuts.
-4. Determine each nonempty run's [inputs, outputs, and required constants](#segment-inputs-outputs-and-constants). Outline it into the segment module and add a matching private declaration to the driver module.
-5. Rebuild `@main`, replacing runs with calls and cloning constants and retained boundary operations in source order. Map call results back to the original values and clone the original return with that mapping. Verify the resulting driver module.
+4. Determine each nonempty run's [inputs, outputs, and required constants](#segment-inputs-outputs-and-constants). Outline it into a function alongside `@main`.
+5. Replace runs in `@main` with calls from last to first. Redirect uses to the corresponding call results, including operands of later calls and the original return. Verify the combined module, save the snapshot, then remove `@main` before lowering.
 
 Empty runs are not outlined, but their indices are preserved when naming segments. Consecutive boundaries can therefore produce gaps in the `segment_N` numbering; the largest suffix is not the segment count.
 

@@ -98,12 +98,12 @@ def rebuild_fx(
 
     *out_spec* restores the original FX output structure (e.g. x vs. (x,)). Without it,
     results are returned as a tuple unless there is exactly one.
-    *segment_handlers* maps private ``func.call`` targets to callables that
+    *segment_handlers* maps outlined ``func.call`` targets to callables that
     splice a compiled segment into the graph and return its result values.
     Such a graph may contain opaque, non-executable kernel calls. ``module``
     is not modified.
     """
-    block = _main_block(module, allow_declarations=segment_handlers is not None)
+    block = _main_block(module, segment_handlers)
     graph = torch.fx.Graph()
     values = {}
 
@@ -144,7 +144,7 @@ def rebuild_fx(
                 results = _call(graph, op, qualified, operands, max_results=1)
         elif name == "func.call" and segment_handlers is not None:
             callee = ir.FlatSymbolRefAttr(op.attributes["callee"]).value
-            if callee not in segment_handlers:
+            if callee == "main" or callee not in segment_handlers:
                 raise _error(op, f"no compiled segment handler for @{callee}")
             results = segment_handlers[callee](graph, operands)
             if len(results) != len(op.results):
@@ -162,34 +162,32 @@ def rebuild_fx(
     return torch.fx.GraphModule(torch.nn.Module(), graph)
 
 
-def _main_block(module: ir.Module, *, allow_declarations: bool = False) -> ir.Block:
-    """Find the entry block, allowing private segment declarations for drivers."""
-    ops = list(module.body.operations)
-    functions = [op for op in ops if op.operation.name == "func.func"]
-    mains = [
-        op
-        for op in functions
-        if ir.StringAttr(op.attributes["sym_name"]).value == "main"
-    ]
-    declarations = [op for op in functions if op not in mains]
-    if (
-        len(functions) != len(ops)
-        or len(mains) != 1
-        or (declarations and not allow_declarations)
-        or any(
-            "sym_visibility" not in op.attributes
-            or ir.StringAttr(op.attributes["sym_visibility"]).value != "private"
-            or len(op.regions[0].blocks) != 0
-            for op in declarations
-        )
-    ):
-        raise NotImplementedError(
-            "Expected a module containing exactly one func.func @main"
-        )
-    (region,) = mains[0].regions
-    blocks = list(region.blocks)
+def _main_block(
+    module: ir.Module, segment_handlers: Mapping[str, Callable] | None
+) -> ir.Block:
+    main = None
+    expected = "Expected a module containing exactly one func.func @main"
+    for op in module.body.operations:
+        if op.operation.name != "func.func":
+            raise NotImplementedError(expected)
+        name = ir.StringAttr(op.attributes["sym_name"]).value
+        if name == "main" and main is None:
+            main = op
+        elif segment_handlers is None or name == "main":
+            raise NotImplementedError(expected)
+        elif not (
+            name.startswith("segment_") and name.removeprefix("segment_").isdigit()
+        ):
+            raise _error(op, f"unexpected function @{name}")
+        elif len(op.regions[0].blocks) == 0:
+            raise _error(op, f"expected a definition for @{name}")
+        elif name not in segment_handlers:
+            raise _error(op, f"no compiled segment handler for @{name}")
+    if main is None:
+        raise NotImplementedError(expected)
+    blocks = main.regions[0].blocks
     if len(blocks) != 1:
-        raise _error(mains[0], f"expected 1 block, found {len(blocks)}")
+        raise _error(main, f"expected 1 block, found {len(blocks)}")
     return blocks[0]
 
 

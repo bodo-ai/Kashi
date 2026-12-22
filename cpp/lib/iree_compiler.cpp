@@ -353,21 +353,18 @@ StringLiteral prePartitionPasses() {
          "kashi-fold-identity-dtype-casts";
 }
 
-/// Outline and write driver and segment artifacts before lowering.
 PartitionResult partitionInput(Invocation &invocation, const fs::path &dir,
                                const IreeCompileOptions &options,
                                Diagnostics &diagnostics) {
   auto original = invocation.takeModule();
   auto partition = diagnostics.require<UnsupportedPartition>(
       partitionTorchModule(*original, options.schema), "partition");
-  writeModule(*partition.segments, dir / "partitioned.mlir", diagnostics);
-  writeModule(*partition.driver, dir / "driver.mlir", diagnostics);
-  bool empty = partition.segments->getBody()->empty();
-  if (empty) {
+  writeModule(partition.module, dir / "partitioned.mlir", diagnostics);
+  partition.module.lookupSymbol("main")->erase();
+  if (partition.module.getBody()->empty()) {
     return {std::move(partition.sourceDevice), true};
   }
-  invocation.putModule(std::move(partition.segments),
-                       "verify partitioned module");
+  invocation.putModule(std::move(original), "verify partitioned module");
   return {std::move(partition.sourceDevice), false};
 }
 
@@ -467,8 +464,6 @@ void emitNativeManifest(Invocation &invocation, const fs::path &dir,
 void capturePhase(Invocation &invocation, const fs::path &path,
                   Diagnostics &diagnostics) {
   auto module = invocation.takeModule();
-  // The launch ABI reader consumes textual operation forms; location suffixes
-  // are not part of that ABI. Keep provenance on partitioned/driver MLIR.
   writeArtifact(path, diagnostics, "write " + path.filename().string(),
                 [&](llvm::raw_ostream &out) {
                   module->print(out);
