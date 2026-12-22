@@ -425,6 +425,19 @@ TEST_CASE("Siblings stop merging at the dispatch operand limit",
   auto exactlyAtLimit = withExtraSiblings(kMotivating.str(), 7);
   replaceOnce(exactlyAtLimit, "ins(%s, %y0 ", "ins(%s, %s ");
   CHECK(mergedResults(exactlyAtLimit) == 9);
+
+  auto capturedOverLimit = exactlyAtLimit;
+  replaceOnce(capturedOverLimit, "%y6: tensor<?x5120xf32>)",
+              "%y6: tensor<?x5120xf32>, %w: tensor<4xf32>)");
+  const auto lastSibling = capturedOverLimit.find("%extra6 = linalg.generic");
+  REQUIRE(lastSibling != std::string::npos);
+  const std::string add = "%t = arith.addf %a, %b : f32";
+  const auto addOffset = capturedOverLimit.find(add, lastSibling);
+  REQUIRE(addOffset != std::string::npos);
+  capturedOverLimit.replace(addOffset, add.size(),
+                            "%v = tensor.extract %w[%c0] : tensor<4xf32>\n"
+                            "      %t = arith.addf %a, %v : f32");
+  CHECK(mergedResults(capturedOverLimit) == 8);
 }
 
 TEST_CASE("Sibling with static shapes merges", "[fuse-sibling-epilogue]") {

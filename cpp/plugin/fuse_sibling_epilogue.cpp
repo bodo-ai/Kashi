@@ -14,6 +14,7 @@
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Pass/Pass.h"
+#include "mlir/Transforms/RegionUtils.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
@@ -43,7 +44,9 @@ GenericOp findTail(GenericOp root) {
     tail = next;
   }
   // Avoid merging into an intermediate epilogue that feeds another
-  // Linalg op, such as the second reduction in LayerNorm.
+  // Linalg op, such as the second reduction in LayerNorm to avoid potentially
+  // breaking other fusion opportunities. See "Sibling merges into the last
+  // epilogue of a LayerNorm" as an example.
   if (tail == root ||
       llvm::any_of(tail->getUsers(), llvm::IsaPred<linalg::LinalgOp>)) {
     return {};
@@ -137,12 +140,21 @@ SmallVector<GenericOp> findSiblings(Operation *root, GenericOp tail) {
   return siblings;
 }
 
-/// Check whether merging the sibling into the tail would exceed the
-/// dispatch operand limit by estimating the number of inputs and outputs
-/// of the resulting fusion group.
+/// Check whether merging the sibling into the tail would fit within the
+/// dispatch operand limit, assuming the root, merged tail, and consumer chain
+/// are considered part of the same fusion group.
 ///
-/// This is an estimate rather than a correctness requirement, since
-/// IREE performs its own operand limit checks during dispatch formation.
+/// This check is necessary because merging sibling into tail without
+/// checking this limit could result in the epilogue tail ending up in
+/// a different dispatch than the root along with the sibling, making
+/// the plan potentially worse than before the optimization.
+///
+/// The operands that are counted by the function are inputs: distinct ranked
+/// tensors from outside the group, including tensors read inside op bodies,
+/// excluding tensor.empty/linalg.fill results, and outputs: results produced by
+/// the group that are used outside of it. Mirrors counting logic from
+/// FusionGroup::wouldExceedOperandLimit in
+/// DispatchCreation/FormDispatchRegions.cpp
 bool fitsDispatchOperandLimit(GenericOp root, Operation *tail,
                               Operation *sibling) {
   llvm::SetVector<Operation *> group;
@@ -153,15 +165,20 @@ bool fitsDispatchOperandLimit(GenericOp root, Operation *tail,
   group.insert(sibling);
 
   llvm::DenseSet<Value> inputs;
+  auto visitOperand = [&](OpOperand *operand) {
+    Value value = operand->get();
+    Operation *producer = value.getDefiningOp();
+    if (isa<RankedTensorType>(value.getType()) &&
+        !isa_and_nonnull<linalg::FillOp, tensor::EmptyOp>(producer) &&
+        !group.contains(producer)) {
+      inputs.insert(value);
+    }
+  };
   size_t results = 0;
   for (Operation *op : group) {
-    for (Value operand : op->getOperands()) {
-      Operation *producer = operand.getDefiningOp();
-      if (isa<RankedTensorType>(operand.getType()) &&
-          !isa_and_nonnull<linalg::FillOp, tensor::EmptyOp>(producer) &&
-          !group.contains(producer)) {
-        inputs.insert(operand);
-      }
+    visitUsedValuesDefinedAbove(op->getRegions(), visitOperand);
+    for (OpOperand &operand : op->getOpOperands()) {
+      visitOperand(&operand);
     }
     results += llvm::count_if(op->getResults(), [&](Value result) {
       return llvm::any_of(result.getUsers(), [&](Operation *user) {
