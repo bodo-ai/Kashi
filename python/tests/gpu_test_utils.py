@@ -11,6 +11,9 @@ _cuda_device_required = pytest.mark.skipif(
     not torch.version.cuda or not torch.cuda.is_available(),
     reason="CUDA device required",
 )
+skip_cuda_on_rocm = pytest.mark.skipif(
+    bool(torch.version.hip), reason="CUDA is not available in ROCm builds"
+)
 skip_iree_gpu_on_macos = pytest.mark.skipif(
     sys.platform == "darwin", reason="IREE GPU backends are not exercised on macOS"
 )
@@ -22,8 +25,8 @@ def cuda_gpu_required(test):
 
 
 def cuda_codegen_only(test):
-    """Select CUDA compilation without a GPU, skipping on macOS."""
-    test = skip_iree_gpu_on_macos(test)
+    """Select CUDA compilation without a GPU, skipping on macOS and ROCm builds."""
+    test = skip_cuda_on_rocm(skip_iree_gpu_on_macos(test))
     return pytest.mark.cuda(pytest.mark.cuda_codegen_only(test))
 
 

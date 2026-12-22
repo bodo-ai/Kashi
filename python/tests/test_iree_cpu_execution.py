@@ -310,3 +310,43 @@ def test_cpu_segment_consumes_a_strided_slice(tmp_path):
     graph = torch.export.export(model, (x,), dynamic_shapes=({0: rows},)).graph_module
     compiled = compile_iree_fx(graph, output_dir=tmp_path)
     torch.testing.assert_close(compiled.graph(x), (model(x),))
+
+
+def test_cpu_fused_residual_rms_norm_is_one_dispatch(tmp_path):
+    """A RMS norm and a rounded residual sum are merged into the same dispatch region."""
+    from kashi.iree_backend import compile_iree_fx
+
+    compilations = []
+
+    def backend(gm, example_inputs):
+        compiled = compile_iree_fx(gm, output_dir=tmp_path)
+        compilations.append(compiled)
+        return compiled.graph.forward
+
+    def model(w, x, residual):
+        s = x.float() + residual.float()
+        resid = s.to(torch.bfloat16)
+        var = s.pow(2).mean(-1, keepdim=True)
+        normed = (s * torch.rsqrt(var + 1e-6) * (w.float() + 1)).to(torch.bfloat16)
+        return resid, normed
+
+    generator = torch.Generator().manual_seed(0)
+
+    def random(*shape):
+        return torch.randn(shape, generator=generator).to(torch.bfloat16)
+
+    compiled = torch.compile(model, backend=backend, dynamic=False, fullgraph=True)
+    w = random(5120)
+    for n in (2, 1, 7, 128):
+        x, residual = random(n, 5120), random(n, 5120)
+        torch._dynamo.mark_dynamic(x, 0)
+        torch._dynamo.mark_dynamic(residual, 0)
+        resid, normed = compiled(w, x, residual)
+        expected_resid, expected_normed = model(w, x, residual)
+        assert torch.equal(resid, expected_resid)
+        torch.testing.assert_close(normed, expected_normed)
+    dynamic_batch = compilations[0].artifact_dir
+    driver = (dynamic_batch / "driver.mlir").read_text()
+    assert driver.count("call @segment_") == 1
+    flow = (dynamic_batch / "flow.mlir").read_text()
+    assert flow.count("flow.executable private") == 1

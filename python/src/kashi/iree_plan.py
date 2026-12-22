@@ -1,7 +1,8 @@
 """
-Create and apply plans to FX Graphs based on compiled segments. Plans specify which nodes 
+Create and apply plans to FX Graphs based on compiled segments. Plans specify which nodes
 get replaced, what their inputs/outputs are and which nodes are left as is.
 """
+
 from copy import deepcopy
 
 import torch

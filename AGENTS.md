@@ -1,6 +1,6 @@
 # AGENTS.md
 
-- Use `pixi install --locked` and `pixi run` for development. After C++ or CMake changes, run `pixi run python -m pip install --no-deps -e .` before Python tests that import `kashi._native`.
+- Use `pixi install --locked` and `pixi run` for development. After C++ or CMake changes, run `pixi run build` before Python tests that import `kashi._native`.
 - Run affected tests with `pixi run test-python <path-or-nodeid>` or `pixi run test-cpp`; lint with `pixi run lint`. PRs require >90% changed executable line coverage in gated sources. See [README.md](README.md#coverage) for GPU exclusions; CPU tests do not verify CUDA execution.
 - Include an architecture overview and reviewer guide in PR descriptions calling out risky/complex code that needs close human review.
 - If you are corrected by the user try to suggest a way the correction could be made deterministically, such as a linter rule or merge gate.

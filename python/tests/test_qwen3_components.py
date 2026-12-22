@@ -250,10 +250,14 @@ def test_scalar_tensor_index_is_not_silently_copied():
     graph = torch.fx.Graph()
     source = graph.placeholder("source")
     index = graph.placeholder("index")
-    graph.output(graph.call_function(operator.getitem, (source, index)))
+    selected = graph.call_function(operator.getitem, (source, index))
+    graph.output(selected)
+    values = torch.arange(12).reshape(3, 4)
+    examples = ((source, values), (index, torch.tensor(1)), (selected, values[1]))
+    with FakeTensorMode() as mode:
+        for node, value in examples:
+            node.meta["val"] = mode.from_tensor(value)
     gm = torch.fx.GraphModule(torch.nn.Module(), graph)
-    with FakeTensorMode():
-        RecordExamples(gm).run(torch.arange(12).reshape(3, 4), torch.tensor(1))
     with pytest.raises(NotImplementedError, match="Unsupported tensor indexing"):
         import_fx(gm)
 
