@@ -149,8 +149,10 @@ back to the ordinary backend. A ROCm-enabled embedded compiler is required:
 ROCm is selected automatically when `/dev/kfd` exists, or set
 `KASHI_ENABLE_ROCM=1` when building without an AMD device. An SDK built with
 ROCm codegen can also compile ROCm graphs.
-Direct HIP launches use `pyelftools` to validate linked HSACO exports; it is a
-runtime dependency installed with Kashi.
+Direct launches use `kernel_manifest.json` and the linked kernel images. Dynamic
+workgroup counts also require the generated host library (`grid.so` on Linux,
+`grid.dylib` on macOS). Recompile old artifacts before loading them. On macOS,
+compiling dynamic grids requires an Apple SDK discoverable by `xcrun`.
 ROCm compilation invokes IREE's packaged `iree-lld` executable. Kashi temporarily
 prepends its directory to the process-wide `PATH` while compiling, then restores
 the previous value; other threads launching processes can observe that change.

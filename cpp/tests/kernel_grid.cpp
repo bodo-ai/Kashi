@@ -1,0 +1,219 @@
+#include "../lib/kernel_manifest_detail.h"
+
+#include <dlfcn.h>
+#include <random>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include "iree/compiler/Dialect/HAL/IR/HALDialect.h"
+#include "iree/compiler/Dialect/HAL/IR/HALOps.h"
+#include "mlir/Dialect/Affine/IR/AffineDialect.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Parser/Parser.h"
+
+namespace {
+using namespace mlir;
+namespace HAL = mlir::iree_compiler::IREE::HAL;
+namespace fs = std::filesystem;
+using Counts = std::array<int64_t, 3>;
+
+struct Grids {
+  MLIRContext context;
+  OpBuilder builder{&context};
+  Location loc = builder.getUnknownLoc();
+  OwningOpRef<ModuleOp> module{ModuleOp::create(loc)};
+  HAL::ExecutableVariantOp variant;
+  std::vector<kashi::KernelIdentity> records;
+  fs::path dir = fs::temp_directory_path() /
+                 ("kashi-grids-" + std::to_string(std::random_device{}()));
+
+  Grids() {
+    REQUIRE(fs::create_directory(dir));
+    context.loadDialect<HAL::HALDialect, affine::AffineDialect,
+                        arith::ArithDialect, func::FuncDialect>();
+    builder.setInsertionPointToStart(module->getBody());
+    auto exe = HAL::ExecutableOp::create(builder, loc, "exe");
+    builder.setInsertionPointToStart(&exe.getBlock());
+    variant = HAL::ExecutableVariantOp::create(
+        builder, loc, "variant",
+        HAL::ExecutableTargetAttr::get(&context, "llvm-cpu", "test"));
+  }
+
+  ~Grids() {
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+  }
+
+  HAL::ExecutableExportOp add(StringRef body) {
+    auto name =
+        builder.getStringAttr("kashi_kernel_" + std::to_string(records.size()));
+    records.push_back({"exe", name.getValue(), name.getValue()});
+    builder.setInsertionPointToStart(&variant.getBlock());
+    auto op = HAL::ExecutableExportOp::create(
+        builder, loc, name,
+        builder.getIndexAttr(static_cast<int64_t>(records.size() - 1)),
+        HAL::PipelineLayoutAttr::get(&context, {}, 0, std::nullopt),
+        ArrayAttr{}, IntegerAttr{}, IntegerAttr{});
+    if (body.empty()) {
+      return op;
+    }
+    auto source = ("func.func @count(%dev: !hal.device, %n: index, %d: index) "
+                   "-> (index, index, index) {\n" +
+                   body + "\n}")
+                      .str();
+    auto parsed = parseSourceString<ModuleOp>(source, &context);
+    REQUIRE(parsed);
+    auto f = parsed->lookupSymbol<func::FuncOp>("count");
+    op.getWorkgroupCount().takeBody(f.getBody());
+    auto *ret = op.getWorkgroupCountBody()->getTerminator();
+    builder.setInsertionPoint(ret);
+    HAL::ReturnOp::create(builder, loc, ret->getOperands());
+    ret->erase();
+    return op;
+  }
+
+  LogicalResult
+  compile(kashi::IreeBackend backend = kashi::IreeBackend::LLVMCPU) {
+    return kashi::collectTargets(*module, dir, backend, records);
+  }
+};
+
+constexpr auto fixedGrid = R"mlir(
+  %a = arith.constant 2 : index
+  %b = arith.addi %a, %a overflow<nsw, nuw> : index
+  return %b, %a, %a : index, index, index
+)mlir";
+
+TEST_CASE("HAL constant counts need no host image") {
+  Grids grids;
+  auto op = grids.add(fixedGrid);
+  op.setWorkgroupSizeAttr(grids.builder.getIndexArrayAttr({64, 2, 1}));
+  op.setWorkgroupLocalMemoryAttr(grids.builder.getIndexAttr(256));
+  REQUIRE(succeeded(grids.compile(kashi::IreeBackend::CUDA)));
+  auto &record = grids.records.front();
+  CHECK(std::get<Counts>(record.grid) == Counts{4, 2, 2});
+  CHECK(record.workgroupSize == Counts{64, 2, 1});
+  CHECK(record.localMemory == 256);
+  CHECK(fs::is_empty(grids.dir));
+}
+
+TEST_CASE("HAL host grids preserve arithmetic and isolate invalid workloads") {
+  Grids grids;
+  grids.add(fixedGrid);
+  auto original = grids.add(R"mlir(
+    %x = arith.divsi %n, %d : index
+    %c = arith.cmpi ult, %n, %d : index
+    %one = arith.constant 1 : index
+    %two = arith.constant 2 : index
+    %y = arith.select %c, %one, %two : index
+    return %x, %y, %one : index, index, index
+  )mlir");
+  grids.add(R"mlir(
+    %x = affine.apply affine_map<(d0)[s0] -> (d0 ceildiv s0)>(%n)[%d]
+    %y = affine.apply affine_map<(d0)[s0] -> (d0 floordiv s0)>(%n)[%d]
+    %z = affine.apply affine_map<(d0)[s0] -> (d0 mod s0)>(%n)[%d]
+    return %x, %y, %z : index, index, index
+  )mlir");
+  grids.add(R"mlir(
+    %x = arith.ceildivui %n, %d : index
+    %one = arith.constant 1 : index
+    return %x, %one, %one : index, index, index
+  )mlir");
+  REQUIRE(succeeded(grids.compile()));
+  CHECK(isa<HAL::ReturnOp>(original.getWorkgroupCountBody()->getTerminator()));
+  CHECK(std::get<Counts>(grids.records.front().grid) == Counts{4, 2, 2});
+  const auto &file = std::get<kashi::DynamicGrid>(grids.records[1].grid).file;
+  std::unique_ptr<void, decltype(&dlclose)> handle(
+      dlopen((grids.dir / file).c_str(), RTLD_NOW | RTLD_LOCAL), dlclose);
+  REQUIRE(handle);
+  auto run = [&](size_t i, std::array<int64_t, 2> input) {
+    const auto &grid = std::get<kashi::DynamicGrid>(grids.records[i].grid);
+    REQUIRE(grid.file == file);
+    REQUIRE(grid.workloadCount == 2);
+    auto fn = reinterpret_cast<void (*)(const int64_t *, int64_t *)>(
+        dlsym(handle.get(), grid.entry.c_str()));
+    REQUIRE(fn);
+    Counts result{};
+    fn(input.data(), result.data());
+    return result;
+  };
+  constexpr Counts invalid{-1, 0, 0};
+  CHECK(run(1, {-7, 3}) == Counts{-2, 2, 1});
+  CHECK(run(1, {1, 3}) == Counts{0, 1, 1});
+  CHECK(run(1, {INT64_MIN, -1}) == invalid);
+  CHECK(run(1, {9, 0}) == invalid);
+  CHECK(run(2, {7, 3}) == Counts{3, 2, 1});
+  CHECK(run(2, {-7, 3}) == Counts{-2, -3, 2});
+  CHECK(run(2, {7, 0}) == invalid);
+  CHECK(run(2, {7, -1}) == invalid);
+  CHECK(run(3, {1, 0}) == invalid);
+  CHECK(run(3, {0, 64}) == Counts{0, 1, 1});
+  CHECK(run(3, {128, 64}) == Counts{2, 1, 1});
+  CHECK(run(3, {129, 64}) == Counts{3, 1, 1});
+  CHECK(run(3, {INT64_C(1) << 40, INT64_C(1) << 32}) == Counts{256, 1, 1});
+}
+
+TEST_CASE("Invalid HAL launches fail before host linking") {
+  Grids grids;
+  auto backend = kashi::IreeBackend::LLVMCPU;
+  SECTION("missing body") { grids.add(""); }
+  SECTION("missing export") {
+    grids.records.push_back({"exe", "entry", "missing"});
+  }
+  SECTION("duplicate target") {
+    auto op = grids.add(fixedGrid);
+    grids.add(fixedGrid).setSymNameAttr(op.getSymNameAttr());
+  }
+  SECTION("missing GPU dimensions") {
+    backend = kashi::IreeBackend::CUDA;
+    grids.add(fixedGrid);
+  }
+  SECTION("short block") {
+    grids.add(fixedGrid).setWorkgroupSizeAttr(
+        grids.builder.getIndexArrayAttr({1, 2}));
+  }
+  SECTION("zero block") {
+    grids.add(fixedGrid).setWorkgroupSizeAttr(
+        grids.builder.getIndexArrayAttr({1, 0, 1}));
+  }
+  SECTION("negative memory") {
+    grids.add(fixedGrid).setWorkgroupLocalMemoryAttr(
+        grids.builder.getIndexAttr(-1));
+  }
+  SECTION("non-index workload") {
+    grids.add(fixedGrid).getWorkgroupCountBody()->getArgument(1).setType(
+        grids.builder.getI32Type());
+  }
+  SECTION("missing device") {
+    grids.add(fixedGrid).getWorkgroupCountBody()->eraseArgument(0);
+  }
+  SECTION("device use") {
+    auto *block = grids.add(fixedGrid).getWorkgroupCountBody();
+    grids.builder.setInsertionPointToStart(block);
+    UnrealizedConversionCastOp::create(grids.builder, grids.loc,
+                                       grids.builder.getIndexType(),
+                                       block->getArgument(0));
+  }
+  SECTION("short return") {
+    grids.add(fixedGrid).getWorkgroupCountBody()->getTerminator()->eraseOperand(
+        1);
+  }
+  SECTION("negative count") {
+    grids.add(
+        "%x = arith.constant -1 : index\n return %x,%x,%x : index,index,index");
+  }
+  SECTION("oversized count") {
+    grids.add("%x = arith.constant 4294967296 : index\n return %x,%x,%x : "
+              "index,index,index");
+  }
+  SECTION("captured operand") {
+    auto op = grids.add(fixedGrid);
+    grids.builder.setInsertionPoint(op);
+    auto value = arith::ConstantIndexOp::create(grids.builder, grids.loc, 1);
+    op.getWorkgroupCountBody()->getTerminator()->setOperand(1, value);
+  }
+  REQUIRE(failed(grids.compile(backend)));
+  CHECK(fs::is_empty(grids.dir));
+}
+} // namespace

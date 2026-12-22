@@ -21,6 +21,8 @@ set(KASHI_LIB_SOURCES
   cpp/lib/cuda_manifest.cpp
   cpp/lib/iree_compiler.cpp
   cpp/lib/iree_partition.cpp
+  cpp/lib/kernel_grid.cpp
+  cpp/lib/kernel_layout.cpp
   cpp/lib/kernel_manifest.cpp)
 if(IREE_TARGET_BACKEND_ROCM)
   list(APPEND KASHI_LIB_SOURCES cpp/lib/hip_manifest.cpp)
@@ -38,6 +40,8 @@ if(KASHI_LINT)
 endif()
 target_include_directories(kashi_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/cpp/include")
 target_compile_features(kashi_core PUBLIC cxx_std_17)
+target_include_directories(kashi_core SYSTEM PRIVATE
+  "${KASHI_IREE_SOURCE_DIR}/third_party/llvm-project/lld/include")
 if(KASHI_IREE_SDK_DIR)
   target_link_libraries(kashi_core PRIVATE KashiIree::core)
 else()
@@ -45,6 +49,11 @@ else()
     iree::compiler::API::StaticImpl
     iree::compiler::Dialect::Flow::IR
     iree::compiler::Dialect::HAL::IR
+    iree::compiler::Dialect::Stream::IR
+    MLIRAffineToStandard MLIRArithTransforms MLIRArithToLLVM MLIRFuncToLLVM
+    MLIRReconcileUnrealizedCasts MLIRLLVMToLLVMIRTranslation MLIRTargetLLVMIRExport
+    MLIRBuiltinToLLVMIRTranslation
+    lldCommon $<IF:$<PLATFORM_ID:Darwin>,lldMachO,lldELF>
     iree::compiler::Dialect::VM::Target::Bytecode
     iree::hal::utils::executable_header
     iree::schemas::cuda_executable_def_c_fbs

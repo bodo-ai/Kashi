@@ -147,14 +147,19 @@ def test_compile_rejects_conflicting_gpu_targets(tmp_path):
 def test_missing_linked_kernel_is_reported(tmp_path):
     """A broken Flow-to-manifest join identifies the missing kernel."""
     from kashi.iree_backend import _annotate_kernel_metadata
+    from kashi.iree_dispatch import _KernelManifest
     from kashi.iree_reassembly import IreeKernel
 
     graph = torch.fx.Graph()
     kernel = graph.call_function(IreeKernel("executable", "export"), ())
     graph.output(kernel)
     gm = torch.fx.GraphModule(torch.nn.Module(), graph)
-    with pytest.raises(RuntimeError, match=r"Missing linked ptx kernel:.*export"):
-        _annotate_kernel_metadata(gm, tmp_path, {}, kind="ptx")
+    (tmp_path / "kernel_manifest.json").write_text("{}")
+    manifest = _KernelManifest(tmp_path, "cuda")
+    with pytest.raises(
+        RuntimeError, match=r"CUDA export executable::export:.*recompile"
+    ):
+        _annotate_kernel_metadata(gm, tmp_path, manifest, kind="ptx")
 
 
 @cuda_codegen_only
@@ -174,7 +179,10 @@ def test_compile_iree_fx_reassembles_real_ptx_and_custom_boundary(
         _graph_with_mutating_boundary(), output_dir=tmp_path, cuda_target="sm_80"
     )
     assert compiled.ptx_files
-    assert any(".entry" in path.read_text() for path in compiled.ptx_files)
+    listing = compiled.kernels_ptx.read_text()
+    for image in compiled.ptx_files:
+        ptx = image.read_text()
+        assert ".entry" in ptx and ptx in listing
     assert compiled.flow_ir.exists()
     calls = [node for node in compiled.graph.graph.nodes if node.op == "call_function"]
     kernels = [node for node in calls if isinstance(node.target, IreeKernel)]

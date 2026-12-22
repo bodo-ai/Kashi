@@ -26,6 +26,7 @@
 #include "kashi/iree_compiler.h"
 #include "kashi/iree_partition.h"
 #include "kashi/kernel_manifest.h"
+#include "kernel_manifest_detail.h"
 
 #include <cassert>
 #include <filesystem>
@@ -464,18 +465,14 @@ void emitNativeManifest(Invocation &invocation, const fs::path &dir,
 }
 
 /// Save a textual checkpoint without changing the current module.
-void capturePhase(Invocation &invocation, const fs::path &path,
+void capturePhase(mlir::ModuleOp module, const fs::path &path,
                   Diagnostics &diagnostics) {
-  auto module = invocation.takeModule();
-  // The launch ABI reader consumes textual operation forms; location suffixes
-  // are not part of that ABI. Keep provenance on partitioned/driver MLIR.
   writeArtifact(path, diagnostics, "write " + path.filename().string(),
                 [&](llvm::raw_ostream &out) {
                   module->print(out);
                   out << '\n';
                   return success();
                 });
-  invocation.putModule(std::move(module), "verify phase checkpoint");
 }
 
 /// Serialize the lowered VM module to the bytecode artifact.
@@ -500,34 +497,44 @@ void lowerWithCheckpoints(Invocation &invocation, const fs::path &dir,
   // The Flow identities and the HAL manifest are one contract: their backend
   // selection must agree or the manifest cannot resolve the original exports.
   const bool native = backend != IreeBackend::VMVX;
-  mlir::iree_compiler::enumerateIREEVMPipelinePhases(
-      [&](Phase phase, llvm::StringRef name, llvm::StringRef) {
-        const auto pipeline = checkpointPasses(phase, backend, testPipeline);
-        const bool flowSnapshot = phase == Phase::Flow;
-        const bool phaseSnapshot =
-            phase == Phase::Stream || phase == Phase::ExecutableTargets;
-        const bool manifest = native && phase == Phase::HAL;
-        if (!pipeline && !flowSnapshot && !phaseSnapshot && !manifest) {
-          return;
+  mlir::iree_compiler::enumerateIREEVMPipelinePhases([&](Phase phase,
+                                                         llvm::StringRef name,
+                                                         llvm::StringRef) {
+    const auto pipeline = checkpointPasses(phase, backend, testPipeline);
+    const bool flowSnapshot = phase == Phase::Flow;
+    const bool phaseSnapshot =
+        phase == Phase::Stream || phase == Phase::ExecutableTargets;
+    const bool manifest = native && phase == Phase::HAL;
+    if (!pipeline && !flowSnapshot && !phaseSnapshot && !manifest) {
+      return;
+    }
+    if (phase != Phase::Start) {
+      invocation.lowerTo(name);
+    }
+    if (pipeline) {
+      invocation.runPasses(name, *pipeline);
+    }
+    if (flowSnapshot) {
+      identities = captureFlow(invocation, dir, native, diagnostics);
+    }
+    if (phaseSnapshot) {
+      auto module = invocation.takeModule();
+      capturePhase(*module, dir / "phases" / ("module." + name.str() + ".mlir"),
+                   diagnostics);
+      if (native) {
+        auto result = phase == Phase::Stream
+                          ? collectStream(*module, identities)
+                          : collectTargets(*module, dir, backend, identities);
+        if (failed(result)) {
+          diagnostics.fail("extract dispatch metadata at " + name);
         }
-        if (phase != Phase::Start) {
-          invocation.lowerTo(name);
-        }
-        if (pipeline) {
-          invocation.runPasses(name, *pipeline);
-        }
-        if (flowSnapshot) {
-          identities = captureFlow(invocation, dir, native, diagnostics);
-        }
-        if (phaseSnapshot) {
-          capturePhase(invocation,
-                       dir / "phases" / ("module." + name.str() + ".mlir"),
-                       diagnostics);
-        }
-        if (manifest) {
-          emitNativeManifest(invocation, dir, backend, identities, diagnostics);
-        }
-      });
+      }
+      invocation.putModule(std::move(module), "verify phase checkpoint");
+    }
+    if (manifest) {
+      emitNativeManifest(invocation, dir, backend, identities, diagnostics);
+    }
+  });
   invocation.lowerTo("end");
   emitVmBytecode(invocation, dir, diagnostics);
 }

@@ -28,7 +28,8 @@ static const iree_hal_executable_dispatch_v0_t dispatches[] = {
     fixture_dispatch, fixture_dispatch, NULL};
 static const iree_hal_executable_dispatch_attrs_v0_t attrs[] = {
     {.workgroup_size_x = 1, .workgroup_size_y = 1, .workgroup_size_z = 1},
-    {.workgroup_size_x = 1, .workgroup_size_y = 1, .workgroup_size_z = 1},
+    {.constant_count = 3, .binding_count = 1, .workgroup_size_x = 1,
+     .workgroup_size_y = 1, .workgroup_size_z = 1},
 };
 static const iree_hal_executable_library_header_t header = {
     .version = IREE_HAL_EXECUTABLE_LIBRARY_VERSION_LATEST,

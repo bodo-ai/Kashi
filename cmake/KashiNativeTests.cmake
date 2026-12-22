@@ -39,6 +39,9 @@ if(KASHI_TEST_SOURCES)
       iree::compiler::Dialect::TensorExt::IR
       iree::compiler::Utils
       iree::compiler::plugins::input::Torch::torch-mlir::TorchDialectIR
+      iree::compiler::Dialect::Stream::IR
+      iree::compiler::Dialect::Util::IR
+      MLIRAffineDialect
       MLIRArithDialect
       MLIRFuncDialect
       MLIRLinalgDialect
@@ -57,7 +60,10 @@ if(KASHI_TEST_SOURCES)
     target_compile_definitions(kashi_native_tests PRIVATE KASHI_TEST_CUDA_CODEGEN)
   endif()
   if(IREE_TARGET_BACKEND_ROCM)
-    target_compile_definitions(kashi_native_tests PRIVATE KASHI_TEST_ROCM_CODEGEN)
+    target_compile_definitions(kashi_native_tests PRIVATE KASHI_TEST_ROCM_CODEGEN KASHI_ENABLE_ROCM_CODEGEN)
+    if(NOT KASHI_IREE_SDK_DIR)
+      target_link_libraries(kashi_native_tests PRIVATE iree::schemas::hip_executable_def_c_fbs)
+    endif()
   endif()
   if(KASHI_LINT)
     set_property(TARGET kashi_native_tests PROPERTY CXX_CLANG_TIDY "${KASHI_CLANG_TIDY}")

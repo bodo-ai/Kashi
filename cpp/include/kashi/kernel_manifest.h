@@ -1,12 +1,28 @@
 #pragma once
 
+#include <array>
+#include <cstdint>
 #include <filesystem>
+#include <string>
+#include <variant>
 #include <vector>
 
 #include "mlir/IR/BuiltinOps.h"
 #include "llvm/ADT/StringRef.h"
 
 namespace kashi {
+
+struct KernelArgument {
+  std::string kind;
+  std::string access;
+  std::vector<int64_t> shape;
+};
+
+struct DynamicGrid {
+  std::string file;
+  std::string entry;
+  size_t workloadCount;
+};
 
 // Kernel identities are interned in the invocation's MLIR context and remain
 // valid while that context lives. Flow renaming lets all native backends trace
@@ -18,6 +34,13 @@ struct KernelIdentity {
   llvm::StringRef exportName;
   // Link-unique name used to match serialized exports.
   llvm::StringRef stableName;
+  std::vector<KernelArgument> arguments;
+  std::vector<uint64_t> alignments;
+  uint32_t constantCount = 0;
+  std::vector<uint32_t> offsetWords;
+  std::array<int64_t, 3> workgroupSize{1, 1, 1};
+  int64_t localMemory = 0;
+  std::variant<std::array<int64_t, 3>, DynamicGrid> grid;
 };
 
 /// Assign link-unique names to the Flow exports and functions in `module`.

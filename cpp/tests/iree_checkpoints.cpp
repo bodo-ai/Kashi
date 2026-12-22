@@ -512,7 +512,13 @@ TEST_CASE("CPU manifest resolves both exports from a shared library") {
 
   REQUIRE(mlir::succeeded(kashi::writeCpuManifest(
       *module, artifacts.directory,
-      {{"original", "second", "fixture_dispatch_second"},
+      {{"original",
+        "second",
+        "fixture_dispatch_second",
+        {{"f32", "readonly", {-1, 8}}, {"index", "", {}}},
+        {16},
+        3,
+        {1}},
        {"original", "first", "fixture_dispatch_first"}})));
   auto json = llvm::json::parse(artifacts.read("kernel_manifest.json"));
   REQUIRE(static_cast<bool>(json));
@@ -530,7 +536,44 @@ TEST_CASE("CPU manifest resolves both exports from a shared library") {
   CHECK(second->getString("stable") == "fixture_dispatch_second");
   CHECK(first->getString("file") == cpuImageName);
   CHECK(second->getString("file") == cpuImageName);
+  CHECK(first->getArray("binding_alignments")->empty());
+  CHECK(first->getInteger("constant_count") == 0);
+  CHECK(second->getArray("binding_alignments")->front().getAsInteger() == 16);
+  CHECK(second->getInteger("constant_count") == 3);
+  CHECK(second->getArray("offset_words")->front().getAsInteger() == 1);
+  auto *arguments = second->getArray("arguments");
+  REQUIRE(arguments);
+  REQUIRE(arguments->size() == 2);
+  auto *tensor = arguments->front().getAsObject();
+  REQUIRE(tensor);
+  CHECK(tensor->getString("element") == "f32");
+  CHECK(tensor->getString("access") == "readonly");
+  CHECK(tensor->getArray("shape")->front().getAsNull().has_value());
+  CHECK(tensor->getArray("shape")->back().getAsInteger() == 8);
+  CHECK(arguments->back().getAsObject()->getString("scalar") == "index");
   CHECK(artifacts.read(cpuImageName) == bytes);
+}
+
+TEST_CASE("CPU manifest rejects inconsistent linked dispatch records") {
+  CpuFixtureMode mode("");
+  Artifacts artifacts;
+  mlir::MLIRContext context;
+  auto module =
+      makeCpuExecutable(context, readBinaryFile(KASHI_CPU_MANIFEST_FIXTURE));
+  kashi::KernelIdentity record{"original",
+                               "second",
+                               "fixture_dispatch_second",
+                               {{"i64", "", {}}, {"f32", "writeonly", {8}}},
+                               {16},
+                               3,
+                               {1}};
+  SECTION("binding count") { record.alignments.clear(); }
+  SECTION("constant count") { record.constantCount = 2; }
+  SECTION("bad stream alignment") { record.alignments[0] = 12; }
+  SECTION("unmatched symbol") { record.stableName = "missing"; }
+  REQUIRE(mlir::failed(
+      kashi::writeCpuManifest(*module, artifacts.directory, {record})));
+  CHECK_FALSE(fs::exists(artifacts.directory / "kernel_manifest.json"));
 }
 
 TEST_CASE("CPU manifest rejects malformed executable binaries") {
@@ -665,7 +708,7 @@ TEST_CASE("CUDA manifest resolves entries in the selected serialized image") {
         Scenario{"/* .entry kernel() */\n.entry other() { ret; }\n", 0, false},
         Scenario{".file 1 \"a .entry kernel() b\"\n", 0, false},
         Scenario{".entrypoint kernel() {}", 0, false},
-        Scenario{".entry x", 0, true, "x"},
+        Scenario{".entry x() {}", 0, true, "x"},
         Scenario{".entry _x() {}", 0, true, "_x"},
         Scenario{".entry _() {}", 0, false, "_"},
         Scenario{"// .entry kernel() {}", 0, false},
@@ -700,6 +743,7 @@ TEST_CASE("CUDA manifest resolves entries in the selected serialized image") {
       auto *exported = original->getObject("exported");
       REQUIRE(exported);
       REQUIRE(exported->getString("stable") == "stable");
+      REQUIRE(exported->getString("entry") == llvm::StringRef(kernel));
     } else {
       REQUIRE(mlir::failed(result));
       REQUIRE(diagnostic == "serialized CUDA export has no matching PTX entry");
