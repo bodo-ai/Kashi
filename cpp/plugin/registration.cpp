@@ -3,8 +3,8 @@
 
 #include "fold_identity_dtype_casts.h"
 #include "fold_inverse_views.h"
-#include "fuse_whole_head_rope.h"
 #include "fuse_sibling_epilogue.h"
+#include "fuse_whole_head_rope.h"
 #include "redundant_resize.h"
 #include "sink_rotary_normalization.h"
 
