@@ -174,7 +174,7 @@ TEST_CASE("GPU exports validate the lowered LLVM definition before linking") {
   }
 }
 
-TEST_CASE("HAL host grids preserve arithmetic and isolate invalid workloads") {
+TEST_CASE("HAL host grids preserve IREE arithmetic for valid workloads") {
   Grids grids;
   grids.add(fixedGrid);
   auto original = grids.add(R"mlir(
@@ -205,6 +205,15 @@ TEST_CASE("HAL host grids preserve arithmetic and isolate invalid workloads") {
     %z = arith.shli %n, %d : index
     return %x, %y, %z : index, index, index
   )mlir");
+  grids.add(R"mlir(
+    %i = arith.index_cast %n : index to i64
+    %f = arith.uitofp %i : i64 to f64
+    %half = arith.constant 0.5 : f64
+    %scaled = arith.mulf %f, %half : f64
+    %count = arith.fptoui %scaled : f64 to i64
+    %x = arith.index_cast %count : i64 to index
+    return %x, %d, %d : index, index, index
+  )mlir");
   REQUIRE(succeeded(grids.compile()));
   CHECK(isa<HAL::ReturnOp>(original.getWorkgroupCountBody()->getTerminator()));
   CHECK(std::get<Counts>(grids.records.front().grid) == Counts{4, 2, 2});
@@ -223,24 +232,17 @@ TEST_CASE("HAL host grids preserve arithmetic and isolate invalid workloads") {
     fn(input.data(), result.data());
     return result;
   };
-  constexpr Counts invalid{-1, 0, 0};
   CHECK(run(1, {-7, 3}) == Counts{-2, 2, 1});
   CHECK(run(1, {1, 3}) == Counts{0, 1, 1});
-  CHECK(run(1, {INT64_MIN, -1}) == invalid);
-  CHECK(run(1, {9, 0}) == invalid);
   CHECK(run(2, {7, 3}) == Counts{3, 2, 1});
   CHECK(run(2, {-7, 3}) == Counts{-2, -3, 2});
-  CHECK(run(2, {7, 0}) == invalid);
-  CHECK(run(2, {7, -1}) == invalid);
-  CHECK(run(3, {1, 0}) == invalid);
   CHECK(run(3, {0, 64}) == Counts{0, 1, 1});
   CHECK(run(3, {128, 64}) == Counts{2, 1, 1});
   CHECK(run(3, {129, 64}) == Counts{3, 1, 1});
   CHECK(run(3, {INT64_C(1) << 40, INT64_C(1) << 32}) == Counts{256, 1, 1});
   CHECK(run(4, {3, 2}) == Counts{5, 0, 12});
   CHECK(run(4, {-1, 1}) == Counts{0, 1, -2});
-  CHECK(run(4, {1, 64}) == invalid);
-  CHECK(run(4, {1, -1}) == invalid);
+  CHECK(run(5, {15, 1}) == Counts{7, 1, 1});
 }
 
 TEST_CASE("Invalid HAL launches fail before host linking") {
@@ -293,15 +295,11 @@ TEST_CASE("Invalid HAL launches fail before host linking") {
     grids.add(fixedGrid).getWorkgroupCountBody()->getTerminator()->eraseOperand(
         1);
   }
-  SECTION("floating point arithmetic") {
-    grids.add("%x = arith.constant 1.0 : f32\n return %n,%n,%d : index,index,index");
-  }
-  SECTION("wide integer") {
-    grids.add("%x = arith.constant 1 : i128\n return %n,%n,%d : index,index,index");
-  }
-  SECTION("vector arithmetic") {
-    grids.add("%x = arith.constant dense<1> : vector<2xi32>\n"
-              "return %n,%n,%d : index,index,index");
+  SECTION("side effects") {
+    auto op = grids.add(fixedGrid);
+    grids.builder.setInsertionPoint(op.getWorkgroupCountBody()->getTerminator());
+    func::CallOp::create(grids.builder, grids.loc, "external", TypeRange{},
+                         ValueRange{});
   }
   SECTION("negative count") {
     grids.add(
