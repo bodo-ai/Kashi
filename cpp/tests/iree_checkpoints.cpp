@@ -58,15 +58,15 @@ struct Artifacts {
 
 /// Check the report against hand-derived totals for every enabled pass.
 void checkOptimizationCounts(const Artifacts &artifacts,
-                             const std::array<int64_t, 5> &expected) {
+                             const std::array<int64_t, 6> &expected) {
   auto report = llvm::json::parse(artifacts.read("optimization-counts.json"));
   REQUIRE(static_cast<bool>(report));
   const auto *counts = report->getAsObject();
   REQUIRE(counts);
   constexpr std::array names = {
       "kashi-eliminate-redundant-resize", "kashi-fold-identity-dtype-casts",
-      "kashi-fold-inverse-views", "kashi-fuse-whole-head-rope",
-      "kashi-sink-rotary-normalization"};
+      "kashi-fold-inverse-views",         "kashi-fuse-sibling-epilogue",
+      "kashi-fuse-whole-head-rope",       "kashi-sink-rotary-normalization"};
   for (std::size_t index = 0; index < names.size(); ++index) {
     CAPTURE(names[index]);
     CHECK(counts->getInteger(names[index]) == expected[index]);
@@ -276,10 +276,10 @@ TEST_CASE("Optimization counts do not leak between compilations",
           "[optimization-counts]") {
   struct Case {
     const char *assembly;
-    std::array<int64_t, 5> counts;
+    std::array<int64_t, 6> counts;
   };
-  for (const auto &test : {Case{optimizationFixture, {1, 2, 1, 0, 0}},
-                           Case{fixture, {0, 0, 0, 0, 0}}}) {
+  for (const auto &test : {Case{optimizationFixture, {1, 2, 1, 0, 0, 0}},
+                           Case{fixture, {0, 0, 0, 0, 0, 0}}}) {
     Artifacts artifacts;
     kashi::IreeCompileOptions options{
         artifacts.directory, IreeBackend::VMVX, {}};
@@ -299,7 +299,7 @@ TEST_CASE("Driver-only compilation reports zero optimization counts",
       "module { func.func @main(%x: !torch.vtensor<[4],f32>) -> "
       "!torch.vtensor<[4],f32> { return %x : !torch.vtensor<[4],f32> } }",
       options));
-  checkOptimizationCounts(artifacts, {0, 0, 0, 0, 0});
+  checkOptimizationCounts(artifacts, {0, 0, 0, 0, 0, 0});
   CHECK(fs::exists(artifacts.directory / "driver.mlir"));
   CHECK_FALSE(fs::exists(artifacts.directory / "module.vmfb"));
 }
@@ -346,7 +346,7 @@ TEST_CASE("VMVX checkpoints produce a Flow snapshot without CUDA artifacts") {
 }
 
 TEST_CASE("Residual add and RMSNorm compile to one dispatch",
-          "[fuse-sibling-epilogue]") {
+          "[fuse-sibling-epilogue][optimization-counts]") {
   constexpr auto residualRmsNorm = R"mlir(
 module {
   func.func @main(%arg0: !torch.vtensor<[5120],bf16>, %arg1: !torch.vtensor<[?,5120],bf16>, %arg2: !torch.vtensor<[?,5120],bf16>) -> (!torch.vtensor<[?,5120],bf16>, !torch.vtensor<[?,5120],bf16>) {
@@ -398,8 +398,15 @@ module {
 }
 )mlir";
   Artifacts artifacts;
-  kashi::compileIree(residualRmsNorm,
-                     {artifacts.directory, IreeBackend::VMVX, {}});
+  kashi::IreeCompileOptions options{artifacts.directory, IreeBackend::VMVX, {}};
+  options.collectOptimizationCounts = true;
+  kashi::compileIree(residualRmsNorm, options);
+  checkOptimizationCounts(artifacts, {0, 0, 0, 1, 0, 0});
+  Artifacts next;
+  kashi::IreeCompileOptions nextOptions{next.directory, IreeBackend::VMVX, {}};
+  nextOptions.collectOptimizationCounts = true;
+  kashi::compileIree(fixture, nextOptions);
+  checkOptimizationCounts(next, {0, 0, 0, 0, 0, 0});
   const auto flow = artifacts.read("flow.mlir");
   INFO(flow);
   constexpr std::string_view executable = "flow.executable private";

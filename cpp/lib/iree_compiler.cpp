@@ -26,6 +26,7 @@
 #include "kashi/iree_compiler.h"
 #include "../plugin/fold_identity_dtype_casts.h"
 #include "../plugin/fold_inverse_views.h"
+#include "../plugin/fuse_sibling_epilogue.h"
 #include "../plugin/fuse_whole_head_rope.h"
 #include "../plugin/redundant_resize.h"
 #include "../plugin/sink_rotary_normalization.h"
@@ -76,6 +77,7 @@ constexpr Optimization prePartitionOptimizations[] = {
 };
 constexpr Optimization postPartitionOptimizations[] = {
     {"kashi-fuse-whole-head-rope", createFuseWholeHeadRopePass},
+    {"kashi-fuse-sibling-epilogue", createFuseSiblingEpiloguePass},
 };
 // Keys refer to the static descriptors; counters belong to one compilation.
 using OptimizationCounts = std::map<std::string_view, std::uint64_t>;
@@ -462,8 +464,6 @@ checkpointPasses(Phase phase, IreeBackend backend,
       return StringLiteral("kashi-verify-segments,kashi-probe-torch");
     }
     return StringLiteral("kashi-verify-segments");
-  case Phase::GlobalOptimization:
-    return StringLiteral("kashi-fuse-sibling-epilogue");
   case Phase::Flow:
     if (testPipeline == IreeTestPipeline::FailAtFlow) {
       return StringLiteral("kashi-fail-flow-probe");

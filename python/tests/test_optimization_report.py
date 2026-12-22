@@ -15,6 +15,7 @@ _ZERO_COUNTS = {
     "kashi-eliminate-redundant-resize": 0,
     "kashi-fold-identity-dtype-casts": 0,
     "kashi-fold-inverse-views": 0,
+    "kashi-fuse-sibling-epilogue": 0,
     "kashi-fuse-whole-head-rope": 0,
     "kashi-sink-rotary-normalization": 0,
 }
@@ -22,6 +23,7 @@ _REWRITE_COUNTS = {
     "kashi-eliminate-redundant-resize": 1,
     "kashi-fold-identity-dtype-casts": 2,
     "kashi-fold-inverse-views": 1,
+    "kashi-fuse-sibling-epilogue": 0,
     "kashi-fuse-whole-head-rope": 0,
     "kashi-sink-rotary-normalization": 0,
 }
@@ -152,6 +154,7 @@ def test_fx_report_orders_real_counts_and_includes_zeros(tmp_path):
         ("kashi-fold-identity-dtype-casts", 2),
         ("kashi-eliminate-redundant-resize", 1),
         ("kashi-fold-inverse-views", 1),
+        ("kashi-fuse-sibling-epilogue", 0),
         ("kashi-fuse-whole-head-rope", 0),
         ("kashi-sink-rotary-normalization", 0),
     ]
@@ -172,6 +175,40 @@ def test_fx_report_orders_real_counts_and_includes_zeros(tmp_path):
         json.loads((compilation.artifact_dir / "optimization-counts.json").read_text())
         == _REWRITE_COUNTS
     )
+
+
+def test_fx_report_counts_sibling_merges_and_resets(tmp_path):
+    def model(x, residual):
+        summed = x.float() + residual.float()
+        rounded = summed.to(torch.bfloat16)
+        variance = summed.pow(2).mean(-1, keepdim=True)
+        normalized = (summed * torch.rsqrt(variance + 1e-6)).to(torch.bfloat16)
+        return rounded, normalized
+
+    compilations = []
+
+    def backend(graph, example_inputs):
+        compilation = compile_iree_fx(graph, output_dir=tmp_path / "first")
+        compilations.append(compilation)
+        return compilation.graph.forward
+
+    x = torch.arange(-16, 16, dtype=torch.float32).reshape(2, 16).to(torch.bfloat16) / 8
+    residual = torch.full_like(x, 0.375)
+    compiled = torch.compile(model, backend=backend, dynamic=False, fullgraph=True)
+    actual = compiled(x, residual)
+    expected = model(x, residual)
+    assert torch.equal(actual[0], expected[0])
+    torch.testing.assert_close(actual[1], expected[1])
+    (first_report,) = _reports(tmp_path)
+    original = first_report.read_text()
+    rows = _report_rows(first_report)
+    assert rows[0] == ("kashi-fuse-sibling-epilogue", 1)
+    assert dict(rows) == _ZERO_COUNTS | {"kashi-fuse-sibling-epilogue": 1}
+
+    compile_iree_fx(_fx_graph(), output_dir=tmp_path / "second")
+    (second_report,) = (path for path in _reports(tmp_path) if path != first_report)
+    assert dict(_report_rows(second_report)) == _ZERO_COUNTS
+    assert first_report.read_text() == original
 
 
 def test_two_fx_compilations_get_unique_reports_without_count_leakage(
