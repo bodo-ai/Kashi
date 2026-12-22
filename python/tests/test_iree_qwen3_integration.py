@@ -98,7 +98,8 @@ def test_iree_qwen3_matches_uncompiled_generation(
         if mode == "hip"
         else compiled_graphs[0].ptx_files
     )
-    assert compiled_graphs[0].vmfb_path.is_file()
+    assert compiled_graphs[0].kernel_manifest.is_file()
+    assert not (compiled_graphs[0].artifact_dir / "module.vmfb").exists()
     if decompose:
         partitioned = (compiled_graphs[0].artifact_dir / "partitioned.mlir").read_text()
         assert "kashi.decomposed:_C.rms_norm#0" in partitioned

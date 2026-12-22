@@ -28,7 +28,7 @@ endif()
 target_link_libraries(kashi_iree_plugin PRIVATE
   iree::compiler::PluginAPI iree::compiler::PluginAPI::PluginEntryPoint
   iree::compiler::Dialect::Flow::IR iree::compiler::Dialect::HAL::IR
-  iree::compiler::Dialect::TensorExt::IR iree::compiler::Dialect::VM::IR
+  iree::compiler::Dialect::TensorExt::IR
   iree::compiler::plugins::input::Torch::torch-mlir::TorchDialectIR
   MLIRArithDialect MLIRFuncDialect MLIRLinalgDialect MLIRMathDialect
   MLIRNVVMDialect MLIRPass MLIRTensorDialect MLIRTransformUtils)

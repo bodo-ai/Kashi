@@ -25,6 +25,7 @@ def _fake_write(out, value):
 @pytest.mark.parametrize("mode", [None, "native"], ids=["default", "native"])
 def test_cpu_dynamic_graph_executes_compiled_segments(tmp_path, monkeypatch, mode):
     """Dynamic CPU tensors must execute IREE code rather than the FX driver alone."""
+    from kashi import iree_cpu
     from kashi.iree_backend import compile_iree_fx
 
     if mode is None:
@@ -32,21 +33,32 @@ def test_cpu_dynamic_graph_executes_compiled_segments(tmp_path, monkeypatch, mod
     else:
         monkeypatch.setenv("KASHI_IREE_EXECUTION", mode)
     torch._dynamo.reset()
-    compilations = []
+    launch = iree_cpu._launch_cpu
+    executions = 0
+
+    def record_launch(*args):
+        nonlocal executions
+        launch(*args)
+        executions += 1
+
+    monkeypatch.setattr(iree_cpu, "_launch_cpu", record_launch)
 
     def backend(gm, example_inputs):
         compilation = compile_iree_fx(gm, output_dir=tmp_path)
-        compilations.append(compilation)
+        assert compilation.execution_mode == "native"
+        assert compilation.kernel_manifest.is_file()
+        assert not (compilation.artifact_dir / "module.vmfb").exists()
         return compilation.graph.forward
 
     def model(x):
         return torch.ops.aten.neg.default(torch.ops.aten.relu.default(x))
 
     compiled = torch.compile(model, backend=backend, dynamic=True, fullgraph=True)
-    for rows in (31, 7, 400):
-        x = torch.linspace(-2, 2, rows * 13).reshape(rows, 13)
+    for offset, rows in enumerate((31, 31, 7, 400)):
+        x = torch.linspace(-2, 2, rows * 13).reshape(rows, 13) + offset
+        before = executions
         torch.testing.assert_close(compiled(x), model(x))
-    assert compilations and compilations[0].vmfb_path is not None
+        assert executions > before
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

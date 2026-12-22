@@ -173,6 +173,7 @@ def test_compile_iree_fx_reassembles_real_ptx_and_custom_boundary(
     compiled = compile_iree_fx(
         _graph_with_mutating_boundary(), output_dir=tmp_path, cuda_target="sm_80"
     )
+    assert not (compiled.artifact_dir / "module.vmfb").exists()
     assert compiled.ptx_files
     assert any(".entry" in path.read_text() for path in compiled.ptx_files)
     assert compiled.flow_ir.exists()
@@ -262,7 +263,9 @@ def test_alias_only_graph_executes_without_iree_segments(
     result = compiled.graph(source)
     torch.testing.assert_close(result, source.view(2, 2))
     assert result.untyped_storage().data_ptr() == source.untyped_storage().data_ptr()
-    assert not compiled.ptx_files and compiled.vmfb_path is None
+    assert not compiled.ptx_files and not compiled.hsaco_files
+    assert not (compiled.artifact_dir / "module.vmfb").exists()
+    assert not any(compiled.artifact_dir.glob("kernel_*"))
     assert compiled.flow_ir is None and compiled.kernel_manifest is None
 
 

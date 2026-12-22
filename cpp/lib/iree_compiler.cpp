@@ -34,16 +34,17 @@
 #include <mutex>
 #include <stdexcept>
 
-#include "iree/compiler/Dialect/VM/Target/Bytecode/BytecodeModuleTarget.h"
 #include "iree/compiler/Pipelines/Pipelines.h"
 #include "iree/compiler/embedding_api.h"
 #include "iree/compiler/mlir_interop.h"
 #include "mlir/CAPI/IR.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/Twine.h"
+#include "llvm/Support/Signals.h"
 #include "llvm/Support/raw_ostream.h"
 
 namespace kashi {
@@ -154,11 +155,6 @@ constexpr BackendConfig backendConfigs[] = {
      "--iree-hal-target-device=hip",
      StringLiteral("--iree-rocm-target="),
      {}},
-    {IreeBackend::VMVX,
-     "vmvx",
-     "--iree-hal-target-backends=vmvx",
-     std::nullopt,
-     {}},
     {IreeBackend::LLVMCPU, "llvm-cpu", "--iree-hal-target-backends=llvm-cpu",
      std::nullopt, cpuExtraFlags},
 };
@@ -177,8 +173,7 @@ const BackendConfig &getBackendConfig(const IreeCompileOptions &options,
       return config;
     }
   }
-  diagnostics.fail("configuration",
-                   "expected target cuda, rocm, vmvx or llvm-cpu");
+  diagnostics.fail("configuration", "expected target cuda, rocm or llvm-cpu");
 }
 
 /// Create a private compiler session with Torch input enabled.
@@ -201,24 +196,10 @@ Session createSession(Diagnostics &diagnostics) {
 void configureBackend(const Session &session, const BackendConfig &backend,
                       const std::optional<std::string> &architecture,
                       Diagnostics &diagnostics) {
-#ifndef KASHI_ENABLE_LLVMCPU_CODEGEN
-  if (backend.backend == IreeBackend::LLVMCPU) {
-    diagnostics.fail(
-        "configuration",
-        "this IREE SDK lacks LLVM CPU codegen; rebuild with "
-        "KASHI_USE_PUBLISHED_IREE_SDK=OFF and no KASHI_IREE_SDK_DIR");
-  }
-#endif
-  llvm::SmallVector<const char *, 4> flags = {
-      terminatedData(backend.deviceFlag)};
-  if (backend.backend != IreeBackend::VMVX) {
-    // Direct launches never run VM module initializers. Keep constant
-    // expressions in their segments unless ordinary folding removes them.
-    flags.push_back("--iree-opt-const-expr-hoisting=false");
-    // The VM can bind subranges of a shared allocation. FX instead passes
-    // each logical tensor's own pointer; keep those bindings independent.
-    flags.push_back("--iree-scheduling-optimize-bindings=false");
-  }
+  llvm::SmallVector<const char *, 5> flags = {
+      terminatedData(backend.deviceFlag),
+      "--iree-opt-const-expr-hoisting=false",
+      "--iree-scheduling-optimize-bindings=false"};
   llvm::SmallString<32> archFlag;
   if (backend.architectureFlag && architecture) {
     archFlag += *backend.architectureFlag;
@@ -391,11 +372,8 @@ checkpointPasses(Phase phase, IreeBackend backend,
     if (testPipeline == IreeTestPipeline::FailAtFlow) {
       return StringLiteral("kashi-fail-flow-probe");
     }
-    if (probes && cuda) {
-      return StringLiteral("kashi-probe-flow,kashi-collide-flow-functions");
-    }
     if (probes) {
-      return StringLiteral("kashi-probe-flow");
+      return StringLiteral("kashi-probe-flow,kashi-collide-flow-functions");
     }
     break;
   case Phase::ExecutableConfigurations:
@@ -412,11 +390,6 @@ checkpointPasses(Phase phase, IreeBackend backend,
           "kashi-probe-nvvm)))");
     }
     break;
-  case Phase::VM:
-    if (probes) {
-      return StringLiteral("kashi-probe-vm");
-    }
-    break;
   default:
     break;
   }
@@ -425,7 +398,7 @@ checkpointPasses(Phase phase, IreeBackend backend,
 
 /// Save Flow before renaming exports for GPU manifest lookup.
 std::vector<KernelIdentity> captureFlow(Invocation &invocation,
-                                        const fs::path &dir, bool native,
+                                        const fs::path &dir,
                                         Diagnostics &diagnostics) {
   auto flow = invocation.takeModule();
   // FX reassembly reads dispatch references from this snapshot. Save it before
@@ -436,16 +409,13 @@ std::vector<KernelIdentity> captureFlow(Invocation &invocation,
                   return success();
                 });
   writeModule(*flow, dir / "phases" / "module.flow.mlir", diagnostics);
-  std::vector<KernelIdentity> identities;
-  if (native) {
-    identities =
-        diagnostics.require(identifyKernels(*flow), "identify Flow exports");
-  }
+  auto identities =
+      diagnostics.require(identifyKernels(*flow), "identify Flow exports");
   invocation.putModule(std::move(flow), "verify Flow checkpoint");
   return identities;
 }
 
-/// Resolve linked exports and resume lowering.
+/// Resolve linked exports.
 void emitNativeManifest(Invocation &invocation, const fs::path &dir,
                         IreeBackend backend,
                         const std::vector<KernelIdentity> &identities,
@@ -478,35 +448,19 @@ void capturePhase(Invocation &invocation, const fs::path &path,
   invocation.putModule(std::move(module), "verify phase checkpoint");
 }
 
-/// Serialize the lowered VM module to the bytecode artifact.
-void emitVmBytecode(Invocation &invocation, const fs::path &dir,
-                    Diagnostics &diagnostics) {
-  auto module = invocation.takeModule();
-  writeArtifact(dir / "module.vmfb", diagnostics, "write VM bytecode",
-                [&](llvm::raw_ostream &out) {
-                  namespace VM = mlir::iree_compiler::IREE::VM;
-                  return VM::translateModuleToBytecode(
-                      *module, VM::TargetOptions{}, VM::BytecodeTargetOptions{},
-                      out);
-                });
-}
-
 /// Run IREE lowering and capture artifacts at the selected checkpoints.
 void lowerWithCheckpoints(Invocation &invocation, const fs::path &dir,
                           IreeBackend backend,
                           std::optional<IreeTestPipeline> testPipeline,
                           Diagnostics &diagnostics) {
   std::vector<KernelIdentity> identities;
-  // The Flow identities and the HAL manifest are one contract: their backend
-  // selection must agree or the manifest cannot resolve the original exports.
-  const bool native = backend != IreeBackend::VMVX;
   mlir::iree_compiler::enumerateIREEVMPipelinePhases(
       [&](Phase phase, llvm::StringRef name, llvm::StringRef) {
         const auto pipeline = checkpointPasses(phase, backend, testPipeline);
         const bool flowSnapshot = phase == Phase::Flow;
         const bool phaseSnapshot =
             phase == Phase::Stream || phase == Phase::ExecutableTargets;
-        const bool manifest = native && phase == Phase::HAL;
+        const bool manifest = phase == Phase::HAL;
         if (!pipeline && !flowSnapshot && !phaseSnapshot && !manifest) {
           return;
         }
@@ -517,7 +471,7 @@ void lowerWithCheckpoints(Invocation &invocation, const fs::path &dir,
           invocation.runPasses(name, *pipeline);
         }
         if (flowSnapshot) {
-          identities = captureFlow(invocation, dir, native, diagnostics);
+          identities = captureFlow(invocation, dir, diagnostics);
         }
         if (phaseSnapshot) {
           capturePhase(invocation,
@@ -528,8 +482,6 @@ void lowerWithCheckpoints(Invocation &invocation, const fs::path &dir,
           emitNativeManifest(invocation, dir, backend, identities, diagnostics);
         }
       });
-  invocation.lowerTo("end");
-  emitVmBytecode(invocation, dir, diagnostics);
 }
 
 /// Partition and lower a Torch module in one private IREE invocation.
@@ -537,6 +489,18 @@ std::optional<std::string>
 compile(const std::string &assembly, const IreeCompileOptions &options,
         std::optional<IreeTestPipeline> testPipeline) {
   static const CompilerRuntime runtime;
+  static std::mutex handlerMutex;
+  static size_t activeCompilations = 0;
+  {
+    std::lock_guard lock(handlerMutex);
+    ++activeCompilations;
+  }
+  llvm::scope_exit restoreHandlers([] {
+    std::lock_guard lock(handlerMutex);
+    if (--activeCompilations == 0) {
+      llvm::sys::unregisterHandlers();
+    }
+  });
   const fs::path dir = fs::absolute(options.artifactDir);
   Diagnostics diagnostics(dir / "iree-compile.log");
   const auto &backend = getBackendConfig(options, diagnostics);
