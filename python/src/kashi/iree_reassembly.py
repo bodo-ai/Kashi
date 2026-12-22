@@ -65,9 +65,10 @@ def _view_root(value):
 def _segment_functions(module):
     """Index native partition functions by their exported symbol name."""
     return {
-        ir.StringAttr(op.attributes["sym_name"]).value: op
+        name: op
         for op in module.body.operations
         if op.operation.name == "func.func"
+        and (name := ir.StringAttr(op.attributes["sym_name"]).value) != "main"
     }
 
 

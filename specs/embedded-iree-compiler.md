@@ -19,9 +19,9 @@ With PR #20 merged into main, `compile_iree_fx` uses the embedded compiler exclu
 ## Compilation contract
 
 1. Python imports and verifies FX, then sends one serialized Torch module to `_native.compile_iree(assembly, artifact_dir, *, target, cuda_target=None)`. Preserve locations and resources. Keep the output pytree and FX metadata in Python.
-2. Native code parses once in the IREE session context. Port #20's partitioner using SSA use lists and `IRMapping`, preserving ordered live-ins/live-outs, constant and list cloning, custom boundaries, diagnostics, and device normalization on compiled segments only. Save `partitioned.mlir` and `driver.mlir`; return the detected source device for Python's existing device reconciliation. Compile only the segment module, in the same context. Remove the Python partitioner.
+2. Native code parses once in the IREE session context. Port #20's partitioner using SSA use lists and `IRMapping`, preserving ordered live-ins/live-outs, constant and list cloning, custom boundaries, diagnostics, and device normalization on compiled segments only. Save `partitioned.mlir` with `@main` and the outlined definitions; return the detected source device for Python's existing device reconciliation. Compile only the segment module, in the same context. Remove the Python partitioner.
 3. Use a fresh session and invocation per call, release the GIL during native work, and capture diagnostics in `iree-compile.log`. Errors identify the failing stage and retain available artifacts. No subprocess, global CLI configuration, or fallback. CUDA emits PTX without `ptxas`; VMVX remains available for portable smoke tests.
-4. Python reads the driver, authoritative Flow snapshot, and kernel manifest and rebuilds FX with the original pytree. Preserve existing artifact fields and the readable PTX listing.
+4. Python reads the combined partition snapshot, authoritative Flow snapshot, and kernel manifest and rebuilds FX with the original pytree. Preserve existing artifact fields and the readable PTX listing.
 
 Forking after the embedded compiler initializes is unsupported unless the
 child immediately calls `exec`. Use the `spawn` start method for Python

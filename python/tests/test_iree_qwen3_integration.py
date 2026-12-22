@@ -5,6 +5,7 @@ import gpu_test_utils
 import pytest
 import torch
 from backend_spy import VLLM_BACKEND, VLLM_SPY
+from partition_test_utils import segment_locations
 from vllm_test_utils import (
     QWEN_MAX_TOKENS,
     QWEN_PROMPTS,
@@ -100,9 +101,9 @@ def test_iree_qwen3_matches_uncompiled_generation(
     )
     assert compiled_graphs[0].vmfb_path.is_file()
     if decompose:
-        partitioned = (compiled_graphs[0].artifact_dir / "partitioned.mlir").read_text()
-        assert "kashi.decomposed:_C.rms_norm#0" in partitioned
-        assert "kashi.decomposed:_C.silu_and_mul#0" in partitioned
+        locations = segment_locations(compiled_graphs[0].artifact_dir)
+        assert any("kashi.decomposed:_C.rms_norm#0" in loc for loc in locations)
+        assert any("kashi.decomposed:_C.silu_and_mul#0" in loc for loc in locations)
     assert {14, 2} <= set(VLLM_SPY.token_counts)
     assert_outputs_match(
         compiled,

@@ -453,13 +453,9 @@ void populateSegmentBody(Segment &segment, const ConstantOps &constants,
   func::ReturnOp::create(builder, returnLoc, mapped(segment.outputs, mapping));
 }
 
-/// Outline each nonempty segment as a definition in the segment module and a
-/// matching private declaration in the driver. Compute its ordered SSA
-/// interface once so the definition and its driver calls share the same ABI.
-LogicalResult outlineSegments(PartitionPlan &plan, Partition &result,
+LogicalResult outlineSegments(PartitionPlan &plan, ModuleOp source,
                               func::FuncOp main, func::ReturnOp ret) {
-  OpBuilder segmentBuilder = OpBuilder::atBlockEnd(result.segments->getBody());
-  OpBuilder driverBuilder = OpBuilder::atBlockEnd(result.driver->getBody());
+  OpBuilder segmentBuilder = OpBuilder::atBlockEnd(source.getBody());
   for (auto [index, segment] : llvm::enumerate(plan.segments)) {
     if (segment.ops.empty()) {
       continue;
@@ -478,52 +474,27 @@ LogicalResult outlineSegments(PartitionPlan &plan, Partition &result,
     segment.function =
         func::FuncOp::create(segmentBuilder, main.getLoc(), name, signature);
     populateSegmentBody(segment, plan.constants, neededConstants, ret.getLoc());
-    func::FuncOp::create(driverBuilder, main.getLoc(), name, signature)
-        .setPrivate();
+  }
+
+  for (Segment &segment : llvm::reverse(plan.segments)) {
+    if (segment.ops.empty()) {
+      continue;
+    }
+    Operation *first = segment.ops.front();
+    OpBuilder builder(first);
+    auto call = func::CallOp::create(builder, first->getLoc(), segment.function,
+                                     segment.inputs);
+    for (auto [output, replacement] :
+         llvm::zip_equal(segment.outputs, call.getResults())) {
+      output.replaceAllUsesWith(replacement);
+    }
+    for (Operation *op : llvm::reverse(segment.ops)) {
+      op->erase();
+    }
   }
   return success();
 }
-
-/// Insert a driver call to an outlined segment and map its results.
-void callSegment(OpBuilder &builder, Location loc, const Segment &segment,
-                 IRMapping &mapping) {
-  if (!segment.function) {
-    return;
-  }
-  auto call = func::CallOp::create(builder, loc, segment.function,
-                                   mapped(segment.inputs, mapping));
-  // The same ABI order binds return operand i to call result i and restores
-  // its source SSA identity for custom ops and later segment calls.
-  mapping.map(segment.outputs, call.getResults());
-}
-
-/// Rebuild the driver with calls replacing outlined runs.
-void buildDriver(ModuleOp driver, const PartitionPlan &plan, func::FuncOp main,
-                 func::ReturnOp ret) {
-  OpBuilder builder = OpBuilder::atBlockEnd(driver.getBody());
-  auto driverMain = func::FuncOp::create(builder, main.getLoc(), "main",
-                                         main.getFunctionType());
-  Block &entry = *driverMain.addEntryBlock();
-  builder.setInsertionPointToEnd(&entry);
-  IRMapping mapping;
-  Block &sourceBody = main.getBody().front();
-  mapping.map(sourceBody.getArguments(), entry.getArguments());
-
-  size_t index = 0;
-  for (Operation &op : sourceBody.without_terminator()) {
-    if (plan.boundaries.contains(&op)) {
-      callSegment(builder, op.getLoc(), plan.segments[index++], mapping);
-    } else if (!plan.constants.contains(&op)) {
-      continue;
-    }
-    builder.clone(op, mapping);
-  }
-  callSegment(builder, ret.getLoc(), plan.segments[index], mapping);
-  builder.clone(*ret, mapping);
-}
 } // namespace
-
-/// Split imported Torch IR into a driver and compiled segments.
 FailureOr<Partition> partitionTorchModule(
     ModuleOp source,
     const std::function<std::optional<bool>(std::string_view)> &schema) {
@@ -548,17 +519,10 @@ FailureOr<Partition> partitionTorchModule(
     return failure();
   }
 
-  Partition result{ModuleOp::create(source.getLoc()),
-                   ModuleOp::create(source.getLoc()),
-                   std::move(plan.sourceDevice)};
-  if (failed(outlineSegments(plan, result, main, ret))) {
+  if (failed(outlineSegments(plan, source, main, ret)) ||
+      failed(verify(source))) {
     return failure();
   }
-
-  buildDriver(*result.driver, plan, main, ret);
-  if (failed(verify(*result.driver))) {
-    return failure();
-  }
-  return result;
+  return Partition{source, std::move(plan.sourceDevice)};
 }
 } // namespace kashi

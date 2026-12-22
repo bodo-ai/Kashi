@@ -435,7 +435,7 @@ module {
 
 @cuda_codegen_only
 def test_compile_iree_fx_rejects_float_crossing_custom_boundary(tmp_path):
-    """An unsupported segment live-out fails before a driver is emitted."""
+    """An unsupported segment live-out fails before the snapshot is emitted."""
     from kashi.iree_backend import compile_iree_fx
 
     graph = torch.fx.Graph()
@@ -460,17 +460,21 @@ def test_compile_iree_fx_rejects_float_crossing_custom_boundary(tmp_path):
     log = (artifact_dir / "iree-compile.log").read_text()
     assert "unsupported live-out for segment_0" in log
     assert "!torch.float" in log
-    assert not (artifact_dir / "driver.mlir").exists()
+    assert not (artifact_dir / "partitioned.mlir").exists()
 
 
-DRIVER = """
+PARTITIONED = """
 module {
-  func.func private @segment_0(!torch.vtensor<[2],f32>) -> !torch.vtensor<[2],f32>
-  func.func private @segment_1(!torch.vtensor<[2],f32>) -> !torch.vtensor<[2],f32>
   func.func @main(%x: !torch.vtensor<[2],f32>) -> !torch.vtensor<[2],f32> {
     %a = func.call @segment_0(%x) : (!torch.vtensor<[2],f32>) -> !torch.vtensor<[2],f32>
     %b = func.call @segment_1(%a) : (!torch.vtensor<[2],f32>) -> !torch.vtensor<[2],f32>
     return %b : !torch.vtensor<[2],f32>
+  }
+  func.func @segment_1(%x: !torch.vtensor<[2],f32>) -> !torch.vtensor<[2],f32> {
+    return %x : !torch.vtensor<[2],f32>
+  }
+  func.func @segment_0(%x: !torch.vtensor<[2],f32>) -> !torch.vtensor<[2],f32> {
+    return %x : !torch.vtensor<[2],f32>
   }
 }
 """
@@ -479,7 +483,7 @@ module {
 def test_rebuild_splices_segment_calls_and_restores_output_structure():
     """Segment results feed later segments and retain the original output tree."""
     with ir.Context():
-        module = ir.Module.parse(DRIVER)
+        module = ir.Module.parse(PARTITIONED)
     handlers = {
         "segment_0": lambda graph, args: [
             graph.call_function(torch.ops.aten.add.Scalar, (args[0], 2))
@@ -497,9 +501,9 @@ def test_rebuild_splices_segment_calls_and_restores_output_structure():
 
 
 def test_rebuild_rejects_missing_segment_handler():
-    """An unresolved driver call must never be dropped during reconstruction."""
+    """An unresolved segment call must never be dropped during reconstruction."""
     with ir.Context():
-        module = ir.Module.parse(DRIVER)
+        module = ir.Module.parse(PARTITIONED)
     handlers = {"segment_0": lambda graph, args: [args[0]]}
     with pytest.raises(NotImplementedError, match="segment_1"):
         rebuild_fx(module, segment_handlers=handlers)
@@ -508,6 +512,7 @@ def test_rebuild_rejects_missing_segment_handler():
 def test_rebuild_rejects_wrong_segment_result_count():
     """A handler cannot silently substitute a mismatched segment signature."""
     with ir.Context():
-        module = ir.Module.parse(DRIVER)
+        module = ir.Module.parse(PARTITIONED)
+    handlers = dict.fromkeys(("segment_0", "segment_1"), lambda graph, args: [])
     with pytest.raises(NotImplementedError, match="returned 0 values for 1 results"):
-        rebuild_fx(module, segment_handlers={"segment_0": lambda graph, args: []})
+        rebuild_fx(module, segment_handlers=handlers)

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 from iree.compiler import ir
 from kashi import _native
+from partition_test_utils import read_partition
 
 TENSOR = "!torch.vtensor<[4],f32>"
 
@@ -16,7 +17,7 @@ def _parse(text):
 
 
 def _partition(source, directory, *, partition_only=False):
-    """Compile a fixture and load the native partition and driver artifacts."""
+    """Compile a fixture and load the native partition snapshot."""
     device = None
     try:
         device = _native.compile_iree(str(source), str(directory), target="vmvx")
@@ -24,28 +25,16 @@ def _partition(source, directory, *, partition_only=False):
         # These fixtures exercise Torch interfaces that the backend may not lower.
         if not partition_only or "compile through" not in str(error):
             raise
-    return SimpleNamespace(
-        module=_parse((directory / "partitioned.mlir").read_text()),
-        driver=_parse((directory / "driver.mlir").read_text()),
-        device=device,
-    )
+    module, main, segments = read_partition(directory)
+    return SimpleNamespace(module=module, main=main, segments=segments, device=device)
 
 
 def _reject_partition(source, directory, diagnostic):
-    """Require a partition-stage diagnostic without a partial driver."""
+    """Require a partition-stage diagnostic without a partial snapshot."""
     with pytest.raises(NotImplementedError, match="partition"):
         _partition(source, directory)
     assert diagnostic in (directory / "iree-compile.log").read_text()
-    assert not (directory / "driver.mlir").exists()
-
-
-def _main(module):
-    """Find the driver's main entry block, ignoring segment declarations."""
-    return next(
-        op.regions[0].blocks[0]
-        for op in module.body.operations
-        if ir.StringAttr(op.attributes["sym_name"]).value == "main"
-    )
+    assert not (directory / "partitioned.mlir").exists()
 
 
 def _ops(block):
@@ -73,17 +62,20 @@ module {
 
 
 def test_mutating_boundary_keeps_wiring_and_source_allocation_device(tmp_path):
-    """Custom mutations observe the driver-allocated buffer and compiled value."""
+    """Custom mutations observe the entry-allocated buffer and compiled value."""
     source = _parse(MUTATION)
     before = str(source)
     result = _partition(source, tmp_path)
     assert str(source) == before
-    assert result.module.operation.verify()
-    assert result.driver.operation.verify()
     assert result.device == "cuda:0"
-    assert 'torch.constant.device "cuda:0"' in str(result.driver)
-    assert "torch.operator" not in str(result.module)
-    ops = _ops(_main(result.driver))
+    (device,) = [op for op in _ops(result.main) if op.name == "torch.constant.device"]
+    assert ir.StringAttr(device.attributes["value"]).value == result.device
+    assert all(
+        op.name != "torch.operator"
+        for block in result.segments.values()
+        for op in _ops(block)
+    )
+    ops = _ops(result.main)
     calls = [op for op in ops if op.name == "func.call"]
     assert [[str(v.type) for v in call.results] for call in calls] == [
         [TENSOR],
@@ -104,10 +96,10 @@ def test_mutating_boundary_keeps_wiring_and_source_allocation_device(tmp_path):
         ("6", "f32", "false", "%preserve", "true", "folded"),
         ("3", "si32", "false", "%none", "false", "segment"),
         ("3", "si32", "false", "%preserve", "false", "segment"),
-        ("6", "f32", "true", "%none", "false", "driver"),
-        ("6", "f32", "false", "%channels_last", "false", "driver"),
-        ("3", "si32", "false", "%channels_last", "false", "driver"),
-        (None, "f32", "false", "%none", "false", "driver"),
+        ("6", "f32", "true", "%none", "false", "entry"),
+        ("6", "f32", "false", "%channels_last", "false", "entry"),
+        ("3", "si32", "false", "%channels_last", "false", "entry"),
+        (None, "f32", "false", "%none", "false", "entry"),
     ],
     ids=[
         "identity",
@@ -123,7 +115,7 @@ def test_mutating_boundary_keeps_wiring_and_source_allocation_device(tmp_path):
 def test_dtype_cast_placement(
     tmp_path, dtype, output_dtype, copy, memory_format, non_blocking, placement
 ):
-    """Distinguish removable casts, real numeric conversions, and driver work.
+    """Distinguish removable casts, real numeric conversions, and entry work.
 
     Here dtype IDs 6 and 3 mean float32 and int32. A proven same-type no-copy
     cast can disappear; a real conversion stays inside the compiled segment.
@@ -154,22 +146,52 @@ module {{
 }}
 """)
     result = _partition(source, tmp_path)
-    driver = _ops(_main(result.driver))
+    entry = _ops(result.main)
     boundaries = [
-        op.name for op in driver if op.name in {"func.call", "torch.aten.to.dtype"}
+        op.name for op in entry if op.name in {"func.call", "torch.aten.to.dtype"}
     ]
     expected = (
         ["func.call", "torch.aten.to.dtype", "func.call"]
-        if placement == "driver"
+        if placement == "entry"
         else ["func.call"]
     )
     assert boundaries == expected
-    segment_ops = [
-        op.name
-        for func in result.module.body.operations
-        for op in _ops(func.regions[0].blocks[0])
-    ]
+    segment_ops = [op.name for block in result.segments.values() for op in _ops(block)]
     assert ("torch.aten.to.dtype" in segment_ops) == (placement == "segment")
+
+
+def test_shared_constant_and_same_typed_live_results(tmp_path):
+    source = _parse(f"""
+module {{
+  func.func @main(%x: {TENSOR}) -> ({TENSOR}, {TENSOR}, {TENSOR}) {{
+    %one = torch.constant.int 1
+    %a = torch.aten.relu %x : {TENSOR} -> {TENSOR}
+    %b = torch.aten.add.Tensor %a, %x, %one : {TENSOR}, {TENSOR}, !torch.int -> {TENSOR}
+    %c = torch.operator "torch.test.inspect"(%b, %one) : ({TENSOR}, !torch.int) -> {TENSOR}
+    %d = torch.aten.add.Tensor %c, %a, %one : {TENSOR}, {TENSOR}, !torch.int -> {TENSOR}
+    return %d, %a, %d : {TENSOR}, {TENSOR}, {TENSOR}
+  }}
+}}
+""")
+    result = _partition(source, tmp_path)
+    one, first, custom, second, ret = _ops(result.main)
+    assert one.name == "torch.constant.int"
+    assert custom.name == "torch.operator"
+    assert list(first.operands) == list(result.main.arguments)
+    body = _ops(result.segments["segment_0"])
+    relu, add = [op for op in body if op.name.startswith("torch.aten.")]
+    assert relu.name == "torch.aten.relu"
+    returned = body[-1]
+    assert list(returned.operands) == [relu.results[0], add.results[0]]
+    a, b = first.results
+    assert list(custom.operands) == [b, one.results[0]]
+    assert list(second.operands) == [custom.results[0], a]
+    assert list(ret.operands) == [second.results[0], a, second.results[0]]
+    for block in result.segments.values():
+        (add,) = [op for op in _ops(block) if op.name == "torch.aten.add.Tensor"]
+        constant = add.operands[2].owner
+        assert constant.name == "torch.constant.int"
+        assert ir.IntegerAttr(constant.attributes["value"]).value == 1
 
 
 def test_split_view_mutation_retains_original_base(tmp_path):
@@ -188,7 +210,7 @@ module {
 }
 """)
     result = _partition(source, tmp_path, partition_only=True)
-    block = _main(result.driver)
+    block = result.main
     ops = _ops(block)
     split = next(op for op in ops if op.name == "torch.aten.split_with_sizes")
     unpack = next(op for op in ops if op.name == "torch.prim.ListUnpack")
@@ -210,7 +232,7 @@ module {
 }
 """)
     result = _partition(source, tmp_path, partition_only=True)
-    block = _main(result.driver)
+    block = result.main
     ops = _ops(block)
     construct = next(op for op in ops if op.name == "torch.prim.ListConstruct")
     assert list(construct.operands) == list(block.arguments)
@@ -232,8 +254,7 @@ module {
 }
 """)
     result = _partition(source, tmp_path)
-    assert result.module.operation.verify() and result.driver.operation.verify()
-    ops = [op for op in _ops(_main(result.driver)) if op.name != "func.return"]
+    ops = [op for op in _ops(result.main) if op.name != "func.return"]
     assert [op.name for op in ops] == [
         "func.call",
         "torch.operator",
@@ -269,8 +290,7 @@ module {
 }
 """)
     result = _partition(source, tmp_path, partition_only=True)
-    assert result.module.operation.verify() and result.driver.operation.verify()
-    block = _main(result.driver)
+    block = result.main
     ops = _ops(block)
     size = next(op for op in ops if op.name == "torch.aten.size.int")
     shape = next(op for op in ops if op.name == "torch.prim.ListConstruct")
@@ -284,13 +304,13 @@ module {
 
 
 @pytest.mark.parametrize("kind", ["inverse", "escaping", "wrong_extent", "unproven"])
-def test_inverse_views_across_driver_boundary(tmp_path, kind):
+def test_inverse_views_across_entry_boundary(tmp_path, kind):
     """Bypass flatten/unflatten only when it restores the original indexing.
 
     Both views must infer the same unknown first dimension from the element
     count; matching '?' types alone is not proof. Keep unproven layouts and
     returned views whose separate tensor metadata the caller can observe.
-    Removing a valid pair must not remove the intervening opaque driver call.
+    Removing a valid pair must not remove the intervening opaque entry call.
     """
     tensor = "!torch.vtensor<[?,2,4],f32>"
     flat = "!torch.vtensor<[?,8],f32>"
@@ -317,7 +337,7 @@ module {{
 }}
 """)
     result = _partition(source, tmp_path, partition_only=True)
-    ops = _ops(_main(result.driver))
+    ops = _ops(result.main)
     first, second = [op for op in ops if op.name == "func.call"]
     if kind == "inverse":
         assert second.operands[0] == first.results[0]
@@ -327,12 +347,12 @@ module {{
             assert ops[-1].operands[0].owner.name == "torch.aten.view"
 
 
-def test_dense_view_with_runtime_shape_stays_in_driver(tmp_path):
+def test_dense_view_with_runtime_shape_stays_in_entry(tmp_path):
     """Contiguous storage does not make an arbitrary runtime shape compilable.
 
     The layout marker says how data occupies memory, not which dimensions a
     caller will request. This lowering needs constant shape parameters, so the
-    driver must retain a view whose shape list is a function argument.
+    entry must retain a view whose shape list is a function argument.
     """
     source = _parse("""
 module {
@@ -345,15 +365,15 @@ module {
 }
 """)
     result = _partition(source, tmp_path)
-    first, view, second, returned = _ops(_main(result.driver))
+    first, view, second, returned = _ops(result.main)
     assert view.name == "torch.aten.view"
     assert view.operands[0] == first.results[0]
     assert second.operands[0] == view.results[0]
     assert returned.operands[0] == second.results[0]
 
 
-def test_unsupported_crossing_is_reported_without_invalid_driver(tmp_path):
-    """An unsupported float live-out cannot silently disappear from the driver."""
+def test_unsupported_crossing_is_reported_without_invalid_entry(tmp_path):
+    """An unsupported float live-out cannot silently disappear from the entry."""
     source = _parse("""
 module {
   func.func @main(%x: !torch.vtensor<[],f32>) -> !torch.vtensor<[],f32> {
@@ -386,8 +406,7 @@ module {
 }
 """)
     result = _partition(source, tmp_path)
-    assert result.module.operation.verify() and result.driver.operation.verify()
-    custom, call, ret = _ops(_main(result.driver))
+    custom, call, ret = _ops(result.main)
     assert custom.name == "torch.operator" and call.name == "func.call"
     assert call.operands[0] == custom.results[0]
     assert ret.operands[0] == call.results[0]
@@ -430,8 +449,8 @@ def test_cpu_device_is_reported_without_rewriting(tmp_path):
     """The returned device describes CPU graphs too, not just CUDA graphs."""
     result = _partition(_parse(MUTATION.replace("cuda:0", "cpu")), tmp_path)
     assert result.device == "cpu"
-    assert result.module.operation.verify() and result.driver.operation.verify()
-    assert 'torch.constant.device "cpu"' in str(result.driver)
+    (device,) = [op for op in _ops(result.main) if op.name == "torch.constant.device"]
+    assert ir.StringAttr(device.attributes["value"]).value == result.device
 
 
 def test_multiple_source_devices_are_rejected(tmp_path):
@@ -457,8 +476,7 @@ module {
 }
 """)
     result = _partition(source, tmp_path, partition_only=True)
-    assert result.module.operation.verify() and result.driver.operation.verify()
-    block = _main(result.driver)
+    block = result.main
     custom, view, returned = _ops(block)
     assert custom.name == "torch.operator" and view.name == "torch.aten.view"
     assert custom.operands[0] == block.arguments[1]

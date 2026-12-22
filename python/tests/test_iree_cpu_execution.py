@@ -4,6 +4,8 @@ import gc
 
 import pytest
 import torch
+from iree.compiler import ir
+from partition_test_utils import main_op_names
 
 _LIB = torch.library.Library("kashi_iree_cpu_execution", "FRAGMENT")
 _LIB.define("write(Tensor(a!) out, Tensor value) -> ()")
@@ -24,7 +26,7 @@ def _fake_write(out, value):
 
 @pytest.mark.parametrize("mode", [None, "native"], ids=["default", "native"])
 def test_cpu_dynamic_graph_executes_compiled_segments(tmp_path, monkeypatch, mode):
-    """Dynamic CPU tensors must execute IREE code rather than the FX driver alone."""
+    """Dynamic CPU tensors must execute IREE code rather than the FX entry alone."""
     from kashi.iree_backend import compile_iree_fx
 
     if mode is None:
@@ -120,20 +122,21 @@ def test_cpu_dense_internal_views_fuse_across_shape_changes(tmp_path):
         torch._dynamo.mark_dynamic(rows, 1)
         torch.testing.assert_close(compiled(x, rows), model(x, rows))
     [compilation] = compilations
-    driver = (compilation.artifact_dir / "driver.mlir").read_text()
-    assert driver.count("call @segment_") == 1
+    names = main_op_names(compilation.artifact_dir)
+    assert names.count("func.call") == 1
     assert not any(
-        f"torch.aten.{op}" in driver
+        name.startswith(f"torch.aten.{op}")
         for op in ("view", "reshape", "select", "unsqueeze")
+        for name in names
     )
 
 
 @pytest.mark.parametrize("returns_view", [False, True], ids=["internal", "escaping"])
-def test_cpu_view_keeps_alias_across_driver_write(tmp_path, returns_view):
+def test_cpu_view_keeps_alias_across_entry_write(tmp_path, returns_view):
     """A view must observe a later write through another handle to its storage.
 
     Moving the view into a compiled segment that returns an independent copy
-    would make it miss the driver's write to base. The escaping case also
+    would make it miss the entry's write to base. The escaping case also
     returns both handles and checks that the caller can still observe sharing.
     """
     from kashi.iree_backend import compile_iree_fx
@@ -159,7 +162,7 @@ def test_cpu_view_keeps_alias_across_driver_write(tmp_path, returns_view):
     torch.testing.assert_close(actual, expected)
 
 
-def test_cpu_strided_select_stays_in_driver(tmp_path):
+def test_cpu_strided_select_stays_in_entry(tmp_path):
     """Selecting a matrix column leaves gaps; it is not a contiguous row.
 
     The [4,6] input has strides [6,1], so this result advances six elements
@@ -183,8 +186,8 @@ def test_cpu_strided_select_stays_in_driver(tmp_path):
         torch.compile(model, backend=backend, fullgraph=True)(x), model(x)
     )
     [compilation] = compilations
-    driver = (compilation.artifact_dir / "driver.mlir").read_text()
-    assert "torch.aten.select.int" in driver
+    names = main_op_names(compilation.artifact_dir)
+    assert "torch.aten.select.int" in names
 
 
 @pytest.mark.parametrize("strided", [False, True], ids=["dense", "strided"])
@@ -193,7 +196,7 @@ def test_cpu_dtype_changes_preserve_rounding(tmp_path, strided):
 
     Converting back to float32 does not recover discarded bits, so replacing
     the pair with the input would change the later addition. Slicing every
-    other column also checks the driver path for noncontiguous source data.
+    other column also checks the entry path for noncontiguous source data.
     """
     from kashi.iree_backend import compile_iree_fx
 
@@ -342,7 +345,9 @@ def test_cpu_fused_residual_rms_norm_is_one_dispatch(tmp_path):
         assert torch.equal(resid, expected_resid)
         torch.testing.assert_close(normed, expected_normed)
     dynamic_batch = compilations[0].artifact_dir
-    driver = (dynamic_batch / "driver.mlir").read_text()
-    assert driver.count("call @segment_") == 1
-    flow = (dynamic_batch / "flow.mlir").read_text()
-    assert flow.count("flow.executable private") == 1
+    names = main_op_names(dynamic_batch)
+    assert names.count("func.call") == 1
+    flow = ir.Module.parse((dynamic_batch / "flow.mlir").read_text(), ir.Context())
+    assert (
+        sum(op.operation.name == "flow.executable" for op in flow.body.operations) == 1
+    )

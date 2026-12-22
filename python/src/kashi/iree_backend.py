@@ -37,8 +37,6 @@ def _rocm_linker_path(enabled):
     try:
         directory = str(Path(find_tool("iree-lld")).parent)
     except ValueError:
-        # A driver-only graph needs no linker; IREE diagnoses a missing linker
-        # itself if it actually has a GPU executable to serialize.
         yield
         return
     with _ROCM_LINKER_LOCK:
@@ -67,7 +65,7 @@ class IreeCompilation:
 
     ``graph`` preserves the original graph's inputs and output pytree.
     ``execution_mode`` identifies the direct CPU, CUDA, or HIP kernel launcher.
-    ``artifact_dir`` contains partitioned and driver MLIR and, when there are
+    ``artifact_dir`` contains ``partitioned.mlir`` and, when there are
     compiled segments, the VMFB module, compiler log, phase dumps and raw
     kernel files. ``flow_ir`` and ``vmfb_path`` are None when no segments
     require compilation. ``kernels_ptx`` is None when no PTX was emitted.
@@ -272,7 +270,6 @@ def compile_iree_fx(
     try:
         device_hint = _source_device(gm, _imported_device(imported.module))
     except (ValueError, NotImplementedError) as error:
-        # A driver-only graph need not have a unique device.
         target_error = error
     # Explicit targets take precedence so CPU-backed graphs can cross-compile.
     if cuda_target is not None:
@@ -328,10 +325,9 @@ def compile_iree_fx(
     partitioned = ir.Module.parse(
         (artifact_dir / "partitioned.mlir").read_text(), ir.Context()
     )
-    driver = ir.Module.parse((artifact_dir / "driver.mlir").read_text(), ir.Context())
     functions = _segment_functions(partitioned)
     if not functions:
-        graph = rebuild_fx(driver, imported.out_spec, segment_handlers={})
+        graph = rebuild_fx(partitioned, imported.out_spec, segment_handlers={})
         return IreeCompilation(
             graph, artifact_dir, None, (), None, None, native_mode, None
         )
@@ -367,7 +363,7 @@ def compile_iree_fx(
         flow_ir.read_text(), device=device, kernel_factory=kernel_factory
     )
     handlers = _preserve_segment_results(handlers, functions)
-    graph = rebuild_fx(driver, imported.out_spec, segment_handlers=handlers)
+    graph = rebuild_fx(partitioned, imported.out_spec, segment_handlers=handlers)
     _annotate_kernel_metadata(
         graph,
         artifact_dir,

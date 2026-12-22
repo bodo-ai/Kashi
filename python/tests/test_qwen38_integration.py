@@ -246,6 +246,8 @@ def _assert_silu_decomposition(compilation, *, decompose):
         for function in partitioned.body.operations:
             if function.operation.name != "func.func":
                 continue
+            if ir.StringAttr(function.attributes["sym_name"]).value == "main":
+                continue
             for block in function.regions[0].blocks:
                 operations = list(block.operations)
                 live = set(operations[-1].operation.operands)

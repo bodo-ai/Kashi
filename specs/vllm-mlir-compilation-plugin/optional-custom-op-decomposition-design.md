@@ -149,11 +149,8 @@ location. When that key is present it returns
 `Location.name("kashi.decomposed:<op>#<n>", childLoc=<original loc or unknown>)`,
 so the stack-trace location is kept inside the tag.
 
-`partitioned.mlir` is the file `iree-compile` reads. When the flag is on,
-`compile_iree_fx` writes it, and `driver.mlir`, with
-`get_asm(enable_debug_info=True)`; otherwise the tags would be stripped before
-IREE sees them. With the flag off, both files are still written with plain
-`str()`.
+`partitioned.mlir` records `@main` and the outlined segment definitions with
+source locations. The embedded compiler lowers only the segment definitions.
 
 Any constants FxImporter makes for a tagged node may or may not get that
 node's location. That's fine; only real compute ops need to carry the tag.

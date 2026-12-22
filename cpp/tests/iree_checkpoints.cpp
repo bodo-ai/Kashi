@@ -236,8 +236,19 @@ TEST_CASE("VMVX checkpoints produce a Flow snapshot without CUDA artifacts") {
   kashi::compileIreeForTesting(fixture,
                                {artifacts.directory, IreeBackend::VMVX, {}},
                                kashi::IreeTestPipeline::Checkpoints);
-  REQUIRE(artifacts.read("flow.mlir").find("flow.dispatch") !=
-          std::string::npos);
+  REQUIRE_FALSE(fs::exists(artifacts.directory / "driver.mlir"));
+  const auto snapshot = artifacts.read("partitioned.mlir");
+  const auto main = snapshot.find("func.func @main(");
+  REQUIRE(main != std::string::npos);
+  CHECK(snapshot.find("func.func @main(", main + 1) == std::string::npos);
+  const auto segment = snapshot.find("func.func @segment_0(");
+  REQUIRE(segment != std::string::npos);
+  CHECK(snapshot.find("call @segment_0(", main) < segment);
+  CHECK(snapshot.find("func.func private") == std::string::npos);
+  const auto flow = artifacts.read("flow.mlir");
+  REQUIRE(flow.find("flow.dispatch") != std::string::npos);
+  CHECK(flow.find("@segment_0") != std::string::npos);
+  CHECK(flow.find("@main") == std::string::npos);
   REQUIRE(!fs::exists(artifacts.directory / "kernel_manifest.json"));
   REQUIRE(!artifacts.read("module.vmfb").empty());
   REQUIRE(artifacts.read("phases/module.flow.mlir").find("flow.dispatch") !=
@@ -359,8 +370,12 @@ TEST_CASE("Empty CUDA partitions skip target discovery and lowering") {
       kashi::compileIree("module { func.func @main() { return } }",
                          {artifacts.directory, IreeBackend::CUDA, target});
   REQUIRE_FALSE(device);
-  REQUIRE(fs::exists(artifacts.directory / "partitioned.mlir"));
-  REQUIRE(fs::exists(artifacts.directory / "driver.mlir"));
+  const auto snapshot = artifacts.read("partitioned.mlir");
+  const auto main = snapshot.find("func.func @main(");
+  REQUIRE(main != std::string::npos);
+  CHECK(snapshot.find("func.func") == main);
+  CHECK(snapshot.find("func.func", main + 1) == std::string::npos);
+  REQUIRE_FALSE(fs::exists(artifacts.directory / "driver.mlir"));
   REQUIRE_FALSE(fs::exists(artifacts.directory / "module.vmfb"));
   REQUIRE_FALSE(fs::exists(artifacts.directory / "flow.mlir"));
 }
@@ -371,7 +386,7 @@ TEST_CASE("Nonempty CUDA partitions require a target after partitioning") {
       kashi::compileIree(fixture, {artifacts.directory, IreeBackend::CUDA, {}}),
       Catch::Matchers::ContainsSubstring("configuration failed"));
   REQUIRE(fs::exists(artifacts.directory / "partitioned.mlir"));
-  REQUIRE(fs::exists(artifacts.directory / "driver.mlir"));
+  REQUIRE_FALSE(fs::exists(artifacts.directory / "driver.mlir"));
   REQUIRE_FALSE(fs::exists(artifacts.directory / "module.vmfb"));
 }
 
@@ -382,10 +397,6 @@ TEST_CASE("Only proven dtype conversions stay in an IREE segment",
     std::string_view format;
     bool compiled;
   };
-  // The result is si32: dtype ID 3 agrees, while ID 4 requests int64. Format 1
-  // preserves layout; format 2 requests channels-last layout, so it must stay
-  // in the driver. The large/negative IDs would both become 3 if narrowed to
-  // eight bits; reject them before any enum conversion can disguise the ID.
   for (const auto &test :
        {Case{"3", "1", true}, Case{"3", "2", false}, Case{"4", "1", false},
         Case{"259", "1", false}, Case{"-253", "1", false}}) {
@@ -408,12 +419,14 @@ module {
 }
 )mlir";
     kashi::compileIree(source, {artifacts.directory, IreeBackend::VMVX, {}});
-    const auto driver = artifacts.read("driver.mlir");
     const auto partitioned = artifacts.read("partitioned.mlir");
-    CHECK((driver.find("torch.aten.to.dtype") != std::string::npos) ==
-          !test.compiled);
-    CHECK((partitioned.find("torch.aten.to.dtype") != std::string::npos) ==
-          test.compiled);
+    const auto segment = partitioned.find("func.func @segment_");
+    REQUIRE(segment != std::string::npos);
+    const auto cast = partitioned.find("torch.aten.to.dtype");
+    REQUIRE(cast != std::string::npos);
+    CHECK((cast > segment) == test.compiled);
+    CHECK(partitioned.find("torch.aten.to.dtype", cast + 1) ==
+          std::string::npos);
   }
 }
 
@@ -424,7 +437,8 @@ TEST_CASE("ROCm partitions defer target configuration until code is needed") {
   SECTION("with an architecture") { options.rocmTarget = "gfx942"; }
   REQUIRE_FALSE(
       kashi::compileIree("module { func.func @main() { return } }", options));
-  REQUIRE(fs::exists(empty.directory / "driver.mlir"));
+  REQUIRE(fs::exists(empty.directory / "partitioned.mlir"));
+  REQUIRE_FALSE(fs::exists(empty.directory / "driver.mlir"));
   REQUIRE_FALSE(fs::exists(empty.directory / "module.vmfb"));
 
   Artifacts nonempty;
@@ -469,11 +483,11 @@ TEST_CASE(
         kashi::compileIree(fixture, {dir, IreeBackend::VMVX, {}}),
         Catch::Matchers::ContainsSubstring("cannot open IREE diagnostic log"));
   }
-  SECTION("the driver cannot be opened") {
-    fs::create_directory(dir / "driver.mlir");
+  SECTION("the partition snapshot cannot be opened") {
+    fs::create_directory(dir / "partitioned.mlir");
     REQUIRE_THROWS_WITH(
         kashi::compileIree(fixture, {dir, IreeBackend::VMVX, {}}),
-        Catch::Matchers::ContainsSubstring("write driver.mlir failed"));
+        Catch::Matchers::ContainsSubstring("write partitioned.mlir failed"));
   }
   SECTION("the VM bytecode cannot be opened") {
     fs::create_directory(dir / "module.vmfb");
@@ -633,8 +647,6 @@ TEST_CASE("LLVM CPU checkpoints materialize a linked manifest") {
 }
 
 TEST_CASE("LLVM CPU compiles a graph with runtime tensor concatenation") {
-  // Tensor lists are built in the driver. The activation must compile without
-  // passing the list itself to torch-mlir's cat lowering.
   constexpr auto source = R"mlir(
 module {
   func.func @main(%x: !torch.vtensor<[4],f32>, %y: !torch.vtensor<[4],f32>) -> !torch.vtensor<[8],f32> {
@@ -816,7 +828,7 @@ TEST_CASE("Compiler artifact write errors are recoverable") {
       kashi::compileIree(fixture, {broken.directory, IreeBackend::VMVX, {}}),
       Catch::Matchers::ContainsSubstring(stage));
   REQUIRE(broken.read("iree-compile.log").find(stage) != std::string::npos);
-  REQUIRE(fs::exists(broken.directory / "driver.mlir"));
+  REQUIRE(fs::exists(broken.directory / "partitioned.mlir"));
   Artifacts healthy;
   kashi::compileIree(fixture, {healthy.directory, IreeBackend::VMVX, {}});
   REQUIRE(healthy.read("flow.mlir").find("flow.dispatch") != std::string::npos);

@@ -25,6 +25,36 @@ def _parse(body: str) -> ir.Module:
         return ir.Module.parse(body)
 
 
+def test_rebuild_without_segments_preserves_input():
+    x = torch.randn(2, 3)
+    assert rebuild_fx(_parse(IDENTITY), segment_handlers={})(x) is x
+
+
+@pytest.mark.parametrize(
+    "body, match",
+    [
+        ("func.func @segment_0() { return }", "exactly one"),
+        ("func.func private @main()", "expected 1 block"),
+        ("func.func @main() { cf.br ^end ^end: return }", "expected 1 block"),
+        ("func.func @main() { return } func.func @other() { return }", "@other"),
+        ("func.func @main() { return } func.func private @segment_0()", "definition"),
+        ("func.func @main() { return } module @other {}", "exactly one"),
+    ],
+)
+def test_rebuild_rejects_malformed_partition(body, match):
+    module = _parse(f"module {{ {body} }}")
+    with pytest.raises(NotImplementedError, match=match):
+        rebuild_fx(module, segment_handlers={"segment_0": lambda graph, args: args})
+
+
+def test_standalone_rejects_outlined_definitions():
+    module = _parse(
+        "module { func.func @main() { return } func.func @segment_0() { return } }"
+    )
+    with pytest.raises(NotImplementedError, match="exactly one"):
+        rebuild_fx(module)
+
+
 def _call_nodes(gm):
     return [n for n in gm.graph.nodes if n.op == "call_function"]
 

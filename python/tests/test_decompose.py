@@ -10,6 +10,7 @@ import vllm.model_executor.layers.rotary_embedding.mrope  # noqa: F401
 from gpu_test_utils import cuda_codegen_only, cuda_gpu_required
 from kashi.decompose import DECOMPOSED_FROM_KEY, decompose_custom_ops
 from kashi.importer import _normalize, import_fx
+from partition_test_utils import segment_locations
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.proxy_tensor import make_fx
 
@@ -392,8 +393,8 @@ def test_partitioned_artifact_keeps_tags(tmp_path):
         gm, output_dir=tmp_path, cuda_target="sm_80", decompose_custom_ops=True
     )
 
-    partitioned = (result.artifact_dir / "partitioned.mlir").read_text()
-    assert "kashi.decomposed:_C.rms_norm#0" in partitioned
+    locations = segment_locations(result.artifact_dir)
+    assert any("kashi.decomposed:_C.rms_norm#0" in loc for loc in locations)
 
 
 def _mrope(positions, q, k, cache):
