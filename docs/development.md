@@ -150,9 +150,9 @@ ROCm is selected automatically when `/dev/kfd` exists, or set
 `KASHI_ENABLE_ROCM=1` when building without an AMD device. An SDK built with
 ROCm codegen can also compile ROCm graphs.
 Direct launches use `kernel_manifest.json` and the linked kernel images. Dynamic
-workgroup counts also require the generated host library (`grid.so` on Linux,
-`grid.dylib` on macOS). Recompile old artifacts before loading them. On macOS,
-compiling dynamic grids requires an Apple SDK discoverable by `xcrun`.
+workgroup counts also require the generated host object (`grid.o`). Recompile
+old artifacts before loading them. LLVM ORC loads this native code in memory;
+grid compilation and loading require no external linker or SDK discovery.
 ROCm compilation invokes IREE's packaged `iree-lld` executable. Kashi temporarily
 prepends its directory to the process-wide `PATH` while compiling, then restores
 the previous value; other threads launching processes can observe that change.
@@ -390,6 +390,8 @@ Linux x86-64 and on arm64-only macOS 26 or newer builds that do not target an
 older macOS. Other configurations, including builds that request both CUDA
 and ROCm, default to building IREE from source. CI explicitly selects the
 published SDKs.
+SDKs must include LLVM OrcJIT and JITLink. When the published archive lacks
+these libraries, CMake builds pinned IREE from source instead.
 
 Set `KASHI_USE_PUBLISHED_IREE_SDK` to `ON` or `OFF` in the environment to
 override the default for a fresh build, or pass the option with `-D` to change

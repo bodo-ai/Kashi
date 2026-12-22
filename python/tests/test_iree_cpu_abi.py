@@ -126,15 +126,12 @@ def test_cpu_kernel_rejects_inconsistent_dispatch_metadata(
         kernel(torch.zeros(4), **(metadata | overrides))
 
 
-@pytest.mark.parametrize("missing", ["library", "entry"])
-def test_dynamic_grid_load_failure_identifies_export(
-    cpu_relu_artifacts, tmp_path, missing
-):
+def test_missing_grid_object_identifies_export(cpu_relu_artifacts, tmp_path):
     directory, executable, export, record = cpu_relu_artifacts
     image = record["file"]
     (tmp_path / image).symlink_to(directory / image)
     grid = {
-        "file": "missing.so" if missing == "library" else image,
+        "file": "grid.o",
         "entry": "absent_grid_entry",
         "workload_count": 1,
     }

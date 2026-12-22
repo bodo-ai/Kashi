@@ -1,3 +1,4 @@
+#include "kashi/grid_object.h"
 #include "kashi/iree_compiler.h"
 
 #include <nanobind/nanobind.h>
@@ -56,6 +57,11 @@ std::optional<bool> schemaBoundary(std::string_view name) {
 /// Define the private Python interface to the embedded IREE compiler.
 NB_MODULE(_native, m) {
   namespace nb = nanobind;
+  nb::class_<kashi::GridObject>(m, "_GridObject")
+      .def(nb::init<const std::filesystem::path &>())
+      .def("lookup", [](const kashi::GridObject &object, const std::string &entry) {
+        return reinterpret_cast<uintptr_t>(object.lookup(entry));
+      });
   const nb::exception<kashi::UnsupportedPartition> unsupportedPartition(
       m, "_UnsupportedPartition", PyExc_NotImplementedError);
   m.def(

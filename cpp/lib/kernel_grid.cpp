@@ -6,6 +6,7 @@
 #include <memory>
 #include <string>
 
+#include "kashi/grid_object.h"
 #include "kashi/kernel_manifest.h"
 #include "mlir/Conversion/AffineToStandard/AffineToStandard.h"
 #include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
@@ -30,7 +31,6 @@
 #include "llvm/IR/Module.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Support/FileSystem.h"
-#include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/ToolOutputFile.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/TargetParser/Host.h"
@@ -165,9 +165,7 @@ LogicalResult emitObject(ModuleOp host, const fs::path &directory) {
   if (!ir) {
     return host.emitError("cannot translate host grid module to LLVM IR");
   }
-  static const bool unavailable = llvm::InitializeNativeTarget() ||
-                                  llvm::InitializeNativeTargetAsmPrinter();
-  if (unavailable) {
+  if (!initializeGridTarget()) {
     return host.emitError("native LLVM code generation unavailable for grid");
   }
   llvm::Triple triple(llvm::sys::getProcessTriple());

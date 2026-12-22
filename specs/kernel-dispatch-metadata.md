@@ -6,7 +6,7 @@ Status: proposed for review. Scope: direct IREE CPU, CUDA and HIP dispatch.
 
 The embedded compiler produces one complete launch description per export in `kernel_manifest.json`. Shared code reads typed Flow, Stream and HAL operations at the existing checkpoints. Each backend checks its own calling convention and resolves the linked image and entry. Python binds the description to a launcher once, then supplies tensors, scalars and workload values at each call.
 
-**Compile grid calculations rather than interpreting them.** Store constant workgroup counts directly in the manifest. Compile all dynamic count regions ahead of time into one host library per compilation, independent of the kernel backend. Neither the manifest nor Python needs an instruction set for MLIR arithmetic.
+**Compile grid calculations rather than interpreting them.** Store constant workgroup counts directly in the manifest. Compile all dynamic count regions ahead of time into one host object per compilation, independent of the kernel backend. Neither the manifest nor Python needs an instruction set for MLIR arithmetic.
 
 **No regex parsing anywhere in dispatch metadata extraction.** Do not replace regexes with line splitting, balanced-delimiter scanners or matching against printed types, attributes or SSA names. Use MLIR operations, types, attributes, symbol tables and use-def chains. Use format readers for executable images. Treat PTX as an opaque image, not a source of dispatch metadata.
 
@@ -16,12 +16,12 @@ This replaces the earlier binding-only proposal. Moving alignments into the mani
 
 | Owner | Produces or consumes | Does not own |
 | --- | --- | --- |
-| Shared native extraction | Original and stable identities, logical signature, physical layout, offset slots, launch geometry, host grid library, final manifest | Kernel image formats, driver calls |
+| Shared native extraction | Original and stable identities, logical signature, physical layout, offset slots, launch geometry, host grid object, final manifest | Kernel image formats, driver calls |
 | Native backend | Target ABI checks, stronger alignment requirements, linked file and entry | Flow argument mapping, offset analysis, grid evaluation, JSON layout |
 | Shared Python dispatch | Validated export record, tensor checks, result allocation, scalar packing, host grid calls and result checks | Compiler IR, image inspection, driver symbol lookup |
 | Python backend | Loaded code and launch state, runtime compatibility checks, execution | Discovering or returning dispatch metadata |
 
-Keep [FX reassembly](../python/src/kashi/iree_reassembly.py) responsible for **call-site** data: actual arguments, workload, dynamic argument dimensions, result shapes and dtypes, and tied operands. Two calls to the same export share its description, not their runtime values or outputs. `flow.mlir` remains the authoritative input to the existing MLIR-based FX reconstruction. Direct kernel construction needs the manifest, kernel image and, for dynamic grids only, the host grid library. It never reads `flow.mlir` or `phases/`.
+Keep [FX reassembly](../python/src/kashi/iree_reassembly.py) responsible for **call-site** data: actual arguments, workload, dynamic argument dimensions, result shapes and dtypes, and tied operands. Two calls to the same export share its description, not their runtime values or outputs. `flow.mlir` remains the authoritative input to the existing MLIR-based FX reconstruction. Direct kernel construction needs the manifest, kernel image and, for dynamic grids only, the host grid object. It never reads `flow.mlir` or `phases/`.
 
 ## One compiler traversal per checkpoint
 
@@ -58,7 +58,7 @@ Keep the nested `manifest[executable][export]` lookup and `stable`, `file`, `ent
   "workgroup_size": [64, 1, 1],
   "local_memory_bytes": 0,
   "grid": {
-    "file": "grid.so",
+    "file": "grid.o",
     "entry": "kashi_grid_0",
     "workload_count": 1
   }
@@ -76,10 +76,10 @@ Keep the nested `manifest[executable][export]` lookup and `stable`, `file`, `ent
 
 At ExecutableTargets, use the HAL export's `getWorkgroupCountBody()` and inspect the typed block arguments and `hal.return`. Require a leading `!hal.device`, followed by index workloads, and exactly three index results. Reject a missing region, a used device argument, external captures or side effects. Never substitute a dummy device or guess a grid.
 
-- **Static:** If MLIR proves all three results constant, validate and store them directly. Do not emit a function for that export. If all grids are static, skip host code generation, linking and library loading entirely.
+- **Static:** If MLIR proves all three results constant, validate and store them directly. Do not emit a function for that export. If all grids are static, skip host code generation, linking and object loading entirely.
 - **Dynamic:** Clone the calculation into a `func.func` in a separate host module using SSA mapping. Omit the unused device argument, preserve workload order and replace `hal.return` with `func.return`. Derive a unique C entry name from the stable export identity, not the linked kernel symbol. `workload_count` is the number of index arguments, excluding the device.
 
-Lower the host module through MLIR's affine and arithmetic conversions to LLVM IR. Emit one position-independent object for the **host** architecture and link it with the bundled LLD into `grid.so` on Linux or `grid.dylib` on macOS. Resume the original IREE invocation with its HAL regions unchanged. Fail compilation before manifest publication if lowering or linking fails; never fall back to interpreting the region.
+Lower the host module through MLIR's affine and arithmetic conversions to LLVM IR. Emit one position-independent relocatable object, `grid.o`, for the **host** architecture. Resume the original IREE invocation with its HAL regions unchanged. Fail compilation before manifest publication if lowering or emission fails; never fall back to interpreting the region.
 
 ### Host ABI and safety
 
@@ -91,11 +91,11 @@ void kashi_grid_0(const int64_t *workload, int64_t *xyz);
 
 Use 64-bit host indices. The wrapper reads exactly `workload_count` inputs and writes three results. Trust IREE to emit well-defined arithmetic for valid workloads. Clone side-effect-free, regionless operations without rewriting arithmetic or stripping flags. Let MLIR lower the calculation or report a compilation failure. Grid bounds checks validate results, not intermediate arithmetic; invalid inputs such as zero divisors can trap before the wrapper returns.
 
-Shared Python dispatch loads the host library once per compilation, resolves each requested entry once and keeps the handle alive with its callables. At each call, check workload arity and signed 64-bit representability before marshalling inputs. Use call-local storage for results. For both grid forms, reject any dimension outside `[0, UINT32_MAX]` before narrowing, then skip launch if any dimension is zero. CPU's narrower limits remain CPU checks. Missing libraries, unresolved symbols and invalid grids must identify the original export.
+Shared Python dispatch loads the host object once per compilation, resolves each requested entry once and keeps the handle alive with its callables. At each call, check workload arity and signed 64-bit representability before marshalling inputs. Use call-local storage for results. For both grid forms, reject any dimension outside `[0, UINT32_MAX]` before narrowing, then skip launch if any dimension is zero. CPU's narrower limits remain CPU checks. Missing objects, unresolved symbols and invalid grids must identify the original export.
 
-### Host linking requirements
+### Host loading requirements
 
-The pinned macOS ARM64 CPU SDK prototype lowered real HAL count regions and resumed IREE compilation. macOS required linking against `libSystem` using the Apple SDK; a library without that dependency failed to load. Resolve the SDK at compilation time and diagnose missing linker inputs. Loading an existing artifact must not invoke a compiler or linker. Verify host lowering and linking separately for each published SDK variant, including Linux CUDA and ROCm builds: generating GPU code alone does not establish host codegen support.
+Use LLVM ORC and JITLink to relocate the object into executable memory without recompiling IR, discovering an SDK or invoking external tools. Each manifest owns an independent ORC instance. Resolve grid entries only in its main JITDylib; compiler-generated runtime references can resolve against process symbols. Verify host lowering and loading for every published SDK variant, including Linux CUDA and ROCm builds.
 
 ## Backend boundaries
 
@@ -113,7 +113,7 @@ At ExecutableTargets, resolve each CUDA or HIP export to a defined LLVM function
 
 ## Python cutover
 
- Read the manifest once in `compile_iree_fx`. Reuse it for FX annotations and kernel construction. Decode each requested export once into a named, immutable description instead of passing positional metadata tuples. Preserve the standalone `create_*_kernel(..., artifact_dir=...)` entry points using the same decoder. Validate required fields, integer ranges, layout consistency and either three static counts or a host library, entry and nonnegative workload count before loading code. Reject old or incomplete records with the qualified export, field and a request to recompile. There is no legacy parser fallback.
+ Read the manifest once in `compile_iree_fx`. Reuse it for FX annotations and kernel construction. Decode each requested export once into a named, immutable description instead of passing positional metadata tuples. Preserve the standalone `create_*_kernel(..., artifact_dir=...)` entry points using the same decoder. Validate required fields, integer ranges, layout consistency and either three static counts or a host object, entry and nonnegative workload count before loading code. Reject old or incomplete records with the qualified export, field and a request to recompile. There is no legacy parser fallback.
 
 Pass loaders only the image path, entry and any required runtime compatibility facts. They return code or loaded state, never alignments. Keep the existing FX callable signature and public compilation APIs. Shared dispatch validates actual shapes, dtypes, devices, contiguity and alignment, reuses tied inputs, allocates aligned untied outputs, packs words and evaluates the grid. Errors identify the backend and original export, not a generic GPU label on CPU.
 
@@ -123,7 +123,7 @@ Delete the textual MLIR helpers, regex-based tensor and scalar checks, affine pa
 
 1. Compile aliased and colliding Flow symbols, renamed linked entries and multiple exports sharing one image with different layouts. Check each original key. Reject missing or ambiguous entries and mismatched backend counts before publishing a manifest.
 2. Exercise interleaved bindings and constants, no bindings, no constants, multiword scalars, mixed alignments and multi-result assumptions. Reject malformed alignments, fixed nonzero offsets and offset words also used in computation. Verify aligned output allocation, tied identity and rejection of misaligned inputs before launch.
-3. Construct direct kernels without Flow or phase dumps. Verify static-only compilations emit no host library and mixed compilations share exactly one across dynamic exports. Invoke real generated grid functions with different workloads, including zero and tile boundaries. Compare kernel results with PyTorch. Verify the original IREE invocation still completes.
+3. Construct direct kernels without Flow or phase dumps. Verify static-only compilations emit no host object and mixed compilations share exactly one across dynamic exports. Invoke real generated grid functions with different workloads, including zero and tile boundaries. Compare kernel results with PyTorch. Verify the original IREE invocation still completes.
 4. Exercise 64-bit workloads, signed division, unsigned comparisons, affine symbols and rounding, and grid bounds. Reject device-dependent regions, side effects, external captures, wrong workload arity, missing libraries and unresolved symbols. Reject malformed records before loading code. Verify host compilation, linking and loading on macOS ARM64 and Linux x86-64 with each supported SDK variant.
 5. Cover missing GPU definitions, wrong parameter order, malformed LLVM signatures and attributes, invalid serialized exports, truncated HSACO and invisible or undefined symbols, and CPU library compatibility errors. Run CUDA codegen without `ptxas` and verify the PTX listing and entry signatures. Run CPU execution and separate CUDA and HIP current-stream hardware tests. Codegen alone is not GPU execution evidence.
 6. Review the cutover for a single source of each fact: no regex or handwritten MLIR parser in the dispatch path, no phase-file dependency in kernel construction, no backend parsing another backend's format, no grid interpreter and no per-call artifact reads.

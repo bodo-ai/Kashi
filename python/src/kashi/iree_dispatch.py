@@ -10,6 +10,8 @@ from pathlib import Path
 
 import torch
 
+from kashi import _native
+
 _FLOW_DTYPES = {
     "f64": (torch.float64,),
     "f32": (torch.float32,),
@@ -157,8 +159,10 @@ def _decode(raw, backend, executable, export):
     )
     grid = raw.get("grid")
     if isinstance(grid, dict):
+        if grid.get("file") != "grid.o":
+            _invalid(label, "grid.file")
         grid = _DynamicGrid(
-            text(grid, "file", "grid."),
+            grid["file"],
             text(grid, "entry", "grid."),
             integer(grid.get("workload_count"), "grid.workload_count"),
         )
@@ -186,7 +190,7 @@ class _KernelManifest:
         self.directory = Path(directory)
         self.backend = backend
         self._records = None
-        self._libraries = {}
+        self._grid_object = None
         self._functions = {}
         self._images = {}
 
@@ -224,32 +228,32 @@ class _KernelManifest:
         grid = record.grid
         if isinstance(grid, tuple):
             return lambda workload: grid
-        key = (grid.file, grid.entry)
-        label = record.label
-        if key not in self._functions:
+        if grid.entry not in self._functions:
             try:
-                if grid.file not in self._libraries:
-                    path = (self.directory / grid.file).resolve()
-                    self._libraries[grid.file] = ctypes.CDLL(str(path))
-                function = self._libraries[grid.file][grid.entry]
-            except (OSError, AttributeError) as error:
+                if self._grid_object is None:
+                    self._grid_object = _native._GridObject(self.directory / grid.file)
+                address = self._grid_object.lookup(grid.entry)
+            except RuntimeError as error:
                 raise RuntimeError(
-                    f"{label}: cannot load grid {grid.file} entry {grid.entry}: {error}"
+                    f"{record.label}: cannot load grid {grid.file} entry {grid.entry}: {error}"
                 ) from error
-            function.argtypes = [
-                ctypes.POINTER(ctypes.c_int64),
-                ctypes.POINTER(ctypes.c_int64),
-            ]
-            function.restype = None
-            self._functions[key] = function
+            self._functions[grid.entry] = _GridABI(address)
         return _GridFunction(
-            self._libraries[grid.file], self._functions[key], grid.workload_count, label
+            self._grid_object,
+            self._functions[grid.entry],
+            grid.workload_count,
+            record.label,
         )
 
 
+_GridABI = ctypes.CFUNCTYPE(
+    None, ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int64)
+)
+
+
 class _GridFunction:
-    def __init__(self, library, function, workload_count, label):
-        self.library = library
+    def __init__(self, grid_object, function, workload_count, label):
+        self.grid_object = grid_object
         self.function = function
         self.workload_count = workload_count
         self.label = label

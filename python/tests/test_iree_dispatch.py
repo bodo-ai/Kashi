@@ -1,7 +1,6 @@
 import json
 import os
 import shutil
-import sys
 
 import pytest
 import torch
@@ -87,10 +86,11 @@ def test_missing_metadata_requires_recompilation(tmp_path, field):
         ("grid", [-1, 0, 0]),
         ("grid", [0, 1 << 32, 1]),
         ("grid", [1, 1, 1.5]),
-        ("grid", {"file": "grid.so", "entry": "grid"}),
-        ("grid", {"file": "grid.so", "entry": "grid", "workload_count": -1}),
+        ("grid", {"file": "grid.so", "entry": "grid", "workload_count": 1}),
+        ("grid", {"file": "grid.o", "entry": "grid"}),
+        ("grid", {"file": "grid.o", "entry": "grid", "workload_count": -1}),
         ("grid", {"file": "", "entry": "grid", "workload_count": 1}),
-        ("grid", {"file": "grid.so", "entry": "", "workload_count": 1}),
+        ("grid", {"file": "grid.o", "entry": "", "workload_count": 1}),
     ],
 )
 def test_invalid_layout_rejected_before_loading_images(tmp_path, field, value):
@@ -222,11 +222,10 @@ def _launch_files(compiled, directory, backend):
     records = [record for group in exports.values() for record in group.values()]
     grids = [record["grid"] for record in records if isinstance(record["grid"], dict)]
     assert len(grids) >= 2 and len(grids) < len(records)
-    library = "grid.dylib" if sys.platform == "darwin" else "grid.so"
-    assert {grid["file"] for grid in grids} == {library}
+    assert {grid["file"] for grid in grids} == {"grid.o"}
     assert len({grid["entry"] for grid in grids}) == len(grids)
     shutil.copy(manifest_path, directory)
-    for file in {record["file"] for record in records} | {library}:
+    for file in {record["file"] for record in records} | {"grid.o"}:
         shutil.copy(compiled.artifact_dir / file, directory)
     manifest = _KernelManifest(directory, backend)
     for executable, group in exports.items():
@@ -243,6 +242,34 @@ def _launch_files(compiled, directory, backend):
                         grid(workload)
                     assert f"{executable}::{export}" in str(error.value)
     return manifest
+
+
+def test_grid_object_errors_and_callable_lifetime(tmp_path):
+    grid = {"file": "grid.o", "entry": "missing_grid", "workload_count": 1}
+    _write_manifest(tmp_path, _record() | {"grid": grid})
+    manifest = _KernelManifest(tmp_path, "cpu")
+    record = manifest.record("original", "alias")
+    path = tmp_path / "grid.o"
+    path.write_bytes(b"not an object")
+    with pytest.raises(RuntimeError, match="original::alias:.*grid.o.*missing_grid"):
+        manifest.grid(record)
+    compiled = _compile_mixed(tmp_path / "compiled")
+    shutil.copy(compiled.artifact_dir / "grid.o", path)
+    with pytest.raises(RuntimeError, match="original::alias:.*grid.o.*missing_grid"):
+        create_cpu_kernel("original", "alias", artifact_dir=tmp_path, manifest=manifest)
+    exports = json.loads(compiled.kernel_manifest.read_text())
+    grid = next(
+        item["grid"]
+        for group in exports.values()
+        for item in group.values()
+        if isinstance(item["grid"], dict)
+    )
+    _write_manifest(tmp_path, _record() | {"grid": grid})
+    manifest = _KernelManifest(tmp_path, "cpu")
+    function = manifest.grid(manifest.record("original", "alias"))
+    del manifest
+    path.unlink()
+    assert function([1]) == (1, 1, 1)
 
 
 def test_mixed_cpu_exports_execute_without_phase_or_runtime_reads(tmp_path):
