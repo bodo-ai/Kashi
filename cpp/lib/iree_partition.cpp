@@ -438,7 +438,8 @@ void collectSources(Operation *op, SmallVectorImpl<int64_t> &ids) {
   }
 }
 
-/// Ensure's all expected sources are owners are present in the IR after pre-partition passes
+/// Ensure's all expected sources are owners are present in the IR after
+/// pre-partition passes
 LogicalResult verifySources(func::FuncOp main) {
   auto expected = main->getAttrOfType<DenseI64ArrayAttr>("kashi.fx_expected");
   if (!expected) {
