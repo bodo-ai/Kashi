@@ -32,9 +32,10 @@ def test_stream_assumptions_preserve_offset_and_payload_roles(
 
     IREE's util.assume.int forwards values while attaching compiler promises;
     it can forward both an allocation offset and a tensor element count in
-    one operation. Only the offset becomes zero when Kashi allocates the output
-    separately. Zeroing the count too would change the tensor shape and the
-    number of GPU thread groups launched.
+    one operation. The offset's udiv promises describe divisibility in bytes;
+    the count is measured in tensor elements. Only the offset becomes zero
+    when Kashi allocates the output separately. Zeroing the count too would
+    change the tensor shape and the number of GPU thread groups launched.
     """
     body = f"""
       %offset = arith.index_castui %arg1 : i32 to index

@@ -309,8 +309,8 @@ def generate_qwen(
 
 
 @contextmanager
-def _qwen38_dummy_loader(*, unfused_fp8_activation=False):
-    """Initialize checkpoint tensors and optional activation defusion before packing."""
+def _qwen38_dummy_loader(*, unfused_fp8_activation=False, unfused_qk_norm_rope=False):
+    """Initialize checkpoint tensors and optionally expose ops before packing."""
     from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 
     original = DummyModelLoader.load_weights
@@ -318,10 +318,20 @@ def _qwen38_dummy_loader(*, unfused_fp8_activation=False):
     def load_weights(loader, model, model_config):
         original(loader, model, model_config)
         fill_qwen38_weights(model)
-        if unfused_fp8_activation:
-            # Defuse only activation quantization, preserving native/Marlin GEMMs.
+        if unfused_fp8_activation or unfused_qk_norm_rope:
             for layer in model.language_model.model.layers:
-                layer.mlp.down_proj.requires_unquantized_input = True
+                if unfused_fp8_activation:
+                    # Preserve native/Marlin GEMMs while exposing the activation.
+                    layer.mlp.down_proj.requires_unquantized_input = True
+                if unfused_qk_norm_rope and layer.layer_type == "full_attention":
+                    # Expose normalization instead of vLLM's fused Q/K kernel.
+                    attention = layer.self_attn
+                    attention.use_fused_qk_norm_rope_gate = False
+                    # HIP's registered MRoPE wrapper shares CUDA's Triton kernel
+                    # but exposes the operator to decomposition.
+                    attention.rotary_emb._forward_method = (
+                        attention.rotary_emb.forward_hip
+                    )
 
     # These integration engines disable multiprocessing, so the patch is
     # local to the model load and is restored even if initialization fails.
@@ -422,6 +432,7 @@ def generate_qwen38(
     record_generation=False,
     gpu_device=None,
     unfused_fp8_activation=False,
+    unfused_qk_norm_rope=False,
     fp8_gemm_backend="auto",
 ) -> GenerationResult:
     """Generate fixed-token completions from a two-layer Qwen3.8 model.
@@ -433,6 +444,8 @@ def generate_qwen38(
         gpu_device: Visible CUDA ordinal, or None for the platform default.
         unfused_fp8_activation: Keep SiLU separate from activation quantization
             without changing the selected FP8 GEMM implementation.
+        unfused_qk_norm_rope: Expose separate Q/K normalization and registered
+            MRoPE instead of upstream fused/direct-Triton kernels for coverage.
         fp8_gemm_backend: Select auto, triton or aiter block-scaled FP8 GEMMs;
             the legacy Triton test override applies only to auto selection.
 
@@ -448,7 +461,10 @@ def generate_qwen38(
     with (
         _qwen38_fp8_gemm(backend, additional_config) as kernel_options,
         _qwen38_compilable_model(),
-        _qwen38_dummy_loader(unfused_fp8_activation=unfused_fp8_activation),
+        _qwen38_dummy_loader(
+            unfused_fp8_activation=unfused_fp8_activation,
+            unfused_qk_norm_rope=unfused_qk_norm_rope,
+        ),
         _qwen38_cpu_attention_profile(),
     ):
         return generate(
@@ -521,9 +537,7 @@ def run_aiter_test_in_subprocess(monkeypatch, nodeid):
     return True
 
 
-def _qwen38_reference_worker(
-    connection, model_dir, gpu_device, unfused_activation, bf16_reductions
-):
+def _qwen38_reference_worker(connection, model_dir, bf16_reductions, **model_options):
     """Preserve numerical settings and transferred storage in the fresh worker."""
     from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
 
@@ -534,21 +548,20 @@ def _qwen38_reference_worker(
             CompilationConfig(
                 mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE
             ),
-            gpu_device=gpu_device,
-            unfused_fp8_activation=unfused_activation,
             fp8_gemm_backend="triton",
+            **model_options,
         )
         connection.send(result)
         # PyTorch transfers storage handles whose sender must remain alive.
         connection.recv()
 
 
-def generate_qwen38_reference(model_dir, *, gpu_device, unfused_fp8_activation):
+def generate_qwen38_reference(model_dir, **model_options):
     """Generate Triton scores with the compiled engine's non-GEMM settings.
 
-    Use ``model_dir``, ``gpu_device`` and ``unfused_fp8_activation`` exactly as
-    the compiled engine does, retaining its AITER feature flags and BF16
-    reduction settings. Return its GenerationResult with CPU scores; the
+    Pass the same ``model_dir``, GPU and activation and Q/K fusion options as
+    the compiled call to ``generate_qwen38``. Retain AITER feature flags and
+    BF16 reduction settings. Return a GenerationResult with CPU scores; the
     worker remains alive until their storage is received by the parent.
     """
     context = multiprocessing.get_context("spawn")
@@ -560,7 +573,8 @@ def generate_qwen38_reference(model_dir, *, gpu_device, unfused_fp8_activation):
     )
     worker = context.Process(
         target=_qwen38_reference_worker,
-        args=(sender, model_dir, gpu_device, unfused_fp8_activation, bf16_reductions),
+        args=(sender, model_dir, bf16_reductions),
+        kwargs=model_options,
     )
     # Only kernel_config changes: the master flag also controls GDN decode.
     worker.start()

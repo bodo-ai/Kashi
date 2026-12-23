@@ -225,19 +225,19 @@ bool hasConstantViewParameters(Operation &op, const PartitionPlan &plan) {
   });
 }
 
-// Before (abridged driver IR, treating every view as a boundary):
-//   %x = func.call @segment_0(%input)          // neg, shape [T,8]
-//   %v = torch.aten.view %x, %shape {kashi.dense_view}
-//   %out = func.call @segment_1(%v)            // relu, shape [T,2,4]
-//
-// After (driver):
-//   %out = func.call @segment_0(%input)
-// After (outlined @segment_0 body):
-//   %x = torch.aten.neg %input
-//   %v = torch.aten.view %x, %shape {kashi.dense_view}
-//   %out = torch.aten.relu %v
-//   return %out
-//
+/// Before (abridged driver IR, treating every view as a boundary):
+///   %x = func.call @segment_0(%input)          // neg, shape [T,8]
+///   %v = torch.aten.view %x, %shape {kashi.dense_view}
+///   %out = func.call @segment_1(%v)            // relu, shape [T,2,4]
+///
+/// After (driver):
+///   %out = func.call @segment_0(%input)
+/// After (outlined @segment_0 body):
+///   %x = torch.aten.neg %input
+///   %v = torch.aten.view %x, %shape {kashi.dense_view}
+///   %out = torch.aten.relu %v
+///   return %out
+///
 /// Remove a view boundary only when ALL its users are safe within one run.
 /// `body` is the original block and `plan` contains its tentative boundaries
 /// and constants. Update those boundaries in place; do not rewrite the view
@@ -277,23 +277,23 @@ SmallVector<Value> mapped(ValueRange values, const IRMapping &mapping) {
       values, [&](Value value) { return mapping.lookup(value); });
 }
 
-// Before (abridged driver IR, treating `to.dtype` as a potential alias):
-//   %x = func.call @segment_0(%input)          // neg, f32 elements
-//   %int = torch.aten.to.dtype %x, %si32, %false, %false, %none
-//   %out = func.call @segment_1(%int)          // relu, si32 elements
-//
-// After (driver):
-//   %out = func.call @segment_0(%input)
-// After (outlined @segment_0 body; constant definitions abbreviated):
-//   %x = torch.aten.neg %input
-//   %int = torch.aten.to.dtype %x, %si32, %false, %false, %none
-//   %out = torch.aten.relu %int
-//   return %out
-//
-// The boundary can disappear for an actual dtype change since the output
-// cannot alias the input. Unlike the view exception, this does not need all
-// result readers to be local: its fresh storage may safely leave the segment.
-//
+/// Before (abridged driver IR, treating `to.dtype` as a potential alias):
+///   %x = func.call @segment_0(%input)          // neg, f32 elements
+///   %int = torch.aten.to.dtype %x, %si32, %false, %false, %none
+///   %out = func.call @segment_1(%int)          // relu, si32 elements
+///
+/// After (driver):
+///   %out = func.call @segment_0(%input)
+/// After (outlined @segment_0 body; constant definitions abbreviated):
+///   %x = torch.aten.neg %input
+///   %int = torch.aten.to.dtype %x, %si32, %false, %false, %none
+///   %out = torch.aten.relu %int
+///   return %out
+///
+/// The boundary can disappear for an actual dtype change since the output
+/// cannot alias the input. Unlike the view exception, this does not need all
+/// result readers to be local: its fresh storage may safely leave the segment.
+///
 /// Plan runs without changing `body`, rejecting unsupported source operations.
 /// Populate `plan` with constants and tentative driver boundaries first, then
 /// reconsider internal dense views once all constants and consumers are known.

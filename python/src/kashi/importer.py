@@ -11,6 +11,7 @@ from iree.compiler.extras.fx_importer import (
     FxImporter,
     GraphNodeImporter,
     IrType,
+    node_canonicalize,
 )
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import get_opaque_type_name, register_opaque_type
@@ -94,8 +95,12 @@ def _(positions, query, key, *args):
 
 @dataclass(frozen=True)
 class ImportedModule:
-    """A Torch-dialect module and the pytree structure of the graph output,
-    which the importer flattens into ``func.return`` operands."""
+    """Imported Torch MLIR plus the information needed to restore Python results.
+
+    ``module`` contains the normalized graph with flattened function results.
+    ``out_spec`` records the original nested tuple/list/dict structure, including
+    the distinction between returning one tensor and a one-element container.
+    """
 
     module: ir.Module
     out_spec: pytree.TreeSpec
@@ -106,10 +111,15 @@ def import_fx(
 ) -> ImportedModule:
     """Import ``gm`` as a Torch-dialect MLIR module.
 
-    The input graph is not modified; normalization runs on a structural copy.
-    With ``decompose_custom_ops``, supported vLLM custom ops are rewritten into
-    ATen ops whose MLIR locations name the call they came from (see
-    :mod:`kashi.decompose`).
+    ``gm`` is an FX graph module with tensor example metadata, normally captured
+    by Dynamo. The input graph is not modified; normalization runs on a
+    structural copy. With ``decompose_custom_ops``, supported vLLM custom ops
+    become ATen ops whose MLIR locations name their originating call (see
+    :mod:`kashi.decompose`). Observable writes/aliases and unsupported variants
+    that cannot safely be decomposed raise ``NotImplementedError``.
+
+    Return an ``ImportedModule`` containing the MLIR module and the output-tree
+    specification needed to reconstruct the graph's original Python results.
     """
     return _import_fx(gm, decompose_custom_ops=decompose_custom_ops)
 
@@ -142,7 +152,7 @@ def _import_fx(
 
 
 class _LayoutNodeImporter(GraphNodeImporter):
-    """Preserve storage-layout evidence when FX nodes become Torch MLIR.
+    """Preserve storage layout and opaque-operator contracts in Torch MLIR.
 
     Torch tensor types retain shapes and element types but not strides.
     The tensor interface between driver and partitioned segments is dense
@@ -161,12 +171,51 @@ class _LayoutNodeImporter(GraphNodeImporter):
         }
     )
 
+    def _import_torch_op_overload(self, loc, node, concrete_target=None):
+        """Import a call and preserve schema-proven writes and fresh results.
+
+        Operand indices follow the schema, including keyword/default arguments.
+        Alias-returning calls remain conservative. This hook also sees kernels
+        with no results, for which ``bind_node_value`` is never called.
+        """
+        # Canonicalization can drop a call or change its target; annotate only
+        # the operation actually emitted, using that target's schema.
+        if concrete_target is None:
+            node = node_canonicalize(node)
+            if node is None:
+                return
+            concrete_target = node.target
+        super()._import_torch_op_overload(loc, node, concrete_target)
+        schema = concrete_target._schema
+        if any(result.alias_info is not None for result in schema.returns):
+            return
+        operation = self._b.operations[-1].operation
+        if operation.name != "torch.operator":
+            return
+        # Generic Torch operators lack effect interfaces; keep the real schema
+        # so a read-only weight cannot poison every model parameter as mutable.
+        operation.attributes["kashi.schema_mutable_operands"] = (
+            ir.DenseI64ArrayAttr.get(
+                [
+                    index
+                    for index, argument in enumerate(schema.arguments)
+                    if argument.alias_info is not None and argument.alias_info.is_write
+                ],
+                context=self._c,
+            )
+        )
+        operation.attributes["kashi.schema_fresh_results"] = ir.UnitAttr.get(
+            context=self._c
+        )
+
     def bind_node_value(self, node, value, result_index=0):
         """Bind FX ``node`` to MLIR ``value``, then attach any dense-view proof.
 
-        ``result_index`` is forwarded to the base importer's result binding.
-        Missing tensor metadata is not evidence of contiguity, so such nodes
-        remain unmarked and retain the conservative partitioning behavior.
+        ``node`` supplies the input/result tensor metadata, while ``value`` is
+        its already-imported MLIR result. ``result_index`` is forwarded to the
+        base importer's result binding. Return None. Missing tensor metadata is
+        not evidence of contiguity, so such nodes remain unmarked and retain
+        the conservative partitioning behavior.
         """
         super().bind_node_value(node, value, result_index)
         if node.op != "call_function" or node.target not in self._VIEWS:
@@ -275,7 +324,11 @@ def _keep_strided_dtype_changes_in_driver(graph: torch.fx.Graph) -> None:
 
     Rewrite the conversion itself as ``_to_copy``, an operation the partitioner
     keeps in the Python driver. PyTorch then performs the existing conversion
-    with the original layout semantics.
+    with the original layout semantics. This is not a second conversion copy:
+    changing element representation already requires materializing a new tensor.
+    Memory-format and non-blocking options are preserved. A later segment import
+    may still need to pack that result into contiguous storage; keeping the
+    conversion here also preserves observable layout before that boundary.
 
     Example (abridged FX; a transposed [2,3] tensor is [3,2] with strides [1,3],
     rather than the dense row-major strides [2,1]):

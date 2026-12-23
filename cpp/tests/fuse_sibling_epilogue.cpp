@@ -1,6 +1,7 @@
 #include "../plugin/fuse_sibling_epilogue.h"
 
 #include <catch2/catch_test_macros.hpp>
+#include <cstdint>
 #include <string>
 
 #include "iree/compiler/Dialect/Flow/IR/FlowDialect.h"
@@ -82,10 +83,11 @@ OwningOpRef<ModuleOp> parse(MLIRContext &context, StringRef ir) {
   return module;
 }
 
-OwningOpRef<ModuleOp> runPass(MLIRContext &context, StringRef ir) {
+OwningOpRef<ModuleOp> runPass(MLIRContext &context, StringRef ir,
+                              std::uint64_t *applications = nullptr) {
   auto module = parse(context, ir);
   PassManager manager(&context);
-  manager.addPass(kashi::createFuseSiblingEpiloguePass());
+  manager.addPass(kashi::createFuseSiblingEpiloguePass(applications));
   REQUIRE(succeeded(manager.run(*module)));
   return module;
 }
@@ -228,6 +230,35 @@ Value inputRead(linalg::GenericOp generic, Value scalar) {
   REQUIRE(argument);
   REQUIRE(argument.getOwner() == generic.getBody());
   return generic->getOperand(argument.getArgNumber());
+}
+
+TEST_CASE("Sibling counts accumulate only successful rewrites",
+          "[fuse-sibling-epilogue][optimization-counts]") {
+  MLIRContext context;
+  std::uint64_t applications = 7;
+  SECTION("one sibling is counted once, including repeated pass execution") {
+    auto module = runPass(context, kMotivating, &applications);
+    checkMerged(*module);
+    CHECK(applications == 8);
+    auto before = print(*module);
+    PassManager manager(&context);
+    manager.addPass(kashi::createFuseSiblingEpiloguePass(&applications));
+    REQUIRE(succeeded(manager.run(*module)));
+    CHECK(applications == 8);
+    CHECK(print(*module) == before);
+  }
+  SECTION("multiple siblings count as separate applications") {
+    auto module = runPass(context, withExtraSiblings(kMotivating.str(), 1),
+                          &applications);
+    checkMerged(*module, 2);
+    CHECK(applications == 9);
+  }
+  SECTION("an unsafe sibling does not increment the counter") {
+    auto ir = withEarlyUse(kMotivating.str(), "%resid");
+    auto module = runPass(context, ir, &applications);
+    CHECK(applications == 7);
+    CHECK(print(*module) == print(*parse(context, ir)));
+  }
 }
 
 TEST_CASE("Sibling cast merges into the RMSNorm epilogue",

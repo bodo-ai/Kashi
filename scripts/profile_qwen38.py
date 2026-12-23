@@ -3,6 +3,8 @@ Profile vLLM in offline mode on a single batch of prompts using settings compara
 
 Profiles are written to:
     profiles/<PLATFORM>_<BACKEND>_<MODEL>_cudagraphs-<CUDA_GRAPH_MODE>_bs-<BATCH_SIZE>_in-<INPUT_LEN>_out-<OUTPUT_LEN>
+An un-profiled benchmark is run after warmup, before profiling; results are written to:
+    profiles/timings.csv
 
 Example usage:
     python profile_qwen38.py --platform MI350x --use-kashi
@@ -17,6 +19,7 @@ import time
 from pathlib import Path
 
 MODEL = "Qwen/Qwen3.8-27B-FP8"
+PROFILE_DIR = "profiles"
 
 
 def _default_fp8_gemm_backend():
@@ -75,6 +78,13 @@ def parse_args():
     parser.add_argument("--input-len", type=int, default=128)
     parser.add_argument("--output-len", type=int, default=32)
     parser.add_argument("--warmup-iters", type=int, default=5)
+    parser.add_argument("--benchmark-iters", type=int, default=3)
+    parser.add_argument(
+        "--timings-file",
+        type=str,
+        default=f"{PROFILE_DIR}/timings.csv",
+        help="File to save timing results.",
+    )
 
     args = parser.parse_args()
     if args.fp8_gemm_backend is None:
@@ -87,16 +97,16 @@ def main():
 
     prefix = f"{args.platform}_" if args.platform else ""
     if args.use_kashi:
-        backend_prefix = f"kashi-decompose-custom-ops-{args.decompose_custom_ops}_"
+        backend_name = f"kashi-decompose-custom-ops-{int(args.decompose_custom_ops)}"
     elif args.use_eager_vllm:
-        backend_prefix = "vllm-eager_"
+        backend_name = "vllm-eager"
     else:
-        backend_prefix = "vllm-inductor_"
+        backend_name = "vllm-inductor"
     if args.fp8_gemm_backend != "auto":
-        backend_prefix += f"fp8-gemm-{args.fp8_gemm_backend}_"
+        backend_name += f"_fp8-gemm-{args.fp8_gemm_backend}"
 
     out = Path(
-        f"profiles/{prefix}{backend_prefix}{MODEL.split('/')[-1]}"
+        f"{PROFILE_DIR}/{prefix}{backend_name}_{MODEL.split('/')[-1]}"
         f"_cudagraphs-{args.cuda_graph_mode}"
         f"_bs-{args.batch_size}"
         f"_in-{args.input_len}"
@@ -215,16 +225,38 @@ def main():
     for _ in range(args.warmup_iters):
         generate()
 
+    # Benchmark
+    times = []
+    for i in range(args.benchmark_iters):
+        t0 = time.perf_counter()
+        generate()
+        t1 = time.perf_counter()
+        times.append(t1 - t0)
+        print(f"generate() execution time (benchmark iter {i}): {t1 - t0:.4f} seconds")
+
+    avg_time = sum(times) / args.benchmark_iters
+
+    if args.timings_file:
+        if not os.path.exists(args.timings_file):
+            with open(args.timings_file, "w") as f:
+                f.write(
+                    "platform,backend_name,average_execution_time (s),n_iters,bs,input_len,output_len\n"
+                )
+        with open(args.timings_file, "a") as f:
+            f.write(
+                f"{args.platform},{backend_name},{avg_time:.4f},{args.benchmark_iters},{args.batch_size},{args.input_len},{args.output_len}\n"
+            )
+
     # Profile single batch
-    t0 = time.time()
+    t0 = time.perf_counter()
     llm.start_profile()
     try:
-        v0 = time.time()
+        v0 = time.perf_counter()
         generate()
-        v1 = time.time()
+        v1 = time.perf_counter()
     finally:
         llm.stop_profile()
-    t1 = time.time()
+    t1 = time.perf_counter()
     print(f"generate() execution time (with profiling): {t1 - t0:.4f} seconds")
     print(f"generate() execution time (without profiling): {v1 - v0:.4f} seconds")
 
