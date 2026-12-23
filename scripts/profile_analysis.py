@@ -73,7 +73,7 @@ GROUP BY stage;
 )
 
 # Get the an estimate for the time spent in each inference stage on the GPU
-# and approximate compute kernel counts (excluding copies).
+# and approximate compute kernel counts.
 #
 # Example output:
 #
