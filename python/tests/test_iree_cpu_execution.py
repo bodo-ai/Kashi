@@ -191,6 +191,7 @@ def test_cpu_strided_select_stays_in_driver(tmp_path):
 def test_cpu_dtype_changes_preserve_rounding(tmp_path, strided):
     """Preserve the intentional loss of precision in a float32 -> bfloat16 cast.
 
+    BF16 is 16-bit bfloat floating point, with fewer fraction bits than FP32.
     Converting back to float32 does not recover discarded bits, so replacing
     the pair with the input would change the later addition. Slicing every
     other column also checks the driver path for noncontiguous source data.
@@ -234,7 +235,11 @@ def test_cpu_accepts_noncontiguous_input(tmp_path):
 
 
 def test_cpu_runs_aligned_slice(tmp_path):
-    """A view that starts mid-allocation still runs when its address is aligned."""
+    """A mid-allocation view can run when its logical start is byte-aligned.
+
+    Contiguity alone does not ensure the required 64-byte address alignment;
+    the offset here is 16 float32 elements, not 16 bytes.
+    """
     from kashi.iree_backend import compile_iree_fx
 
     torch._dynamo.reset()

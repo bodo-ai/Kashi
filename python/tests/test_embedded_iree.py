@@ -3,8 +3,10 @@
 import os
 from pathlib import Path
 
+import packed_effects_test_utils  # noqa: F401 -- process-wide test operator registration
 import pytest
 import torch
+from gpu_test_utils import skip_iree_gpu_on_macos
 from iree.compiler import ir
 from kashi import _native
 
@@ -67,6 +69,456 @@ def test_rocm_compiler_emits_hsaco_without_system_rocm(tmp_path, monkeypatch):
     )
     assert (tmp_path / "module.vmfb").is_file()
     assert list(tmp_path.glob("kernel_*.hsaco"))
+
+
+def _packed_rope_metadata_graph(captured, metadata):
+    """Restore historical shape consumers without Dynamo folding them away.
+
+    A normalized [T,2,16] tensor is flattened to [T,32], queried for its
+    shape, then viewed back into heads by decomposed rotary. The saved shape
+    restores the rotated output, just as the old decomposition did. Leaving
+    that real metadata user on the intermediate flat tensor used to prevent
+    inverse-view removal and consequently strand RMS normalization.
+    """
+    from kashi.decompose import decompose_custom_ops
+    from kashi.importer import _normalize
+
+    if metadata == "clean":
+        return _normalize(captured, decompose_custom_ops=True)
+    normalized = _normalize(captured)
+    graph = normalized.graph
+    rotary = next(
+        node
+        for node in graph.nodes
+        if isinstance(node.target, torch._ops.OpOverload)
+        and node.target._schema.name in ("kashi::mrope", "vllm_ir::rotary_embedding")
+    )
+    shapes = []
+    with graph.inserting_before(rotary):
+        for flat, dim in zip(rotary.args[1:3], (-1, 1), strict=True):
+            assert flat.target is torch.ops.aten.view.default
+            assert flat.args[0].meta["val"].ndim == 3
+            value = flat.meta["val"]
+            if metadata == "full-shape":
+                size = graph.call_function(torch.ops.aten.size.default, (flat,))
+                size.meta["val"] = torch.Size(value.shape)
+            elif metadata == "head-dim":
+                # This user is already on normalized heads: inverse-view size
+                # rewriting cannot remove it, so normalization sinking must
+                # itself retarget the metadata to the shape-equivalent input.
+                heads = flat.args[0]
+                size = graph.call_function(torch.ops.aten.size.int, (heads, 0))
+                size.meta["val"] = heads.meta["val"].shape[0]
+            else:
+                size = graph.call_function(torch.ops.aten.size.int, (flat, dim))
+                size.meta["val"] = value.shape[dim]
+            shapes.append(size)
+    decompose_custom_ops(graph)
+    (output,) = graph.find_nodes(op="output")
+    for rotated, size in zip(output.args[0][:2], shapes, strict=True):
+        assert rotated.target is torch.ops.aten.view.default
+        # Replace the decomposition's existing output-restoration view, not
+        # an extra identity op. Its FakeTensor shape/layout remain unchanged.
+        shape = (
+            size
+            if metadata == "full-shape"
+            else [size, rotated.meta["val"].shape[1]]
+            if metadata == "head-dim"
+            else [-1, size]
+        )
+        rotated.args = (rotated.args[0], shape)
+    # Returning the metadata also detects a rewrite that confuses [T,32]
+    # with its shape-equivalent, but differently ranked, [T,2,16] source.
+    output.args = ((*output.args[0], *shapes),)
+    normalized.recompile()
+    return normalized
+
+
+def _packed_attention_reference(inputs, kind, geometry):
+    """Independent per-head RMS normalization and opposite-half rotation."""
+    packed, qw, kw, positions, cache = inputs
+    q_heads, k_heads, head_size = geometry
+    tokens = packed.shape[0]
+    q_width, k_width = q_heads * head_size, k_heads * head_size
+    q_gate = packed[:, : 2 * q_width].reshape(tokens, q_heads, 2 * head_size)
+    raw_q = q_gate[..., :head_size]
+    raw_k = packed[:, 2 * q_width : 2 * q_width + k_width].view(
+        tokens, k_heads, head_size
+    )
+    normalized = []
+    for heads, weight in ((raw_q, qw), (raw_k, kw)):
+        wide = heads.float()
+        variance = (wide * wide).sum(-1, keepdim=True) / head_size
+        unit = wide / torch.sqrt(variance + 1e-6)
+        if kind == "ordinary":
+            # vLLM rounds the unit vector before applying its signed weight.
+            scaled = unit.to(weight.dtype) * weight
+        else:
+            scaled = unit * (weight.float() + 1.0)
+        normalized.append(scaled.to(torch.bfloat16))
+
+    half = cache.shape[1] // 2
+    if kind == "ordinary":
+        table = cache[positions[:tokens]]
+        cos, sin = table[:, :half], table[:, half:]
+    else:
+        # Independent mappings for interleaved [2,1,1], [4,2,2], and
+        # [16,8,8] sections. The profile case uses all three axes for its
+        # first 24 pairs and time alone for its final eight pairs.
+        axes = {
+            4: (0, 1, 2, 0),
+            8: (0, 1, 2, 0, 1, 2, 0, 0),
+            32: (0, 1, 2) * 8 + (0,) * 8,
+        }[half]
+        cos = torch.stack(
+            [cache[positions[axis], pair] for pair, axis in enumerate(axes)], -1
+        )
+        sin = torch.stack(
+            [cache[positions[axis], half + pair] for pair, axis in enumerate(axes)],
+            -1,
+        )
+    cos, sin = cos[:, None, :], sin[:, None, :]
+    rotated = []
+    for heads, width in zip(normalized, (q_width, k_width), strict=True):
+        first, second = heads[..., :half], heads[..., half : 2 * half]
+        result = torch.cat(
+            (
+                first * cos - second * sin,
+                second * cos + first * sin,
+                heads[..., 2 * half :],
+            ),
+            -1,
+        )
+        rotated.append(result.reshape(tokens, width))
+    return (
+        (
+            *rotated,
+            packed[:, 2 * q_width + k_width :],
+            q_gate[..., head_size:].reshape(tokens, q_width),
+        ),
+        normalized,
+        (raw_q, raw_k),
+    )
+
+
+@pytest.mark.parametrize(
+    "target,tokens",
+    [
+        pytest.param("llvm-cpu", 5, id="llvm-cpu-prefill"),
+        pytest.param("llvm-cpu", 1, id="llvm-cpu-decode"),
+        pytest.param(
+            "cuda",
+            5,
+            id="cuda",
+            marks=[
+                pytest.mark.cuda,
+                pytest.mark.cuda_codegen_only,
+                skip_iree_gpu_on_macos,
+            ],
+        ),
+        pytest.param(
+            "rocm",
+            5,
+            id="rocm",
+            marks=pytest.mark.skipif(
+                not torch.version.hip
+                and os.environ.get("KASHI_TEST_ROCM_COMPILER") != "1",
+                reason="ROCm-enabled embedded compiler required",
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize("kind", ["partial-mrope", "full-mrope", "ordinary"])
+@pytest.mark.parametrize(
+    "metadata", ["clean", "full-shape", "constant-dim", "head-dim"]
+)
+def test_packed_rms_norm_and_rope_share_segments(
+    tmp_path, monkeypatch, kind, target, tokens, metadata
+):
+    """Preserve clean fusion and exercise flat/head metadata on both Q/K norms."""
+    _check_packed_rms_norm_and_rope(
+        tmp_path, monkeypatch, kind, target, tokens, metadata
+    )
+
+
+@pytest.mark.parametrize(
+    "target,tokens",
+    [
+        pytest.param("llvm-cpu", 5, id="llvm-cpu-prefill"),
+        pytest.param("llvm-cpu", 1, id="llvm-cpu-decode"),
+        pytest.param(
+            "rocm",
+            5,
+            id="rocm-gfx942",
+            marks=pytest.mark.skipif(
+                not torch.version.hip
+                and os.environ.get("KASHI_TEST_ROCM_COMPILER") != "1",
+                reason="ROCm-enabled embedded compiler required",
+            ),
+        ),
+    ],
+)
+def test_profile_packed_rms_norm_and_rope_share_dispatches(
+    tmp_path, monkeypatch, target, tokens
+):
+    """Exercise the profiled Q24/K4, D256, R64 packed-attention geometry.
+
+    The 14,336-column projection contains 12,288 query/gate, 1,024 key,
+    and 1,024 value columns. CPU executes both prefill and decode; gfx942
+    cross-compilation checks fusion without requiring an AMD device.
+    """
+    _check_packed_rms_norm_and_rope(
+        tmp_path,
+        monkeypatch,
+        "partial-mrope",
+        target,
+        tokens,
+        "full-shape",
+        geometry=(24, 4, 256),
+        partial_rotary_dim=64,
+        rocm_target="gfx942",
+    )
+
+
+def _check_packed_rms_norm_and_rope(
+    tmp_path,
+    monkeypatch,
+    kind,
+    target,
+    tokens,
+    metadata,
+    *,
+    geometry=(2, 2, 16),
+    partial_rotary_dim=8,
+    rocm_target="gfx950",
+):
+    """Fuse both packed Q/K norms with partner reads, including shape users.
+
+    Packed K rows are separated by the projection's full feature width, so
+    prefill's strided FP32 conversion must remain in the driver while its
+    normalization sinks beside rotation. Decode's single row can be dense.
+    Full-shape and dimension queries deliberately retain the historical flat
+    normalized intermediate; head-dim queries normalized heads directly and
+    clean preserves the current decomposition case. CPU executes prefill and
+    decode and bounds numerical error; CUDA/ROCm cases only cross-compile.
+    Live opaque weight reads and a zero-result writer of a fresh buffer must
+    not make unrelated packed inputs or normalization weights look mutable.
+    """
+    import vllm.model_executor.layers.rotary_embedding.mrope  # noqa: F401
+    from kashi.importer import import_fx
+    from kashi.iree_backend import _rocm_linker_path, compile_iree_fx
+    from kashi.iree_reassembly import IreeKernel
+    from vllm import ir as vllm_ir
+
+    q_heads, k_heads, head_size = geometry
+    q_width, k_width = q_heads * head_size, k_heads * head_size
+    packed_width = 2 * q_width + 2 * k_width
+    rotary_dim = partial_rotary_dim if kind == "partial-mrope" else head_size
+    half = rotary_dim // 2
+    sections = (half // 2, half // 4, half // 4)
+
+    class PackedCaptured(Exception):
+        pass
+
+    def capture(graph, _inputs):
+        captures.append(graph)
+        if target != "llvm-cpu":
+            raise PackedCaptured
+        prepared = _packed_rope_metadata_graph(graph, metadata)
+        compilation = compile_iree_fx(prepared, output_dir=tmp_path)
+        compilations.append(compilation)
+
+        def execute(*args):
+            # Let Dynamo supply the captured graph's real ABI, including
+            # lifted symbolic dimensions, rather than passing model inputs
+            # directly to a graph with a different placeholder ordering.
+            result = compilation.graph(*args)
+            executions.append(result)
+            return result[:5]
+
+        return execute
+
+    def norm(x, weight):
+        if kind == "ordinary":
+            return vllm_ir.ops.rms_norm(x, weight, 1e-6)
+        wide = x.to(torch.float32)
+        inverse = torch.rsqrt(wide.pow(2).mean(-1, keepdim=True) + 1e-6)
+        return (wide * inverse * (weight.to(torch.float32) + 1.0)).to(torch.bfloat16)
+
+    def attention_inputs(packed, qw, kw, positions, cache):
+        weight = torch.ops.kashi_packed_effects.read_weights(qw, kw)
+        opaque_out = torch.empty_like(weight)
+        # Only opaque_out is written; packed and both original weights remain
+        # read-only even though all of them participate in opaque calls.
+        torch.ops.kashi_packed_effects.write(packed, weight, opaque_out)
+        q_gate, k, v = packed.split([2 * q_width, k_width, k_width], dim=-1)
+        q, gate = q_gate.view(-1, q_heads, 2 * head_size).chunk(2, dim=-1)
+        q = norm(q.reshape(-1, q_width).view(-1, q_heads, head_size), qw).view(
+            -1, q_width
+        )
+        k = norm(k.view(-1, k_heads, head_size), kw).view(-1, k_width)
+        if kind == "ordinary":
+            q, k = vllm_ir.ops.rotary_embedding.maybe_inplace(
+                positions, q, k, head_size, cache, True
+            )
+        else:
+            torch.ops.vllm.mrope(
+                positions, q, k, cache, head_size, rotary_dim, *sections, True, True
+            )
+        return q, k, v, gate.reshape(-1, q_width), opaque_out
+
+    features = torch.arange(tokens * packed_width, dtype=torch.float32).reshape(
+        tokens, packed_width
+    )
+    packed = (
+        torch.sin(features * 0.17)
+        + 0.4 * torch.cos(features * 0.07)
+        + features.remainder(11) * 0.11
+    ).to(torch.bfloat16)
+    positions = (
+        torch.tensor([2, 7, 1, 13, 4, 9, 6])[: tokens + 2]
+        if kind == "ordinary"
+        else torch.tensor([[2, 7, 1, 13, 4], [11, 3, 9, 0, 6], [5, 14, 4, 8, 12]])[
+            :, :tokens
+        ]
+    )
+    frequencies = torch.arange(half, dtype=torch.float32)[None, :]
+    angles = (
+        torch.arange(32, dtype=torch.float32)[:, None] * (0.11 + frequencies * 0.07)
+        + frequencies * 0.13
+        + 0.21
+    )
+    inputs = (
+        packed,
+        torch.linspace(-2.25, 0.75, head_size).to(torch.bfloat16),
+        torch.linspace(0.5, -2.0, head_size).to(torch.bfloat16),
+        positions,
+        torch.cat((angles.cos(), angles.sin()), -1).to(torch.bfloat16),
+    )
+    torch._dynamo.mark_static(inputs[0], 1)
+    torch._dynamo.mark_static(inputs[4])
+    if kind != "ordinary":
+        torch._dynamo.mark_static(inputs[3], 0)
+    for weight in inputs[1:3]:
+        torch._dynamo.mark_static(weight)
+    captures, compilations, executions = [], [], []
+    torch._dynamo.reset()
+    compiled = torch.compile(
+        attention_inputs, backend=capture, fullgraph=True, dynamic=True
+    )
+    if target == "llvm-cpu":
+        monkeypatch.setenv("KASHI_IREE_EXECUTION", "native")
+        # Architecture dimensions are fixed even when the token count is dynamic.
+        with torch._dynamo.config.patch(specialize_int=True):
+            compiled(*inputs)
+        (compilation,) = compilations
+        artifacts = compilation.artifact_dir
+        assert compilation.execution_mode == "native"
+        assert any(
+            isinstance(node.target, IreeKernel)
+            for node in compilation.graph.graph.nodes
+        )
+    else:
+        with (
+            torch._dynamo.config.patch(specialize_int=True),
+            pytest.raises(Exception, match="PackedCaptured"),
+        ):
+            compiled(*inputs)
+        (captured,) = captures
+        graph = _packed_rope_metadata_graph(captured, metadata)
+        imported = import_fx(graph)
+        target_options = (
+            {"cuda_target": "sm_80"}
+            if target == "cuda"
+            else {"rocm_target": rocm_target}
+        )
+        with _rocm_linker_path(target == "rocm"):
+            _native.compile_iree(
+                imported.module.operation.get_asm(enable_debug_info=True),
+                str(tmp_path),
+                target=target,
+                **target_options,
+            )
+        artifacts = tmp_path
+    partitioned = ir.Module.parse(
+        (artifacts / "partitioned.mlir").read_text(), ir.Context()
+    )
+    normalizations = 0
+    for function in partitioned.body.operations:
+        operations = [
+            op.operation.name for op in function.regions[0].blocks[0].operations
+        ]
+        count = operations.count("torch.aten.mean.dim")
+        if count:
+            normalizations += count
+            assert "torch.aten.index_select" in operations
+            assert "torch.aten.add.Tensor" in operations
+    assert normalizations == 2
+    driver = (artifacts / "driver.mlir").read_text()
+    if tokens > 1:
+        assert "torch.aten._to_copy" in driver
+    assert "torch.aten.mean.dim" not in driver
+
+    def walk(operation):
+        yield operation
+        for region in operation.regions:
+            for block in region.blocks:
+                for child in block.operations:
+                    yield from walk(child.operation)
+
+    flow = ir.Module.parse((artifacts / "flow.mlir").read_text(), ir.Context())
+    fused = []
+    for executable in flow.body.operations:
+        if executable.operation.name != "flow.executable":
+            continue
+        for function in walk(executable.operation):
+            if function.name != "func.func":
+                continue
+            operations = {op.name for op in walk(function)}
+            if (
+                '"reduction"' in str(function)
+                and {"tensor.extract", "math.rsqrt"} <= operations
+            ):
+                fused.append(function)
+    # Inspect individual dispatch functions, not an executable containing a
+    # standalone norm and a separate rotary kernel. Both Q and K must fuse.
+    assert len(fused) == 2
+    if target == "rocm":
+        assert list(artifacts.glob("kernel_*.hsaco"))
+    if target != "llvm-cpu":
+        return
+
+    expected, normalized, raw = _packed_attention_reference(inputs, kind, geometry)
+    (actual,) = executions
+    for result, width in zip(actual[:2], (q_width, k_width), strict=True):
+        assert result.shape == (tokens, width)
+        assert result.dtype == torch.bfloat16
+    torch.testing.assert_close(actual[:2], expected[:2], rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(actual[2:4], expected[2:4], rtol=0, atol=0)
+    # Returning the written buffer keeps both opaque calls live and verifies
+    # genuine CPU mutation, independently of the packed Q/K reference.
+    opaque_expected = (
+        inputs[1].float()
+        + 2.0 * inputs[2].float()
+        + inputs[0].float().sum(0)[:head_size]
+    )
+    torch.testing.assert_close(actual[4], opaque_expected, rtol=0, atol=0)
+    if kind == "partial-mrope":
+        for result, heads, original in zip(actual[:2], normalized, raw, strict=True):
+            tail = result.view_as(heads)[..., rotary_dim:]
+            torch.testing.assert_close(
+                tail, heads[..., rotary_dim:], rtol=2e-2, atol=2e-2
+            )
+            assert not torch.allclose(
+                tail, original[..., rotary_dim:], rtol=2e-2, atol=2e-2
+            )
+    if metadata == "full-shape":
+        assert tuple(actual[5]) == (tokens, q_width)
+        assert tuple(actual[6]) == (tokens, k_width)
+    elif metadata == "constant-dim":
+        assert actual[5:] == (q_width, k_width)
+    elif metadata == "head-dim":
+        assert actual[5:] == (tokens, tokens)
 
 
 def test_partition_preserves_resource_payload_and_source_location(tmp_path):

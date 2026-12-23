@@ -289,8 +289,8 @@ def generate_qwen(
 
 
 @contextmanager
-def _qwen38_dummy_loader(*, unfused_fp8_activation=False):
-    """Initialize checkpoint tensors and optional activation defusion before packing."""
+def _qwen38_dummy_loader(*, unfused_fp8_activation=False, unfused_qk_norm_rope=False):
+    """Initialize checkpoint tensors and optionally expose ops before packing."""
     from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 
     original = DummyModelLoader.load_weights
@@ -298,10 +298,20 @@ def _qwen38_dummy_loader(*, unfused_fp8_activation=False):
     def load_weights(loader, model, model_config):
         original(loader, model, model_config)
         fill_qwen38_weights(model)
-        if unfused_fp8_activation:
-            # Defuse only activation quantization, preserving native/Marlin GEMMs.
+        if unfused_fp8_activation or unfused_qk_norm_rope:
             for layer in model.language_model.model.layers:
-                layer.mlp.down_proj.requires_unquantized_input = True
+                if unfused_fp8_activation:
+                    # Preserve native/Marlin GEMMs while exposing the activation.
+                    layer.mlp.down_proj.requires_unquantized_input = True
+                if unfused_qk_norm_rope and layer.layer_type == "full_attention":
+                    # Expose normalization instead of vLLM's fused Q/K kernel.
+                    attention = layer.self_attn
+                    attention.use_fused_qk_norm_rope_gate = False
+                    # HIP's registered MRoPE wrapper shares CUDA's Triton kernel
+                    # but exposes the operator to decomposition.
+                    attention.rotary_emb._forward_method = (
+                        attention.rotary_emb.forward_hip
+                    )
 
     # These integration engines disable multiprocessing, so the patch is
     # local to the model load and is restored even if initialization fails.
@@ -386,6 +396,7 @@ def generate_qwen38(
     record_generation=False,
     gpu_device=None,
     unfused_fp8_activation=False,
+    unfused_qk_norm_rope=False,
 ) -> GenerationResult:
     """Generate fixed-token completions from a two-layer Qwen3.8 model.
 
@@ -396,6 +407,8 @@ def generate_qwen38(
         gpu_device: Visible CUDA ordinal, or None for the platform default.
         unfused_fp8_activation: Keep SiLU separate from activation quantization
             without changing the hardware-selected FP8 GEMM implementation.
+        unfused_qk_norm_rope: Expose separate Q/K normalization and registered
+            MRoPE instead of upstream fused/direct-Triton kernels for coverage.
 
     Returns:
         Request token counts and normalized full-vocabulary scores.
@@ -410,7 +423,10 @@ def generate_qwen38(
         kernel_options["additional_config"] = {"gdn_prefill_backend": "triton"}
     with (
         _qwen38_compilable_model(),
-        _qwen38_dummy_loader(unfused_fp8_activation=unfused_fp8_activation),
+        _qwen38_dummy_loader(
+            unfused_fp8_activation=unfused_fp8_activation,
+            unfused_qk_norm_rope=unfused_qk_norm_rope,
+        ),
         _qwen38_cpu_attention_profile(),
     ):
         return generate(

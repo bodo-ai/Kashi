@@ -24,9 +24,11 @@ used to be one `_C.rms_norm`".
   |---|---|---|
   | `_C.rms_norm` | `(result!, input, weight?, epsilon)` | `aten.rms_norm(input, [input.shape[-1]], weight, epsilon)` |
   | `_C.fused_add_rms_norm` | `(input!, residual!, weight?, epsilon)` | `residual' = input + residual`; `input' = aten.rms_norm(residual', ...)` |
-  | `_C.rotary_embedding` | `(positions, query!, key!?, head_size, cos_sin_cache, is_neox, rope_dim_offset=0, inverse=False)` | ATen gather/chunk/mul/add/cat (NeoX-style rotation) |
+  | `_C.rotary_embedding` | `(positions, query!, key!?, head_size, cos_sin_cache, is_neox, rope_dim_offset=0, inverse=False)` | Shared cosine/sine lookup and indexed NeoX channel-pair rotation; channels beyond the cache-defined rotary width remain unchanged |
   | `vllm.mrope` | `(positions, query!, key!, cos_sin_cache, head_size, rotary_dim, section_t, section_h, section_w, interleaved, is_neox_style)` | Shared time/height/width factor lookup, then pairwise position-dependent rotation of query and key components; components beyond `rotary_dim` remain unchanged |
   | `_C.silu_and_mul` | `(result!, input)` | `silu(input[..., :d]) * input[..., d:]` |
+  | `vllm_ir.rms_norm` | `(input, weight?, epsilon, variance_size?) -> output` | FP32 root-mean-square statistics and scaling, cast to weight dtype before the optional gain multiplication, then cast to input dtype |
+  | `vllm_ir.rotary_embedding` and `.maybe_inplace` | `(positions, query, key, head_size, cos_sin_cache, is_neox) -> (query_out, key_out)` | Indexed full- or partial-head rotation with factors cast to each input's dtype before multiplication; `.maybe_inplace` can overwrite query/key and needs the same observable-write checks |
 
 - Tag every op from a decomposition with its origin, so the tag survives
   into IREE's later IR.
@@ -46,11 +48,22 @@ location. Attention compares query vectors with key vectors; each vector is
 divided into independently used groups called heads. The `positions` tensor
 has shape `[3,T]`, with time, height, and width coordinates for `T` tokens.
 Each head has `head_size` components, of which the first `rotary_dim` rotate.
-The three section sizes assign component pairs to position axes, either in
-consecutive sections or interleaved. Query and key share the selected cosine
-and sine factors, but may contain different numbers of heads. See the
+The cache has shape `[P,rotary_dim]`: `P` possible positions, each containing
+`rotary_dim/2` cosines followed by as many sines. A frequency index selects
+one cosine/sine pair, and a section selects which token coordinate supplies
+its cache-row index. The three section sizes count these frequency pairs,
+assigned either consecutively or interleaved. Query and key share the selected
+factors, but may contain different numbers of heads. See the
 [`_mrope` implementation](../../python/src/kashi/decompose.py) for the indexing
 equations, before/after graph example, and original vLLM source reference.
+
+Ordinary RoPE uses one position axis for every frequency pair. For the
+`vllm_ir` form, a one-dimensional positions buffer can exceed the number of
+active tokens; only its prefix is used. Batched positions `[B,S]` flatten to
+`B*S` tokens for the lookup, then query/key recover their original shapes.
+`B` counts independent sequences and `S` counts tokens per sequence. NeoX
+pairing joins opposite halves of the rotated prefix, while GPT-J pairing
+joins adjacent components; the `vllm_ir` form supports both.
 
 ## Non-goals
 
@@ -59,9 +72,10 @@ equations, before/after graph example, and original vLLM source reference.
 - Any IREE pass that reads the tags.
 - A general or pluggable decomposition registry. A small dict keyed on operator
   names is enough.
-- `_C.rotary_embedding` variants Qwen3 doesn't use: `is_neox=False`,
-  `rope_dim_offset != 0`, `inverse=True`, `key=None`, or partial rotary
-  (`cos_sin_cache.shape[-1] != head_size`). These raise `NotImplementedError`.
+- Legacy `_C.rotary_embedding` variants with `is_neox=False`,
+  `rope_dim_offset != 0`, `inverse=True`, or `key=None` raise
+  `NotImplementedError`. Partial rotation is supported: the cache width must
+  be positive, even, and no greater than `head_size`.
 
 ## Anti-goals
 
@@ -71,8 +85,9 @@ equations, before/after graph example, and original vLLM source reference.
   raises `NotImplementedError` instead of guessing. Examples of such aliases:
   a graph input, or the base or a sibling view of the mutated tensor read after
   the op.
-- Changing behavior when the flag is off. Graphs and MLIR must be
-  byte-identical to today's.
+- Decomposing custom calls when the flag is off. Independent importer layout
+  safeguards still apply; see the central
+  [partitioning specification](../partitioning.md#tensor-layout-and-storage-semantics).
 
 ## Approaches considered
 
@@ -88,8 +103,8 @@ equations, before/after graph example, and original vLLM source reference.
    more code for the same result.
 3. **Retrace with vLLM's `forward_native` implementations.** This reuses
    vLLM's reference math, but needs a second trace of the whole model. That
-   changes graph structure beyond these four ops and couples kashi to vLLM
-   layer internals.
+   changes graph structure beyond the supported calls and couples kashi to
+   vLLM layer internals.
 
 Tag carrier: a discardable attribute such as `kashi.decomposed_from` was
 rejected. Torch-to-linalg conversion drops attributes on ops it rewrites.
@@ -118,24 +133,53 @@ For each matching `.default` node:
 
 1. Emit the replacement ATen nodes immediately before it, with `meta["val"]`
    filled in by running each op on the FakeTensor inputs.
-2. **Mutation:** for each mutated argument `m` with new value `m'`, replace
-   every use of `m` that comes *after* the custom op with `m'`. Earlier uses
-   are left alone. This matches the Qwen3 graph, where the mutated tensors are
-   fresh `empty` buffers or views that are only read through that same node
-   afterwards. For example, `rotary_embedding` mutates `q_1`/`k_1`, and later
-   reads are `q_1.view(...)` and `k_1.view(...)`.
-3. **Alias guard:** follow `m`'s chain of `view`/`reshape` producers back to
-   its base. If the base is a placeholder, or the base or any other node
-   derived from it is read after the custom op, raise `NotImplementedError`.
-4. Erase the custom op node. These ops return `()`, so it has no users.
+2. **Argument writes:** for each mutated argument `m` with new value `m'`,
+   replace reads after the custom call with `m'`, leaving earlier reads alone.
+   For already-functional calls, replace their result or query/key tuple
+   selections directly; those values cannot have reads before their producer.
+3. **Alias guard:** reject writes observable through graph inputs or another
+   handle to shared storage, including a base or sibling view read after the
+   call. Functionalizing a call does not waive these checks.
+4. Erase the custom call after its result uses have been redirected. Also erase
+   the obsolete tuple-selection nodes for functional rotary calls.
 
-`rotary_embedding` math, NeoX style with `rotary_dim == head_size`:
-- `cos, sin = cos_sin_cache[positions].chunk(2, -1)`, each unsqueezed to
-  broadcast over heads.
-- `q` is viewed as `[tokens, heads, head_size]` and split into halves
-  `x1, x2`, giving `cat(x1*cos - x2*sin, x2*cos + x1*sin)`. It is then viewed
-  back to the original shape.
-- The same steps apply to `key`.
+### Normalization and precision
+
+RMS normalization divides each last-axis feature vector by its root-mean-square
+magnitude, then optionally multiplies by a learned per-feature weight (gain).
+`epsilon` keeps the denominator nonzero for an all-zero vector. Other axes,
+such as token and head, identify independent vectors. For `vllm_ir.rms_norm`,
+`variance_size` optionally limits the statistics to a prefix of each vector,
+but the resulting scale still applies to every feature.
+
+The `vllm_ir` rule computes statistics and inverse-RMS scaling in FP32 (32-bit
+float), casts to the weight dtype before the gain multiplication, then restores
+the input dtype. BF16 (16-bit bfloat floating point) deliberately rounds away
+fraction bits at that first cast. Ordinary `vllm_ir` RoPE similarly casts its
+cache factors to each input's dtype **before** multiplication. Keeping only a
+final BF16 cast would change both computations. The local FX examples in
+[`decompose.py`](../../python/src/kashi/decompose.py) show these rounding points.
+Removing a partition boundary must not remove a numeric conversion; shared
+layout and conversion rules live in
+[partitioning](../partitioning.md#dtype-conversions).
+
+### Indexed rotation
+
+Both ordinary and multimodal rotary rules reinterpret each query/key as
+`[tokens, heads, head_size]`. For rotary width `R`, the cache supplies `R/2`
+cosine/sine pairs per token. NeoX pairs channel `i` with `i + R/2` in the first
+half, reversing that relationship in the second half; GPT-J pairs neighbors.
+Each pair `(a,b)` becomes `(a*cos - b*sin, b*cos + a*sin)`, then the result
+recovers the original tensor shape. Channels at or beyond `R` are selected
+directly from the input, preserving NaNs and signed zeros in the untouched tail.
+
+The indexed form exposes each channel's own factor and partner without
+slice/concatenation buffers. Tail indices are clamped before lookup because
+`where` evaluates both candidates: selecting the unchanged tail afterward
+would not prevent an out-of-bounds read. This representation enables later
+fusion but does not guarantee a single kernel. Normalization sinking and
+whole-head fusion run on all backends; their ordering and shared partition
+contracts are described in [partitioning](../partitioning.md#pipeline-order).
 
 ### Tag
 
@@ -160,10 +204,10 @@ node's location. That's fine; only real compute ops need to carry the tag.
 
 ## Testing
 
-- Unit tests in `python/tests/test_import_fx.py`, CPU only. vLLM's `_C`
-  schemas load without a GPU. For each of the four ops, build a small FX
-  graph shaped like the Qwen3 trace (an `empty` buffer, the custom op, then a
-  later read), and check:
+- Unit tests in `python/tests/test_decompose.py` and
+  `python/tests/test_import_fx.py`, CPU only. vLLM schemas load without a GPU.
+  For supported calls, build small FX graphs with result buffers or functional
+  tuple results, then check:
   - The normalized graph contains no `_C.*` node and runs eagerly to match a
     plain-PyTorch reference implementation.
   - The imported MLIR, printed with debug info, contains
@@ -173,12 +217,13 @@ node's location. That's fine; only real compute ops need to carry the tag.
   raises `NotImplementedError`.
 - Flag off: existing tests pass unchanged.
 
-## Builder's calls (not decided with the user)
+## Implementation locations
 
-- Where the decomposition code lives: a new `kashi/decompose.py`, or a section
-  of `importer.py`.
-- Exact `NameLoc` string format, as long as it holds the op name and the
-  instance id.
+- [`kashi/decompose.py`](../../python/src/kashi/decompose.py) contains the rules;
+  [`importer.py`](../../python/src/kashi/importer.py) invokes them after ordinary
+  graph normalization.
+- The MLIR location spelling is `kashi.decomposed:<op>#<n>`, retaining the
+  original location as its child.
 
 Verified while planning: an imported `aten.rms_norm` compiles to flow with
 `iree-compile --iree-hal-target-device=cuda`, so no manual fallback is
