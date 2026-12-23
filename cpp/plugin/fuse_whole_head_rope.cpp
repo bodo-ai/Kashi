@@ -321,113 +321,36 @@ Value emitLane(OpBuilder &b, Location loc, const Normalization &norm,
   return select.getResult(0);
 }
 
-/// Replace normalization followed by rotary reads with a whole-head epilogue.
+/// Normalize each pair of RoPE channels with one sum per head.
 //
-// Root-mean-square normalization scales every channel of a head using that
-// vector's mean square. Rotary position encoding, or RoPE, then mixes pairs of
-// channels using position-dependent cosine/sine coefficients. The epilogue is
-// the per-channel computation after the sum-of-squares reduction.
+// RoPE mixes each channel with a partner chosen by an index table. The partner
+// read uses tensor.extract, so ordinary Linalg fusion cannot inline RMSNorm
+// there. Instead, this optimization reads both raw channels and normalizes
+// them in the final linalg.generic. This avoids a full normalized head and
+// separate partner, cosine, and sine gathers by a little repeated math.
 //
-// Tensor.extract in linalg.generic is not
-// an ordinary mapped input, so normal producer/consumer fusion cannot inline
-// normalization at both the current and partner channel positions. Recompute
-// those two normalized scalars from raw inputs using the SAME explicit row
-// sum. This removes the need to materialize a full normalized tensor solely
-// for the partner read.
-//
-// Example (abridged Linalg IR; `...` omits maps, destinations, and scalar
-// math). T counts input tokens, H independent heads, and D channels in each
-// head. For this example D = 128 and F = 32 cosine/sine pairs rotate the first
-// 64 channels; the remaining 64 are normalized without rotation. These are
-// illustrative program dimensions, not model-specific matcher constants.
-// #full maps (t,h,c) -> (t,h,c), #row -> (t,h), #channel -> (c).
-// %raw is [T,H,D] BF16, %gain is [D] FP32, and %sum is [T,H] FP32.
-// %partner_idx and %factor_idx are [D] i64 index tables. %first is a [D] i1
-// sign selector, and %active is a [D] i1 mask selecting the rotary prefix.
-// Reusing these original operands preserves the program's pairing convention
-// and position selection.
+// Pseudocode for one token and head. Each generic runs over channels c.
+// norm(x, w, s) = x * rsqrt(s / head_width + epsilon) * w.
+// rope(x, y, cos, sin, first) = x * cos + (first ? -y : y) * sin.
+// Inactive channels keep their normalized value without rotation.
 //
 // Before:
-//   %wide = linalg.generic ... ins(%raw : tensor<?x?x128xbf16>) {
-//     ^bb0(%x: bf16, %dst: f32):
-//       %xf = arith.extf %x : bf16 to f32
-//       linalg.yield %xf : f32
-//   } -> tensor<?x?x128xf32>
-//   %squares = linalg.generic ... ins(%wide, %wide : ...) {
-//     ... // arith.mulf: square each FP32 channel.
-//   } -> tensor<?x?x128xf32>
-//   %sum = linalg.generic ... ins(%squares : tensor<?x?x128xf32>) {
-//     ... // Sum over c, with a zero-initialized [T,H] destination.
-//   } -> tensor<?x?xf32>
-//   %inverse = linalg.generic ... ins(%sum : tensor<?x?xf32>) {
-//     ... // math.rsqrt(sum / 128.0 + epsilon).
-//   } -> tensor<?x?xf32>
-//   %norm = linalg.generic ... ins(%wide, %inverse, %gain : ...) {
-//     ... // Multiply x * inverse * gain, then arith.truncf to BF16.
-//   } -> tensor<?x?x128xbf16>
-//   %partner = linalg.generic ...
-//       ins(%partner_idx : tensor<128xi64>) outs(%head_tmp : ...) {
-//     ^bb0(%pi: i64, %dst: bf16):
-//       %t = linalg.index 0 : index
-//       %h = linalg.index 1 : index
-//       %p = arith.index_cast %pi : i64 to index
-//       %v = tensor.extract %norm[%t, %h, %p] : tensor<?x?x128xbf16>
-//       linalg.yield %v : bf16
-//   } -> tensor<?x?x128xbf16>
-//   %cos_full = linalg.generic ... ins(%factor_idx : tensor<128xi64>) {
-//     ... // Gather compact %cos[T,F] factors for each output channel.
-//   } -> tensor<?x128xf32>
-//   %sin_full = linalg.generic ... ins(%factor_idx : tensor<128xi64>) {
-//     ... // Gather compact %sin[T,F] factors with the same indices.
-//   } -> tensor<?x128xf32>
-//   %out = linalg.generic ... ins(%norm, %partner, %cos_full, %sin_full,
-//                                 %first, %active : ...) {
-//     ... // Rotate the prefix; select %norm for inactive tail channels.
-//   } -> tensor<?x?x128xbf16>
+//   s        = sum(raw * raw)
+//   n        = generic { norm(raw[c], gain[c], s) }
+//   partner  = generic { n[pidx[c]] }
+//   cos_full = generic { cos[fidx[c]] }
+//   sin_full = generic { sin[fidx[c]] }
+//   out      = generic { active[c] ? rope(n[c], partner[c], cos_full[c],
+//                                         sin_full[c], first[c]) : n[c] }
 //
 // After:
-//   %sum = linalg.generic {indexing_maps = [#full, #row],
-//       iterator_types = ["parallel", "parallel", "reduction"]}
-//       ins(%raw : tensor<?x?x128xbf16>) outs(%zero_rows : tensor<?x?xf32>) {
-//     ^bb0(%x: bf16, %acc: f32):
-//       %xf = arith.extf %x : bf16 to f32
-//       %square = arith.mulf %xf, %xf : f32
-//       %next = arith.addf %square, %acc : f32
-//       linalg.yield %next : f32
-//   } -> tensor<?x?xf32>
-//   %out = linalg.generic {indexing_maps = [#full, #channel, #row,
-//       #channel, #channel, #channel, #channel, #full],
-//       iterator_types = ["parallel", "parallel", "parallel"]}
-//       ins(%raw, %gain, %sum, %first, %partner_idx, %factor_idx, %active :
-//       ...) outs(%head_tmp : tensor<?x?x128xbf16>) {
-//     ^bb0(%x: bf16, %w: f32, %s: f32, %first_lane: i1,
-//          %pi: i64, %fi: i64, %active_lane: i1, %dst: bf16):
-//       ... // Normalize current x using rsqrt(s / 128.0 + epsilon) and w.
-//       %safe_pi = arith.select %active_lane, %pi, %zero : i64
-//       %safe_fi = arith.select %active_lane, %fi, %zero : i64
-//       %t = linalg.index 0 : index
-//       %h = linalg.index 1 : index
-//       %p = arith.index_cast %safe_pi : i64 to index
-//       %f = arith.index_cast %safe_fi : i64 to index
-//       %px = tensor.extract %raw[%t, %h, %p] : tensor<?x?x128xbf16>
-//       %pw = tensor.extract %gain[%p] : tensor<128xf32>
-//       %cos_lane = tensor.extract %cos[%t, %f] : tensor<?x32xf32>
-//       %sin_lane = tensor.extract %sin[%t, %f] : tensor<?x32xf32>
-//       ... // Normalize px with the SAME row sum, then rotate both lanes.
-//       %lane = arith.select %active_lane, %rotated, %normalized_current
-//       linalg.yield %lane : bf16
-//   } -> tensor<?x?x128xbf16>
-//
-// The tail remains normalized, not copied from raw. For nonempty factor rows,
-// inactive lanes use valid substitute indices and select the normalized tail,
-// keeping the epilogue branch-free for GPU distribution and vectorization.
-// Empty or dynamic factor rows retain conditional reads. emitLane preserves
-// BF16 rounding in normalization and rotary products; roundBf16 uses integer
-// RNE arithmetic so later scalar promotion cannot erase those rounding
-// boundaries. Compact factor tables may also have shape [T,1,F]; their
-// broadcast head axis is indexed at zero. Raw heads may already be FP32 after a
-// driver-side copy. Obsolete full-head intermediates are erased only if they
-// have no other users.
+//   s   = sum(raw * raw)
+//   out = generic {
+//     x = norm(raw[c], gain[c], s)
+//     p = pidx[c]; f = fidx[c]
+//     yield active[c] ? rope(x, norm(raw[p], gain[p], s), cos[f], sin[f],
+//                            first[c]) : x
+//   }
 Value buildEpilogue(linalg::GenericOp root, const Normalization &norm,
                     const Rotary &rope, const HeadMaps &maps) {
   OpBuilder b(root);
@@ -443,6 +366,8 @@ Value buildEpilogue(linalg::GenericOp root, const Normalization &norm,
                   : Value{};
   Value epsilon = arith::ConstantFloatOp::create(b, loc, f32, norm.epsilon);
   NormConstants constants{width, epsilon, one};
+  // The maps supply the current channel and its head's sum directly. Pass the
+  // original indices so emitLane can look up the partner and rotary factors.
   SmallVector<Value, 7> operands{
       norm.raw,   norm.weight,          sums,
       rope.first, rope.partner.indices, rope.cos.indices};
@@ -457,6 +382,7 @@ Value buildEpilogue(linalg::GenericOp root, const Normalization &norm,
              b, loc, TypeRange{type}, operands, root.getOutputs(), indexing,
              SmallVector<Iterator, 3>(type.getRank(), Iterator::parallel),
              [&](OpBuilder &nb, Location at, ValueRange args) {
+               // Preserve BF16 rounding in both normalization and rotation.
                Value lane = emitLane(nb, at, norm, rope, args, constants);
                linalg::YieldOp::create(nb, at, lane);
              })
