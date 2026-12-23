@@ -52,7 +52,7 @@ intervals AS (
 """
 
 
-# Get the an estimate for the wall-clock time spent in each inference stage on the GPU.
+# Get the an estimate for the wall-clock time spent in each inference stage.
 #
 # Example output:
 #
@@ -73,7 +73,7 @@ GROUP BY stage;
 )
 
 # Get the an estimate for the time spent in each inference stage on the GPU
-# and approximate kernel counts.
+# and approximate compute kernel counts (excluding copies).
 #
 # Example output:
 #
