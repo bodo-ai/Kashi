@@ -284,10 +284,18 @@ pixi run --locked --no-install test-pantheonsim -k 'sigmoid and not parity'
 
 The task selects `cuda` tests by default and accepts pytest options and node
 IDs. It uses a Linux x86-64 container, which requires x86-64 emulation on
-Apple silicon. The first run downloads the locked CUDA dependencies;
-Docker's BuildKit cache can reuse them on later runs. The runner removes its
-container and temporary image tag when it exits. Local ROCm simulation is
-unavailable until PantheonSim releases HIPK support.
+Apple silicon. The first run downloads the locked dependencies into
+`build/pantheonsim/<platform>/`, outside Docker's storage filesystem, and reuses
+them on later runs. The checkout is mounted read-only; each platform has separate
+writable package and build directories. The runner removes its container and
+temporary image tag when it exits. Pass `--rocm` to use the same
+HIPK-capable PantheonSim image as CI and run ROCm tests on a simulated MI300X:
+
+```sh
+pixi run --locked --no-install test-pantheonsim --rocm python/tests/test_iree_hip.py
+```
+
+These are functional tests, not GPU performance measurements.
 
 ### Coverage
 
