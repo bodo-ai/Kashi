@@ -71,6 +71,9 @@ kashi = { path = ".", editable = true }
 iree-base-compiler = ">=3.14.0"
 iree-base-runtime = ">=3.14.0"
 tabulate = "*"
+# Profile analysis tools
+perfetto = "*"
+tlparse = "*"
 
 [tool.pixi.tasks]
 build = "pixi reinstall --locked kashi"
