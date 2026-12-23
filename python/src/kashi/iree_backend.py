@@ -14,6 +14,7 @@ from iree.compiler import ir
 
 from kashi import _native
 from kashi.importer import _import_fx
+from kashi.iree_dispatch import _KernelManifest
 from kashi.iree_reassembly import (
     IreeKernel,
     _segment_functions,
@@ -155,7 +156,7 @@ def _rocm_target(rocm_target: str | None, source_device: str | None = None) -> s
 def _annotate_kernel_metadata(
     graph: torch.fx.GraphModule,
     artifact_dir: Path,
-    manifest: dict[str, dict[str, dict[str, str]]],
+    manifest: _KernelManifest,
     *,
     kind: str,
 ) -> None:
@@ -164,13 +165,10 @@ def _annotate_kernel_metadata(
         target = node.target
         if not isinstance(target, IreeKernel):
             continue
-        try:
-            kernel = manifest[target.executable][target.export]
-        except KeyError as error:
-            raise RuntimeError(f"Missing linked {kind} kernel: {target}") from error
-        node.meta[f"iree_{kind}_file"] = artifact_dir / kernel["file"]
-        node.meta[f"iree_{kind}_entry"] = kernel["entry"]
-        node.meta["iree_stable_export"] = kernel["stable"]
+        kernel = manifest.record(target.executable, target.export)
+        node.meta[f"iree_{kind}_file"] = artifact_dir / kernel.file
+        node.meta[f"iree_{kind}_entry"] = kernel.entry
+        node.meta["iree_stable_export"] = kernel.stable
 
 
 def _preserve_segment_results(handlers, functions):
@@ -399,7 +397,7 @@ def compile_iree_fx(
     flow_ir = artifact_dir / "flow.mlir"
     vmfb_path = artifact_dir / "module.vmfb"
     kernel_manifest = artifact_dir / "kernel_manifest.json"
-    manifest = json.loads(kernel_manifest.read_text())
+    manifest = _KernelManifest(artifact_dir, "cpu" if cpu else native_mode)
     ptx_files = tuple(sorted(artifact_dir.glob("kernel_*.ptx")))
     hsaco_files = tuple(sorted(artifact_dir.glob("kernel_*.hsaco")))
     kernels_ptx = None
@@ -418,7 +416,9 @@ def compile_iree_fx(
 
     def kernel_factory(executable, export):
         """Bind a flow dispatch to its linked launch metadata."""
-        return create_kernel(executable, export, artifact_dir=artifact_dir)
+        return create_kernel(
+            executable, export, artifact_dir=artifact_dir, manifest=manifest
+        )
 
     handlers = flow_segment_handlers(
         flow_ir.read_text(), device=device, kernel_factory=kernel_factory

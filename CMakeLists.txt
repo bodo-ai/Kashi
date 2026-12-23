@@ -19,12 +19,14 @@ include(cmake/KashiIreeSetup.cmake)
 set(KASHI_LIB_SOURCES
   cpp/lib/cpu_manifest.cpp
   cpp/lib/cuda_manifest.cpp
+  cpp/lib/grid_module.cpp
   cpp/lib/iree_compiler.cpp
   cpp/lib/iree_partition.cpp
+  cpp/lib/kernel_grid.cpp
+  cpp/lib/kernel_layout.cpp
   cpp/lib/kernel_manifest.cpp)
 if(IREE_TARGET_BACKEND_ROCM)
   list(APPEND KASHI_LIB_SOURCES cpp/lib/hip_manifest.cpp)
-  set_property(SOURCE cpp/lib/hip_manifest.cpp APPEND PROPERTY COMPILE_OPTIONS -fno-rtti)
 endif()
 if(KASHI_COVERAGE)
   # Keep every translation unit in the test binary, even if no test calls it.
@@ -45,6 +47,11 @@ else()
     iree::compiler::API::StaticImpl
     iree::compiler::Dialect::Flow::IR
     iree::compiler::Dialect::HAL::IR
+    iree::compiler::Dialect::Stream::IR
+    MLIRAffineToStandard MLIRArithTransforms MLIRArithToLLVM MLIRFuncToLLVM
+    MLIRReconcileUnrealizedCasts MLIRLLVMToLLVMIRTranslation MLIRTargetLLVMIRExport
+    MLIRBuiltinToLLVMIRTranslation
+    LLVMBitReader LLVMBitWriter LLVMOrcJIT LLVMJITLink
     iree::compiler::Dialect::VM::Target::Bytecode
     iree::hal::utils::executable_header
     iree::schemas::cuda_executable_def_c_fbs
@@ -67,7 +74,7 @@ if(IREE_TARGET_BACKEND_ROCM)
   target_compile_definitions(kashi_core PRIVATE KASHI_ENABLE_ROCM_CODEGEN)
   if(NOT KASHI_IREE_SDK_DIR)
     target_link_libraries(kashi_core PRIVATE
-      iree::schemas::hip_executable_def_c_fbs LLVMObject)
+      iree::schemas::hip_executable_def_c_fbs)
   endif()
 endif()
 if(KASHI_MUTATION)

@@ -24,7 +24,13 @@ def cpu_relu_artifacts(tmp_path_factory):
     manifest = json.loads((directory / "kernel_manifest.json").read_text())
     ((executable, exports),) = manifest.items()
     ((export, record),) = exports.items()
-    return directory, executable, export, record
+    assert (directory / "module.vmfb").stat().st_size
+    assert isinstance(record["grid"], list)
+    assert not list(directory.glob("grid.*"))
+    launch_dir = tmp_path_factory.mktemp("cpu-relu-launch")
+    for name in ("kernel_manifest.json", record["file"]):
+        (directory / name).rename(launch_dir / name)
+    return launch_dir, executable, export, record
 
 
 def test_cpu_kernel_executes_linked_export(cpu_relu_artifacts):
@@ -64,7 +70,7 @@ def test_cpu_kernel_rejects_incompatible_tensor(
     """Reject tensors the compiled export cannot safely read as dense host data."""
     directory, executable, export, _ = cpu_relu_artifacts
     kernel = iree_cpu.create_cpu_kernel(executable, export, artifact_dir=directory)
-    with pytest.raises(error, match=message):
+    with pytest.raises(error, match=message) as exc:
         kernel(
             tensor,
             workload=[],
@@ -73,6 +79,7 @@ def test_cpu_kernel_rejects_incompatible_tensor(
             result_dtypes=[torch.float32],
             tied_operands=[-1],
         )
+    assert f"CPU export {executable}::{export}" in str(exc.value)
 
 
 @pytest.mark.parametrize(
@@ -119,12 +126,32 @@ def test_cpu_kernel_rejects_inconsistent_dispatch_metadata(
         kernel(torch.zeros(4), **(metadata | overrides))
 
 
+def test_missing_grid_bitcode_identifies_export(cpu_relu_artifacts, tmp_path):
+    directory, executable, export, record = cpu_relu_artifacts
+    image = record["file"]
+    (tmp_path / image).symlink_to(directory / image)
+    grid = {
+        "file": "grid.bc",
+        "entry": "absent_grid_entry",
+        "workload_count": 1,
+    }
+    (tmp_path / "kernel_manifest.json").write_text(
+        json.dumps({executable: {export: record | {"grid": grid}}})
+    )
+    with pytest.raises(RuntimeError, match="cannot load grid") as error:
+        iree_cpu.create_cpu_kernel(executable, export, artifact_dir=tmp_path)
+    assert f"CPU export {executable}::{export}" in str(error.value)
+    assert grid["file"] in str(error.value)
+    assert grid["entry"] in str(error.value)
+
+
 @pytest.mark.parametrize(
     ("fault", "error", "message"),
     [
         ("library", RuntimeError, r"Cannot load IREE CPU library .*absent-image"),
         ("symbol", RuntimeError, r"0 exports named absent_dispatch"),
         ("bindings", NotImplementedError, r"binding or constant count mismatch"),
+        ("constants", NotImplementedError, r"binding or constant count mismatch"),
     ],
 )
 def test_cpu_image_diagnoses_incompatible_link(
@@ -133,8 +160,10 @@ def test_cpu_image_diagnoses_incompatible_link(
     directory, _, export, record = cpu_relu_artifacts
     path = directory / ("absent-image" if fault == "library" else record["file"])
     symbol = "absent_dispatch" if fault == "symbol" else record["entry"]
+    bindings = len(record["binding_alignments"]) + (fault == "bindings")
+    constants = record["constant_count"] + (fault == "constants")
     with pytest.raises(error, match=message):
-        iree_cpu._cpu_image(path, "", record["stable"], (), 0, 0, export, symbol)
+        iree_cpu._cpu_image(path, symbol, bindings, constants, export)
 
 
 @pytest.mark.parametrize(
@@ -208,6 +237,14 @@ def test_cpu_kernel_rejects_malformed_library_query(
             NotImplementedError,
             r"workgroup dimensions",
             id="zero-block-dimension",
+        ),
+        pytest.param(
+            (1, 1, 65536),
+            (1, 1, 1),
+            0,
+            NotImplementedError,
+            r"workgroup dimensions",
+            id="oversized-cpu-z-count",
         ),
         pytest.param(
             (1, 1, 1),

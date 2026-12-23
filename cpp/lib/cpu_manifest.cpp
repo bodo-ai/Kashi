@@ -1,4 +1,4 @@
-#include "kernel_manifest_detail.h"
+#include "binary_detail.h"
 
 #include "iree/hal/local/executable_library.h"
 #include "llvm/Support/DynamicLibrary.h"
@@ -23,18 +23,15 @@ LogicalResult extractCpuBinary(IREE::HAL::ExecutableBinaryOp binary,
   if (!suffix) {
     return binary.emitError("expected a system LLVM CPU shared library");
   }
-  auto data = dyn_cast<DenseIntElementsAttr>(binary.getData());
-  if (!data || !data.getElementType().isInteger(8) || data.isSplat()) {
-    return binary.emitError("expected a byte array for the CPU executable");
-  }
-  auto file = "kernel_" + std::to_string(nextImage++) + suffix;
-  auto path = directory / file;
-  if (failed(writeFile(binary, path, [&](auto &out) {
-        auto raw = data.getRawData();
-        out.write(raw.data(), raw.size());
-      }))) {
+  auto bytes = binaryBytes(binary, ManifestBackend::CPU);
+  if (!bytes) {
     return failure();
   }
+  auto file = writeImage(binary, directory, nextImage, suffix, *bytes);
+  if (!file) {
+    return failure();
+  }
+  auto path = directory / *file;
   std::string error;
   auto library = llvm::sys::DynamicLibrary::getLibrary(path.c_str(), &error);
   if (!library.isValid()) {
@@ -70,8 +67,12 @@ LogicalResult extractCpuBinary(IREE::HAL::ExecutableBinaryOp binary,
     }
     auto name =
         StringAttr::get(binary.getContext(), exports->names[i]).getValue();
-    if (!locations.try_emplace(name, KernelLocation{file, name}).second) {
-      return binary.emitError("ambiguous serialized CPU export: ") << name;
+    const auto &attrs = exports->attrs[i];
+    KernelLocation location{*file, name, attrs.binding_count,
+                            attrs.constant_count};
+    if (failed(recordLocation(binary, ManifestBackend::CPU, locations, name,
+                              std::move(location)))) {
+      return failure();
     }
   }
   return success();

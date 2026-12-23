@@ -1,247 +1,312 @@
-"""Interpret shared IREE launch metadata from Flow, Stream, and HAL."""
+import json
+import os
+import shutil
 
 import pytest
-from kashi.iree_dispatch import _grid, _offset_constants
+import torch
+from gpu_test_utils import cuda_codegen_only
+from kashi.iree_backend import compile_iree_fx
+from kashi.iree_cpu import create_cpu_kernel
+from kashi.iree_cuda import create_cuda_kernel
+from kashi.iree_dispatch import _create_kernel, _KernelManifest
+from kashi.iree_hip import create_hip_kernel
+from kashi.iree_reassembly import IreeKernel
 
 
-@pytest.mark.parametrize(
-    ("assumption", "offset", "payload"),
-    [
-        (
-            "%pair:2 = util.assume.int %offset<udiv = 16>, %size<umin = 0> : index, index",
-            "%pair#0",
-            "%pair#1",
-        ),
-        (
-            """%pair:2 = util.assume.int
-          %offset[<udiv = 16>, <udiv = 32>],
-          %size<umin = 0>
-          : index, index""",
-            "%pair#0",
-            "%pair#1",
-        ),
-        ("%assumed = util.assume.int %offset[] : index", "%assumed", "%size"),
-        ("%assumed = util.assume.int %offset<udiv = 16> : index", "%assumed", "%size"),
-    ],
-    ids=["single-case", "case-list", "empty-list", "single-result"],
-)
-def test_stream_assumptions_preserve_offset_and_payload_roles(
-    assumption, offset, payload
-):
-    """Reset an independent buffer's byte offset without changing its extent.
+def _record():
+    return {
+        "stable": "kashi_kernel_0",
+        "file": "missing-image.so",
+        "entry": "linked_entry",
+        "arguments": [
+            {"access": "readonly", "shape": [None], "element": "f32"},
+            {"scalar": "index"},
+            {"access": "writeonly", "shape": [None], "element": "f32"},
+        ],
+        "binding_alignments": [64, 16],
+        "constant_count": 4,
+        "offset_words": [1, 2],
+        "workgroup_size": [1, 1, 1],
+        "local_memory_bytes": 0,
+        "grid": [1, 1, 1],
+    }
 
-    IREE's util.assume.int forwards values while attaching compiler promises;
-    it can forward both an allocation offset and a tensor element count in
-    one operation. The offset's udiv promises describe divisibility in bytes;
-    the count is measured in tensor elements. Only the offset becomes zero
-    when Kashi allocates the output separately. Zeroing the count too would
-    change the tensor shape and the number of GPU thread groups launched.
-    """
-    body = f"""
-      %offset = arith.index_castui %arg1 : i32 to index
-      %size = arith.index_castui %arg2 : i32 to index
-      {assumption}
-      %out = stream.binding.subspan %arg0[{offset}] : !stream.binding -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<?xf32>>{{{payload}}}
-      %workload = iree_tensor_ext.dispatch.workload.ordinal {payload}, 0 : index
-      return
-    """
-    binding_args, constant_indices = {0}, {1: 0, 2: 1}
-    assert _offset_constants(body, binding_args, constant_indices, "test") == {0}
 
-    invalid = body.replace(f"ordinal {payload}", f"ordinal {offset}")
+def _write_manifest(directory, record):
+    (directory / "kernel_manifest.json").write_text(
+        json.dumps({"original": {"alias": record}})
+    )
+
+
+@pytest.mark.parametrize("field", _record())
+def test_missing_metadata_requires_recompilation(tmp_path, field):
+    record = _record()
+    del record[field]
+    _write_manifest(tmp_path, record)
     with pytest.raises(
-        NotImplementedError, match="stream offset also used in computation"
+        RuntimeError, match=rf"CPU export original::alias:.*{field}.*recompile"
     ):
-        _offset_constants(invalid, binding_args, constant_indices, "test")
+        create_cpu_kernel("original", "alias", artifact_dir=tmp_path)
 
 
 @pytest.mark.parametrize(
-    ("op", "lhs", "rhs", "flags", "expected"),
+    ("field", "value"),
     [
-        ("addi", 7, 0, "", 7),
-        ("subi", 7, 3, "", 4),
-        ("muli", 7, 3, "", 21),
-        ("muli", 7, 3, " overflow<nsw, nuw>", 21),
-        ("divui", 7, 3, "", 2),
-        ("ceildivui", 7, 3, "", 3),
-        ("minui", 7, 3, "", 3),
-        ("maxui", 7, 3, "", 7),
+        ("file", ""),
+        ("file", "../kernel.so"),
+        ("entry", "linked\0suffix"),
+        ("entry", None),
+        ("stable", 42),
+        ("arguments", {}),
+        ("arguments", [None]),
+        ("arguments", [{"scalar": "f64"}]),
+        ("arguments", [{"scalar": "i32", "access": "readonly"}]),
+        ("arguments", [{"access": "read", "shape": [], "element": "f32"}]),
+        ("arguments", [{"access": "readonly", "shape": [-1], "element": "f32"}]),
+        ("arguments", [{"access": "readonly", "shape": [True], "element": "i8"}]),
+        ("arguments", [{"access": "readonly", "shape": [], "element": "i4"}]),
+        ("binding_alignments", [64]),
+        ("binding_alignments", [64, 0]),
+        ("binding_alignments", [3, 16]),
+        ("binding_alignments", [True, 16]),
+        ("binding_alignments", [1 << 64, 16]),
+        ("constant_count", 3),
+        ("constant_count", 5),
+        ("constant_count", -1),
+        ("constant_count", 1 << 32),
+        ("offset_words", [0, 0]),
+        ("offset_words", [2, 1]),
+        ("offset_words", [-1, 1]),
+        ("offset_words", [0, 4]),
+        ("workgroup_size", [1, 2]),
+        ("workgroup_size", [0, 1, 1]),
+        ("workgroup_size", [1, 1 << 32, 1]),
+        ("local_memory_bytes", -1),
+        ("grid", [1, 2]),
+        ("grid", [-1, 0, 0]),
+        ("grid", [0, 1 << 32, 1]),
+        ("grid", [1, 1, 1.5]),
+        ("grid", {"file": "grid.so", "entry": "grid", "workload_count": 1}),
+        ("grid", {"file": "grid.o", "entry": "grid", "workload_count": 1}),
+        ("grid", {"file": "grid.bc", "entry": "grid"}),
+        ("grid", {"file": "grid.bc", "entry": "grid", "workload_count": -1}),
+        ("grid", {"file": "", "entry": "grid", "workload_count": 1}),
+        ("grid", {"file": "grid.bc", "entry": "", "workload_count": 1}),
     ],
 )
-def test_workgroup_grid_arithmetic(op, lhs, rhs, flags, expected):
-    """Interpret IREE grid arithmetic without evaluating unrelated divisions."""
-    body = f"""
-      %result = arith.{op} %lhs, %rhs{flags} : index
-      %one = arith.constant 1 : index
-      hal.return %result, %one, %one : index, index, index
-    """
-    args = ["%device: !hal.device", "%lhs: index", "%rhs: index"]
-    assert _grid(args, body, {}, [lhs, rhs], "test") == (expected, 1, 1)
+def test_invalid_layout_rejected_before_loading_images(tmp_path, field, value):
+    _write_manifest(tmp_path, _record() | {field: value})
+    with pytest.raises(
+        RuntimeError, match=rf"CPU export original::alias:.*{field}.*recompile"
+    ):
+        create_cpu_kernel("original", "alias", artifact_dir=tmp_path)
 
 
-@pytest.mark.parametrize("flags", ["nsw", "nuw", "nsw, nuw"])
-def test_workgroup_grid_arithmetic_with_overflow_flags(flags):
-    """Signed/unsigned no-overflow promises must not change valid launch counts.
-
-    nsw and nuw mean the result fits the corresponding integer representation.
-    For the valid input here, multiplying by two still launches fourteen
-    workgroups, the GPU's groups of threads, regardless of those annotations.
-    """
-    body = f"""
-      %one = arith.constant 1 : index
-      %two = arith.constant 2 : index
-      %result = arith.muli %size, %two overflow<{flags}> : index
-      hal.return %result, %one, %one : index, index, index
-    """
-    args = ["%device: !hal.device", "%size: index"]
-    assert _grid(args, body, {}, [7], "test") == (14, 1, 1)
-
-
-@pytest.mark.parametrize(("predicate", "expected"), [("slt", 1), ("ult", 2)])
-def test_workgroup_grid_comparison_uses_index_signedness(predicate, expected):
-    """An all-ones index is below zero only for a signed comparison."""
-    body = f"""
-      %one = arith.constant 1 : index
-      %two = arith.constant 2 : index
-      %condition = arith.cmpi {predicate}, %lhs, %rhs : index
-      %result = arith.select %condition, %one, %two : index
-      hal.return %result, %one, %one : index, index, index
-    """
-    args = ["%device: !hal.device", "%lhs: index", "%rhs: index"]
-    assert _grid(args, body, {}, [-1, 0], "test") == (expected, 1, 1)
-
-
-@pytest.mark.parametrize("op", ["divui", "ceildivui"])
-def test_workgroup_grid_rejects_zero_divisor(op):
-    """An invalid divisor must not produce an incorrect launch grid."""
-    body = f"%result = arith.{op} %lhs, %rhs : index"
-    args = ["%device: !hal.device", "%lhs: index", "%rhs: index"]
-    with pytest.raises(NotImplementedError, match="workgroup divisor 0"):
-        _grid(args, body, {}, [7, 0], "test")
+@pytest.mark.parametrize("manifest", [None, "{", "[]", '{"original": {"alias": []}}'])
+def test_unreadable_manifest_reports_requested_export(tmp_path, manifest):
+    if manifest is not None:
+        (tmp_path / "kernel_manifest.json").write_text(manifest)
+    with pytest.raises(RuntimeError, match="CPU export original::alias:.*recompile"):
+        create_cpu_kernel("original", "alias", artifact_dir=tmp_path)
 
 
 @pytest.mark.parametrize(
-    ("op", "expressions", "expected"),
+    ("create", "backend", "file"),
     [
-        ("apply", ["(d0 + 1) * 2 - s0"], 13),
-        ("apply", ["d0 floordiv s0"], 2),
-        ("apply", ["d0 ceildiv s0"], 3),
-        ("apply", ["d0 mod s0"], 1),
-        ("apply", ["-d0 + 10"], 3),
-        ("min", ["d0 + 1", "d0 ceildiv s0"], 3),
-        ("max", ["d0 + 1", "d0 ceildiv s0"], 8),
+        (create_cuda_kernel, "CUDA", "missing.ptx"),
+        (create_hip_kernel, "HIP", "missing.hsaco"),
     ],
 )
-def test_workgroup_grid_affine_expressions(op, expressions, expected):
-    """Preserve affine precedence and rounding in generated launch sizes."""
-    body = f"""
-      %result = affine.{op} #grid(%lhs)[%rhs]
-      %one = arith.constant 1 : index
-      hal.return %result, %one, %one : index, index, index
-    """
-    args = ["%device: !hal.device", "%lhs: index", "%rhs: index"]
-    maps = {"#grid": (["d0"], ["s0"], expressions)}
-    assert _grid(args, body, maps, [7, 3], "test") == (expected, 1, 1)
+def test_gpu_image_error_identifies_original_export(tmp_path, create, backend, file):
+    _write_manifest(tmp_path, _record() | {"file": file})
+    with pytest.raises(
+        RuntimeError, match=rf"{backend} export original::alias:.*{file}"
+    ):
+        create("original", "alias", artifact_dir=tmp_path)
 
 
-@pytest.mark.parametrize(
-    "expression", ["d0 floordiv 0", "d1 + 1", "d0 / 2", "d0 +", "(d0 + 1", "d0 1"]
+def _bind(tmp_path, launch, **fields):
+    _write_manifest(tmp_path, _record() | fields)
+    manifest = _KernelManifest(tmp_path, "cpu")
+    record = manifest.record("original", "alias")
+    return _create_kernel(record, manifest.grid(record), None, launch)
+
+
+def test_offsets_do_not_shift_scalars_tied_bindings_or_output_alignment(tmp_path):
+    def launch(image, entry, shared, grid, block, bindings, constants, export):
+        assert constants == [0xFFFFFFFF, 0, 0x89ABCDEF, 0x12345678, 0, 0x3FC00000, 7, 1]
+        source, target = bindings
+        assert target.data_ptr() % 4096 == 0
+        target.copy_(source)
+        source.add_(1)
+
+    kernel = _bind(
+        tmp_path,
+        launch,
+        arguments=[
+            {"scalar": "i32"},
+            {"access": "readwrite", "shape": [None], "element": "i8"},
+            {"scalar": "i64"},
+            {"scalar": "f32"},
+            {"scalar": "index"},
+            {"access": "writeonly", "shape": [None], "element": "i8"},
+        ],
+        binding_alignments=[64, 4096],
+        constant_count=8,
+        offset_words=[1, 4],
+    )
+    options = {
+        "workload": [],
+        "argument_dims": [4],
+        "result_shapes": [[4], [4]],
+        "result_dtypes": [torch.uint8, torch.uint8],
+        "tied_operands": [1, -1],
+    }
+    storage = torch.arange(5, dtype=torch.uint8)
+    scalars = (0x1234567889ABCDEF, 1.5, (1 << 32) + 7)
+    with pytest.raises(
+        NotImplementedError, match="CPU export original::alias:.*alignment 64"
+    ):
+        kernel(-1, storage[1:], *scalars, **options)
+    torch.testing.assert_close(storage, torch.arange(5, dtype=torch.uint8))
+    source = storage[:4]
+    tied, out = kernel(-1, source, *scalars, **options)
+    assert tied is source
+    torch.testing.assert_close(out, torch.arange(4, dtype=torch.uint8))
+    torch.testing.assert_close(tied, out + 1)
+
+
+def test_scalar_only_dispatch_and_empty_grid(tmp_path):
+    launches = []
+
+    def launch(image, entry, shared, grid, block, bindings, constants, export):
+        launches.append((grid, tuple(bindings), tuple(constants)))
+
+    fields = {
+        "arguments": [{"scalar": "i32"}],
+        "binding_alignments": [],
+        "constant_count": 1,
+        "offset_words": [],
+    }
+    options = {
+        "workload": [],
+        "argument_dims": [],
+        "result_shapes": [],
+        "result_dtypes": [],
+        "tied_operands": [],
+    }
+    for grid in ([1, 0, 1], [1, 1, 0], [(1 << 32) - 1, 1, 1]):
+        kernel = _bind(tmp_path, launch, grid=grid, **fields)
+        assert kernel(-2, **options) == ()
+    assert launches == [(((1 << 32) - 1, 1, 1), (), (0xFFFFFFFE,))]
+    for arg in (torch.tensor(2), 2.5, 1 << 32, -(1 << 31) - 1):
+        with pytest.raises(NotImplementedError, match="i32 scalar"):
+            kernel(arg, **options)
+
+
+def _compile_mixed(tmp_path, **target):
+    class Model(torch.nn.Module):
+        def forward(self, x, y, z):
+            return torch.relu(x), -y, torch.abs(z)
+
+    args = (torch.zeros(31), torch.zeros(57), torch.zeros(8))
+    shapes = ({0: torch.export.Dim("x_size")}, {0: torch.export.Dim("y_size")}, None)
+    graph = torch.export.export(Model(), args, dynamic_shapes=shapes).graph_module
+    compiled = compile_iree_fx(graph, output_dir=tmp_path, **target)
+    assert compiled.vmfb_path.stat().st_size
+    return compiled
+
+
+def _launch_files(compiled, directory, backend):
+    manifest_path = compiled.kernel_manifest
+    exports = json.loads(manifest_path.read_text())
+    records = [record for group in exports.values() for record in group.values()]
+    grids = [record["grid"] for record in records if isinstance(record["grid"], dict)]
+    assert len(grids) >= 2 and len(grids) < len(records)
+    assert {grid["file"] for grid in grids} == {"grid.bc"}
+    assert len({grid["entry"] for grid in grids}) == len(grids)
+    shutil.copy(manifest_path, directory)
+    for file in {record["file"] for record in records} | {"grid.bc"}:
+        shutil.copy(compiled.artifact_dir / file, directory)
+    manifest = _KernelManifest(directory, backend)
+    for executable, group in exports.items():
+        for export, record in group.items():
+            if isinstance(record["grid"], dict):
+                assert record["grid"]["workload_count"] == 1
+                description = manifest.record(executable, export)
+                grid = manifest.grid(description)
+                assert 0 in grid([0])
+                assert grid([1]) == (1, 1, 1)
+                assert all(grid([1 << 32]))
+                for workload in ([], [1, 2], [1.5], [1 << 63], [-(1 << 63) - 1]):
+                    with pytest.raises(ValueError, match="workload") as error:
+                        grid(workload)
+                    assert f"{executable}::{export}" in str(error.value)
+    return manifest
+
+
+def test_grid_bitcode_errors_and_callable_lifetime(tmp_path):
+    grid = {"file": "grid.bc", "entry": "missing_grid", "workload_count": 1}
+    _write_manifest(tmp_path, _record() | {"grid": grid})
+    manifest = _KernelManifest(tmp_path, "cpu")
+    record = manifest.record("original", "alias")
+    path = tmp_path / "grid.bc"
+    path.write_bytes(b"not bitcode")
+    with pytest.raises(RuntimeError, match="original::alias:.*grid.bc.*missing_grid"):
+        manifest.grid(record)
+    compiled = _compile_mixed(tmp_path / "compiled")
+    shutil.copy(compiled.artifact_dir / "grid.bc", path)
+    with pytest.raises(RuntimeError, match="original::alias:.*grid.bc.*missing_grid"):
+        create_cpu_kernel("original", "alias", artifact_dir=tmp_path, manifest=manifest)
+    exports = json.loads(compiled.kernel_manifest.read_text())
+    grid = next(
+        item["grid"]
+        for group in exports.values()
+        for item in group.values()
+        if isinstance(item["grid"], dict)
+    )
+    _write_manifest(tmp_path, _record() | {"grid": grid})
+    manifest = _KernelManifest(tmp_path, "cpu")
+    function = manifest.grid(manifest.record("original", "alias"))
+    del manifest
+    path.unlink()
+    assert function([1]) == (1, 1, 1)
+
+
+def test_mixed_cpu_exports_execute_without_phase_or_runtime_reads(tmp_path):
+    compiled = _compile_mixed(tmp_path)
+    directory = tmp_path / "launch"
+    directory.mkdir()
+    manifest = _launch_files(compiled, directory, "cpu")
+    for node in compiled.graph.graph.nodes:
+        if isinstance(node.target, IreeKernel):
+            node.target = create_cpu_kernel(
+                node.target.executable,
+                node.target.export,
+                artifact_dir=directory,
+                manifest=manifest,
+            )
+    compiled.graph.recompile()
+    shutil.rmtree(directory)
+    for size in (0, 1, 63, 64, 65, 4097):
+        x = torch.linspace(-2, 2, size)
+        y = torch.linspace(-3, 3, 4097 - size)
+        z = torch.arange(-4, 4, dtype=torch.float32)
+        torch.testing.assert_close(compiled.graph(x, y, z), (x.relu(), -y, z.abs()))
+
+
+@cuda_codegen_only
+def test_cuda_dynamic_grids_execute_on_host(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", "")
+    compiled = _compile_mixed(tmp_path, cuda_target="sm_80")
+    _launch_files(compiled, tmp_path, "cuda")
+
+
+@pytest.mark.rocm
+@pytest.mark.skipif(
+    not torch.version.hip and os.environ.get("KASHI_TEST_ROCM_COMPILER") != "1",
+    reason="ROCm-enabled embedded compiler required",
 )
-def test_workgroup_grid_rejects_invalid_affine_expressions(expression):
-    """Bad affine metadata cannot silently launch an incorrect grid."""
-    body = "%result = affine.apply #grid(%lhs)"
-    args = ["%device: !hal.device", "%lhs: index"]
-    maps = {"#grid": (["d0"], [], [expression])}
-    with pytest.raises(NotImplementedError, match="affine"):
-        _grid(args, body, maps, [7], "test")
-
-
-@pytest.mark.parametrize("count", [-1, 1 << 32])
-def test_workgroup_grid_rejects_counts_outside_driver_range(count):
-    """Reject counts that would wrap or truncate in a native launch."""
-    args = ["%device: !hal.device", "%size: index"]
-    body = "hal.return %size, %size, %size : index, index, index"
-    with pytest.raises(NotImplementedError, match="workgroup grid"):
-        _grid(args, body, {}, [count], "test")
-
-
-@pytest.mark.parametrize(
-    ("body", "maps", "error"),
-    [
-        (
-            "hal.return %size, %size, %unknown : index, index, index",
-            {},
-            "workgroup value",
-        ),
-        ("%result = affine.apply #map(%size)", {}, "affine map #map"),
-        (
-            "%result = affine.apply #map(%size)",
-            {"#map": (["d0", "d1"], [], ["d0 + d1"])},
-            "affine map operands",
-        ),
-        ("%result = arith.constant 1 : index", {}, "without hal.return"),
-    ],
-    ids=["undefined-result", "undefined-map", "missing-map-operand", "missing-return"],
-)
-def test_workgroup_grid_rejects_incomplete_count_region(body, maps, error):
-    """Malformed compiler metadata must not yield a plausible but incorrect grid."""
-    args = ["%device: !hal.device", "%size: index"]
-    with pytest.raises(NotImplementedError, match=error):
-        _grid(args, body, maps, [1], "test")
-
-
-@pytest.mark.parametrize(
-    ("assume", "offset", "workload"),
-    [
-        ("%2 = util.assume.int %0[<umin = 0>, <udiv = 64>] : index", "%2", "%1"),
-        (
-            """%2:3 = util.assume.int
-              %1[],
-              %0[<umin = 0>, <udiv = 64>],
-              %1<umin = 1, umax = 64>
-            : index, index, index""",
-            "%2#1",
-            "%2#2",
-        ),
-    ],
-    ids=["single-result", "grouped-results"],
-)
-def test_stream_assumptions_preserve_offset_and_workload(assume, offset, workload):
-    """Zero only the allocation offset even when IREE attaches assumptions."""
-    body = f"""
-      %0 = arith.index_castui %arg0 : i32 to index
-      %1 = arith.index_castui %arg2 : i32 to index
-      {assume}
-      %3 = iree_tensor_ext.dispatch.workload.ordinal {workload}, 0 : index
-      %4 = stream.binding.subspan %arg1[{offset}] : !stream.binding -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<?xbf16>>{{%3}}
-      return
-    """
-    binding_args, constant_indices = {1, 3}, {0: 0, 2: 1}
-    assert _offset_constants(body, binding_args, constant_indices, "entry") == {0}
-
-    # If the same constant also drives the launch workload, it cannot be zeroed.
-    shared = body.replace(f"workload.ordinal {workload}", f"workload.ordinal {offset}")
-    with pytest.raises(NotImplementedError, match="stream offset also used"):
-        _offset_constants(shared, binding_args, constant_indices, "entry")
-
-
-def test_stream_offset_analysis_with_multi_result_generic():
-    """Offset-only constants are correctly identified with multi-result Linalg ops."""
-    body = """
-      %offset = arith.index_castui %arg1 : i32 to index
-      %size = arith.index_castui %arg2 : i32 to index
-      %out = stream.binding.subspan %arg0[%offset] : !stream.binding -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<?xindex>>{%size}
-      %empty = tensor.empty(%size) : tensor<?xindex>
-      %pair:2 = linalg.generic {indexing_maps = [#map, #map1, #map1], iterator_types = ["parallel"]} ins(%size : index) outs(%empty, %empty : tensor<?xindex>, tensor<?xindex>) {
-      ^bb0(%in: index, %a: index, %b: index):
-        linalg.yield %in, %in : index, index
-      } -> (tensor<?xindex>, tensor<?xindex>)
-      iree_tensor_ext.dispatch.tensor.store %pair#1, %out, offsets = [0], sizes = [%size], strides = [1] : tensor<?xindex> -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<?xindex>>{%size}
-      return
-    """
-    binding_args, constant_indices = {0}, {1: 0, 2: 1}
-    assert _offset_constants(body, binding_args, constant_indices, "test") == {0}
-
-    shared = body.replace("ins(%size : index)", "ins(%offset : index)")
-    with pytest.raises(NotImplementedError, match="stream offset also used"):
-        _offset_constants(shared, binding_args, constant_indices, "test")
+def test_hip_dynamic_grids_execute_on_host(tmp_path):
+    compiled = _compile_mixed(tmp_path, rocm_target="gfx942")
+    _launch_files(compiled, tmp_path, "hip")

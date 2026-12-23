@@ -29,7 +29,11 @@
 
 namespace {
 namespace fs = std::filesystem;
+using kashi::ElementKind;
 using kashi::IreeBackend;
+using kashi::ScalarKind;
+using kashi::TensorAccess;
+using kashi::TensorArgument;
 
 /// Read the bytes at `path` unchanged, failing the test if it cannot be opened.
 std::string readBinaryFile(const fs::path &path) {
@@ -618,7 +622,14 @@ TEST_CASE("CPU manifest resolves both exports from a shared library") {
 
   REQUIRE(mlir::succeeded(kashi::writeCpuManifest(
       *module, artifacts.directory,
-      {{"original", "second", "fixture_dispatch_second"},
+      {{"original",
+        "second",
+        "fixture_dispatch_second",
+        {TensorArgument{ElementKind::F32, TensorAccess::ReadOnly, {-1, 8}},
+         ScalarKind::Index},
+        {16},
+        3,
+        {1}},
        {"original", "first", "fixture_dispatch_first"}})));
   auto json = llvm::json::parse(artifacts.read("kernel_manifest.json"));
   REQUIRE(static_cast<bool>(json));
@@ -636,7 +647,46 @@ TEST_CASE("CPU manifest resolves both exports from a shared library") {
   CHECK(second->getString("stable") == "fixture_dispatch_second");
   CHECK(first->getString("file") == cpuImageName);
   CHECK(second->getString("file") == cpuImageName);
+  CHECK(first->getArray("binding_alignments")->empty());
+  CHECK(first->getInteger("constant_count") == 0);
+  CHECK(second->getArray("binding_alignments")->front().getAsInteger() == 16);
+  CHECK(second->getInteger("constant_count") == 3);
+  CHECK(second->getArray("offset_words")->front().getAsInteger() == 1);
+  auto *arguments = second->getArray("arguments");
+  REQUIRE(arguments);
+  REQUIRE(arguments->size() == 2);
+  auto *tensor = arguments->front().getAsObject();
+  REQUIRE(tensor);
+  CHECK(tensor->getString("element") == "f32");
+  CHECK(tensor->getString("access") == "readonly");
+  CHECK(tensor->getArray("shape")->front().getAsNull().has_value());
+  CHECK(tensor->getArray("shape")->back().getAsInteger() == 8);
+  CHECK(arguments->back().getAsObject()->getString("scalar") == "index");
   CHECK(artifacts.read(cpuImageName) == bytes);
+}
+
+TEST_CASE("CPU manifest rejects inconsistent linked dispatch records") {
+  CpuFixtureMode mode("");
+  Artifacts artifacts;
+  mlir::MLIRContext context;
+  auto module =
+      makeCpuExecutable(context, readBinaryFile(KASHI_CPU_MANIFEST_FIXTURE));
+  kashi::KernelIdentity record{
+      "original",
+      "second",
+      "fixture_dispatch_second",
+      {ScalarKind::I64,
+       TensorArgument{ElementKind::F32, TensorAccess::WriteOnly, {8}}},
+      {16},
+      3,
+      {1}};
+  SECTION("binding count") { record.alignments.clear(); }
+  SECTION("constant word count") { record.constantWordCount = 2; }
+  SECTION("bad stream alignment") { record.alignments[0] = 12; }
+  SECTION("unmatched symbol") { record.stableName = "missing"; }
+  REQUIRE(mlir::failed(
+      kashi::writeCpuManifest(*module, artifacts.directory, {record})));
+  CHECK_FALSE(fs::exists(artifacts.directory / "kernel_manifest.json"));
 }
 
 TEST_CASE("CPU manifest rejects malformed executable binaries") {
@@ -758,33 +808,20 @@ module {
 }
 #endif
 
-TEST_CASE("CUDA manifest resolves entries in the selected serialized image") {
-  constexpr auto entry = ".visible .entry/* split */\n kernel() { ret; }\n";
+TEST_CASE("CUDA manifest checks module indices and serialized entry names") {
+  constexpr auto ptx = ".visible .entry kernel() { ret; }\n";
   struct Scenario {
-    std::string_view ptx;
-    uint32_t ordinal;
+    uint32_t moduleIndex;
+    std::string_view kernel;
     bool resolves;
-    std::string_view kernel = "kernel";
   };
-  for (const auto &[ptx, ordinal, resolves, kernel] :
-       {Scenario{entry, 0, true}, Scenario{entry, 1, false},
-        Scenario{"/* .entry kernel() */\n.entry other() { ret; }\n", 0, false},
-        Scenario{".file 1 \"a .entry kernel() b\"\n", 0, false},
-        Scenario{".entrypoint kernel() {}", 0, false},
-        Scenario{".entry x", 0, true, "x"},
-        Scenario{".entry _x() {}", 0, true, "_x"},
-        Scenario{".entry _() {}", 0, false, "_"},
-        Scenario{"// .entry kernel() {}", 0, false},
-        Scenario{".func other() {{ } .entry kernel() {}}", 0, false},
-        Scenario{".func other() {{}} .entry kernel() {}", 0, true},
-        Scenario{"} .entry kernel() {}", 0, true},
-        Scenario{R"ptx(.file 1 "a\" .entry kernel() {}")ptx", 0, false},
-        Scenario{R"ptx(.file 1 "a\\" .entry kernel() {})ptx", 0, true},
-        Scenario{R"ptx(.file 1 "a .entry kernel() {}\)ptx", 0, false}}) {
-    CAPTURE(ptx, ordinal, kernel);
+  for (const auto &[moduleIndex, kernel, resolves] :
+       {Scenario{0, "kernel", true}, Scenario{1, "kernel", false},
+        Scenario{0, "", false}, Scenario{0, {"a\0b", 3}, false}}) {
+    CAPTURE(moduleIndex, kernel);
     Artifacts artifacts;
     mlir::MLIRContext context;
-    auto module = makeCudaExecutable(context, ptx, ordinal, kernel);
+    auto module = makeCudaExecutable(context, ptx, moduleIndex, kernel);
 
     std::string diagnostic;
     mlir::ScopedDiagnosticHandler handler(
@@ -806,9 +843,11 @@ TEST_CASE("CUDA manifest resolves entries in the selected serialized image") {
       auto *exported = original->getObject("exported");
       REQUIRE(exported);
       REQUIRE(exported->getString("stable") == "stable");
+      REQUIRE(exported->getString("entry") == llvm::StringRef(kernel));
     } else {
       REQUIRE(mlir::failed(result));
-      REQUIRE(diagnostic == "serialized CUDA export has no matching PTX entry");
+      REQUIRE(diagnostic ==
+              "invalid serialized CUDA module index or entry name");
       REQUIRE(!fs::exists(manifest));
     }
   }

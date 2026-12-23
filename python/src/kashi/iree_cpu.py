@@ -1,10 +1,9 @@
 """Launch IREE LLVM-CPU executable exports synchronously on host tensors."""
 
 import ctypes
-import re
 from pathlib import Path
 
-from kashi.iree_dispatch import _alignment, _create_kernel, _metadata, _unsupported
+from kashi.iree_dispatch import _create_kernel, _KernelManifest
 
 
 # These structures are the pinned IREE executable_library.h v0.6 ABI, not the
@@ -114,17 +113,12 @@ IREE_PAGE_SIZE = 4096
 IREE_PAGE_SIZE_SUB_1 = IREE_PAGE_SIZE - 1
 
 
-def _cpu_image(
-    path, target, stable, stream_args, binding_count, constant_count, export, symbol
-):
-    """Resolve an export through the library query, checking the public ABI."""
-    aligns = []
-    for arg in stream_args[:binding_count]:
-        attrs = re.search(r"\{([^{}]*)\}", arg)
-        aligns.append(
-            _alignment(attrs.group(1) if attrs else "", r"stream\.alignment", export)
-        )
+def _unsupported(export, what):
+    raise NotImplementedError(f"IREE CPU export {export}: unsupported {what}")
 
+
+def _cpu_image(path, symbol, binding_count, constant_count, export):
+    """Resolve an export through the library query, checking the public ABI."""
     # Dispatch pointers and export attributes below point into the loaded
     # image, so the CDLL is returned with them. ctypes never dlcloses, so the
     # code stays mapped even after the artifact directory is deleted.
@@ -132,7 +126,9 @@ def _cpu_image(
         library = ctypes.CDLL(str(path.resolve()))
         query = library.iree_hal_executable_library_query
     except (OSError, AttributeError) as error:
-        raise RuntimeError(f"Cannot load IREE CPU library {path}: {error}") from error
+        raise RuntimeError(
+            f"Cannot load IREE CPU library {path} for {export}: {error}"
+        ) from error
     query.argtypes = [ctypes.c_uint32, ctypes.POINTER(_Environment)]
     query.restype = ctypes.POINTER(ctypes.POINTER(_Header))
     # Pass an all-zero environment: no imports, specialization constants, or
@@ -143,7 +139,9 @@ def _cpu_image(
     environment = _Environment()
     result = query(6, ctypes.byref(environment))
     if not result or not result[0]:
-        raise RuntimeError(f"IREE CPU library {path} does not provide ABI v0.6")
+        raise RuntimeError(
+            f"IREE CPU library {path} for {export} does not provide ABI v0.6"
+        )
     header = result[0].contents
     if header.version != 6 or header.features or header.sanitizer:
         _unsupported(
@@ -158,16 +156,19 @@ def _cpu_image(
         _unsupported(export, "CPU library imports or specialization constants")
     exports = table.exports
     if not exports.count or not exports.ptrs or not exports.attrs or not exports.names:
-        raise RuntimeError(f"IREE CPU library {path} has an incomplete export table")
-    matches = [i for i in range(exports.count) if exports.names[i] == symbol.encode()]
+        raise RuntimeError(
+            f"IREE CPU library {path} for {export} has an incomplete export table"
+        )
+    name = symbol.encode()
+    matches = [i for i in range(exports.count) if exports.names[i] == name]
     if len(matches) != 1:
         raise RuntimeError(
-            f"IREE CPU library {path} has {len(matches)} exports named {symbol}"
+            f"IREE CPU library {path} for {export} has {len(matches)} exports named {symbol}"
         )
     ordinal = matches[0]
     attrs = exports.attrs[ordinal]
     if not exports.ptrs[ordinal]:
-        raise RuntimeError(f"IREE CPU export {symbol} has a null function pointer")
+        raise RuntimeError(f"IREE CPU export {export} has a null function pointer")
     if attrs.constant_count != constant_count or attrs.binding_count != binding_count:
         _unsupported(export, "CPU library binding or constant count mismatch")
     # IREE_HAL_EXECUTABLE_MAX_{BINDING,CONSTANT}_COUNT are both 64. Flag bits
@@ -183,7 +184,7 @@ def _cpu_image(
         _unsupported(export, "CPU dispatch attributes")
     # Keep CDLL and environment alive as long as the returned kernel exists;
     # the dispatch pointer and export attributes belong to the loaded library.
-    return (library, environment, _Dispatch(exports.ptrs[ordinal]), attrs), aligns
+    return library, environment, _Dispatch(exports.ptrs[ordinal]), attrs
 
 
 def _launch_cpu(image, symbol, shared, grid, block, bindings, constants, export):
@@ -262,9 +263,22 @@ def _launch_cpu(image, symbol, shared, grid, block, bindings, constants, export)
                     )
 
 
-def create_cpu_kernel(executable: str, export: str, *, artifact_dir: Path):
+def create_cpu_kernel(
+    executable: str,
+    export: str,
+    *,
+    artifact_dir: Path,
+    manifest: _KernelManifest | None = None,
+):
     """Create an FX-compatible direct CPU callable for an IREE Flow export."""
-    metadata = _metadata(
-        Path(artifact_dir), executable, export, image_loader=_cpu_image, backend="CPU"
+    manifest = manifest or _KernelManifest(artifact_dir, "cpu")
+    record = manifest.record(executable, export)
+    grid = manifest.grid(record)
+    image = _cpu_image(
+        manifest.directory / record.file,
+        record.entry,
+        len(record.binding_alignments),
+        record.constant_count,
+        record.qualified,
     )
-    return _create_kernel(executable, export, metadata, _launch_cpu, "cpu", __name__)
+    return _create_kernel(record, grid, image, _launch_cpu)

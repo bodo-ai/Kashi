@@ -149,8 +149,11 @@ back to the ordinary backend. A ROCm-enabled embedded compiler is required:
 ROCm is selected automatically when `/dev/kfd` exists, or set
 `KASHI_ENABLE_ROCM=1` when building without an AMD device. An SDK built with
 ROCm codegen can also compile ROCm graphs.
-Direct HIP launches use `pyelftools` to validate linked HSACO exports; it is a
-runtime dependency installed with Kashi.
+Direct launches use `kernel_manifest.json` and the linked kernel images. Dynamic
+workgroup counts also require the generated LLVM bitcode (`grid.bc`). Recompile
+old artifacts before loading them. LLVM ORC compiles the module for the host
+on first grid lookup. Bound kernels reuse the generated code without invoking
+an external linker or discovering an SDK.
 ROCm compilation invokes IREE's packaged `iree-lld` executable. Kashi temporarily
 prepends its directory to the process-wide `PATH` while compiling, then restores
 the previous value; other threads launching processes can observe that change.
@@ -427,7 +430,8 @@ CMake uses the published IREE SDKs, including LLVM CPU codegen, by default on
 Linux x86-64 and on arm64-only macOS 26 or newer builds that do not target an
 older macOS. Other configurations, including builds that request both CUDA
 and ROCm, default to building IREE from source. CI explicitly selects the
-published SDKs.
+published SDKs. Locally built SDKs must also include LLVM OrcJIT and JITLink
+for dynamic dispatch grids. Rebuild older archives before using them.
 
 Set `KASHI_USE_PUBLISHED_IREE_SDK` to `ON` or `OFF` in the environment to
 override the default for a fresh build, or pass the option with `-D` to change
