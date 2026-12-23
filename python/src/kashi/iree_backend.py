@@ -316,6 +316,8 @@ def compile_iree_fx(
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     artifact_dir = Path(tempfile.mkdtemp(prefix="kashi-iree-", dir=output_dir))
+    torch_ir = imported.module.operation.get_asm(enable_debug_info=True)
+    (artifact_dir / "torch_ir.mlir").write_text(torch_ir)
     target_error = None
     target = None
     device_hint = None
@@ -352,7 +354,7 @@ def compile_iree_fx(
     try:
         with _rocm_linker_path(rocm):
             partition_device = _native.compile_iree(
-                imported.module.operation.get_asm(enable_debug_info=True),
+                torch_ir,
                 artifact_dir,
                 collect_optimization_counts=report_enabled,
                 **(
