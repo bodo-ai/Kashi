@@ -11,13 +11,28 @@ Example usage:
 import argparse
 import os
 import random
+import subprocess
+import sys
 import time
 from pathlib import Path
 
 MODEL = "Qwen/Qwen3.8-27B-FP8"
 
 
+def _default_fp8_gemm_backend():
+    # Torch reads TORCH_TRACE at import, but its path depends on this choice.
+    probe = (
+        "import torch\n"
+        "if torch.version.hip and torch.cuda.is_available():\n"
+        "    print(torch.cuda.get_device_properties(0).gcnArchName)"
+    )
+    arch = subprocess.check_output([sys.executable, "-c", probe], text=True).strip()
+    # MI325X reports gfx942 with feature suffixes, even with a generic device name.
+    return "aiter" if arch.partition(":")[0] == "gfx942" else "auto"
+
+
 def parse_args():
+    """Return profiling options with the FP8 GEMM backend resolved for this GPU."""
     parser = argparse.ArgumentParser(description=__doc__)
 
     parser.add_argument(
@@ -50,12 +65,21 @@ def parse_args():
         action="store_true",
         help="Decompose custom vLLM ops (e.g. mrope) during FX import.",
     )
+    parser.add_argument(
+        "--fp8-gemm-backend",
+        choices=["auto", "triton", "aiter"],
+        help="Default: AITER on ROCm gfx942, vLLM selection elsewhere. "
+        "Use auto for vLLM selection on any GPU, or force triton or aiter.",
+    )
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--input-len", type=int, default=128)
     parser.add_argument("--output-len", type=int, default=32)
     parser.add_argument("--warmup-iters", type=int, default=5)
 
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.fp8_gemm_backend is None:
+        args.fp8_gemm_backend = _default_fp8_gemm_backend()
+    return args
 
 
 def main():
@@ -68,6 +92,8 @@ def main():
         backend_prefix = "vllm-eager_"
     else:
         backend_prefix = "vllm-inductor_"
+    if args.fp8_gemm_backend != "auto":
+        backend_prefix += f"fp8-gemm-{args.fp8_gemm_backend}_"
 
     out = Path(
         f"profiles/{prefix}{backend_prefix}{MODEL.split('/')[-1]}"
@@ -92,6 +118,10 @@ def main():
     os.environ["INDUCTOR_PROVENANCE"] = "1"
     os.environ["TORCHINDUCTOR_UNIQUE_KERNEL_NAMES"] = "1"
     os.environ["TORCHINDUCTOR_PROVENANCE_PROFILER_MARKERS"] = "1"
+
+    from kashi.vllm_config import configure_fp8_gemm
+
+    kernel_options = configure_fp8_gemm(args.fp8_gemm_backend)
 
     from vllm import LLM, SamplingParams
     from vllm.config.compilation import (
@@ -148,6 +178,7 @@ def main():
         tensor_parallel_size=1,
         enable_prefix_caching=False,
         compilation_config=compilation_config,
+        **kernel_options,
         model_class_overrides=model_class_overrides,
         profiler_config={
             "profiler": "torch",

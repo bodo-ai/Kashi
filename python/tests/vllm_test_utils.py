@@ -1,8 +1,11 @@
 """Shared setup, generation and parity checks for the vLLM integration tests."""
 
 import gc
+import multiprocessing
 import os
-from contextlib import contextmanager
+import subprocess
+import sys
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
 from unittest.mock import patch
@@ -14,10 +17,11 @@ from gpu_test_utils import GPU_MEMORY_UTILIZATION
 
 @dataclass(frozen=True)
 class GenerationResult:
-    """Request token counts and full-vocabulary log probabilities before sampling."""
+    """Request lengths, pre-sampler scores and successful request-only graph replays."""
 
     token_counts: tuple[int, ...]
     logprobs: tuple[torch.Tensor, ...]
+    cudagraph_replays: int = 0
 
 
 # Local configs and token IDs avoid downloading a model or tokenizer. A head
@@ -229,13 +233,29 @@ def generate(
         sampling_params = SamplingParams(
             **{**sampling_options, "allowed_token_ids": [1]}
         )
-        with patch.object(model_type, "compute_logits", compute_logits):
+        replays = 0
+        original_replay = torch.cuda.CUDAGraph.replay
+
+        def replay(graph):
+            """Count successful real replays during requests, excluding startup."""
+            nonlocal replays
+            result = original_replay(graph)
+            replays += 1
+            return result
+
+        with (
+            patch.object(model_type, "compute_logits", compute_logits),
+            patch.object(torch.cuda.CUDAGraph, "replay", replay)
+            if record_generation
+            else nullcontext(),
+        ):
             outputs = llm.generate(
                 prompts, sampling_params, **(generation_options or {})
             )
         return GenerationResult(
             token_counts=tuple(len(output.outputs[0].token_ids) for output in outputs),
             logprobs=tuple(logprobs),
+            cudagraph_replays=replays,
         )
     finally:
         try:
@@ -379,6 +399,22 @@ def _qwen38_cpu_attention_profile():
         yield
 
 
+@contextmanager
+def _qwen38_fp8_gemm(backend, additional_config):
+    """Configure one engine; AITER callers run in a fresh preconfigured process."""
+    from kashi.vllm_config import configure_fp8_gemm
+    from vllm import envs
+
+    previous_getattr = envs.__getattr__
+    try:
+        with patch.dict(os.environ):
+            options = configure_fp8_gemm(backend, additional_config=additional_config)
+            envs.disable_envs_cache()
+            yield options
+    finally:
+        envs.__getattr__ = previous_getattr
+
+
 def generate_qwen38(
     model_dir,
     compilation_config,
@@ -386,6 +422,7 @@ def generate_qwen38(
     record_generation=False,
     gpu_device=None,
     unfused_fp8_activation=False,
+    fp8_gemm_backend="auto",
 ) -> GenerationResult:
     """Generate fixed-token completions from a two-layer Qwen3.8 model.
 
@@ -395,20 +432,21 @@ def generate_qwen38(
         record_generation: Keep backend token counts for request invocations.
         gpu_device: Visible CUDA ordinal, or None for the platform default.
         unfused_fp8_activation: Keep SiLU separate from activation quantization
-            without changing the hardware-selected FP8 GEMM implementation.
+            without changing the selected FP8 GEMM implementation.
+        fp8_gemm_backend: Select auto, triton or aiter block-scaled FP8 GEMMs;
+            the legacy Triton test override applies only to auto selection.
 
     Returns:
         Request token counts and normalized full-vocabulary scores.
     """
     triton_gdn = os.environ.get("KASHI_TEST_QWEN38_TRITON") == "1"
-    kernel_options = {}
-    if triton_gdn:
-        kernel_options["kernel_config"] = {
-            "linear_backend_per_quant": {"fp8_block_w8a8": "triton"}
-        }
-    if triton_gdn:
-        kernel_options["additional_config"] = {"gdn_prefill_backend": "triton"}
+    backend = (
+        "triton" if fp8_gemm_backend == "auto" and triton_gdn else fp8_gemm_backend
+    )
+    # Hold GDN prefill fixed when comparing FP8 GEMM implementations.
+    additional_config = {"gdn_prefill_backend": "triton"} if backend != "auto" else None
     with (
+        _qwen38_fp8_gemm(backend, additional_config) as kernel_options,
         _qwen38_compilable_model(),
         _qwen38_dummy_loader(unfused_fp8_activation=unfused_fp8_activation),
         _qwen38_cpu_attention_profile(),
@@ -443,6 +481,120 @@ def generate_qwen38(
             record_generation=record_generation,
             gpu_device=gpu_device,
         )
+
+
+def run_aiter_test_in_subprocess(monkeypatch, nodeid):
+    """Run a pytest node in a fresh process with AITER flags set before import.
+
+    ``monkeypatch`` restores the parent's environment; ``nodeid`` selects the
+    exact case. Return True when the child handled it, or False in that child
+    so its caller executes the actual assertions.
+    """
+    if os.environ.get("KASHI_AITER_TEST_CASE") == nodeid:
+        return False
+    from kashi.vllm_config import configure_fp8_gemm
+
+    # vLLM freezes GDN and fusion choices at import, before test setup.
+    with monkeypatch.context() as child_env:
+        child_env.setenv("KASHI_AITER_TEST_CASE", nodeid)
+        for name in (
+            "VLLM_ROCM_USE_AITER_RMSNORM",
+            "VLLM_ROCM_USE_AITER_MHA",
+            "VLLM_ROCM_USE_AITER_MLA",
+            "VLLM_ROCM_USE_AITER_MOE",
+            "VLLM_ROCM_USE_AITER_CUSTOM_AR",
+            "VLLM_ROCM_USE_AITER_TRITON_GEMM",
+        ):
+            child_env.setenv(name, "0")
+        # Track direct helper writes so the parent environment stays unchanged.
+        child_env.setenv("VLLM_ROCM_USE_AITER", "1")
+        child_env.setenv("VLLM_ROCM_USE_AITER_LINEAR", "1")
+        child_env.setenv("AITER_LOG_TUNED_CONFIG", "1")
+        configure_fp8_gemm("aiter")
+        entrypoint = ["-m", "pytest"]
+        if os.environ.get("VGPU_GPU") == "amd/mi300x":
+            entrypoint = [".github/scripts/test-rocm-python.py", "--overlay"]
+        subprocess.run(
+            [sys.executable, *entrypoint, "-vv", "--tb=short", nodeid],
+            check=True,
+        )
+    return True
+
+
+def _qwen38_reference_worker(
+    connection, model_dir, gpu_device, unfused_activation, bf16_reductions
+):
+    """Preserve numerical settings and transferred storage in the fresh worker."""
+    from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
+
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = bf16_reductions
+    with connection:
+        result = generate_qwen38(
+            model_dir,
+            CompilationConfig(
+                mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE
+            ),
+            gpu_device=gpu_device,
+            unfused_fp8_activation=unfused_activation,
+            fp8_gemm_backend="triton",
+        )
+        connection.send(result)
+        # PyTorch transfers storage handles whose sender must remain alive.
+        connection.recv()
+
+
+def generate_qwen38_reference(model_dir, *, gpu_device, unfused_fp8_activation):
+    """Generate Triton scores with the compiled engine's non-GEMM settings.
+
+    Use ``model_dir``, ``gpu_device`` and ``unfused_fp8_activation`` exactly as
+    the compiled engine does, retaining its AITER feature flags and BF16
+    reduction settings. Return its GenerationResult with CPU scores; the
+    worker remains alive until their storage is received by the parent.
+    """
+    context = multiprocessing.get_context("spawn")
+    receiver, sender = context.Pipe()
+    matmul = torch.backends.cuda.matmul
+    bf16_reductions = (
+        matmul.allow_bf16_reduced_precision_reduction,
+        matmul.allow_bf16_reduced_precision_reduction_split_k,
+    )
+    worker = context.Process(
+        target=_qwen38_reference_worker,
+        args=(sender, model_dir, gpu_device, unfused_fp8_activation, bf16_reductions),
+    )
+    # Only kernel_config changes: the master flag also controls GDN decode.
+    worker.start()
+    sender.close()
+    try:
+        result = receiver.recv()
+        receiver.send(None)
+    finally:
+        receiver.close()
+        worker.join()
+    assert worker.exitcode == 0, "uncompiled Triton reference process failed"
+    return result
+
+
+def assert_no_weight_sized_copies(events, weight_shapes):
+    """Reject weight materialization in CPU-profiler ``events``.
+
+    ``weight_shapes`` identifies persistent weights whose per-call copies are
+    forbidden; smaller activation copies remain allowed.
+    """
+    copy_ops = {
+        "aten::clone",
+        "aten::contiguous",
+        "aten::to",
+        "aten::_to_copy",
+        "aten::copy_",
+    }
+    copies = [
+        (event.name, event.input_shapes)
+        for event in events
+        if event.name in copy_ops
+        and any(tuple(shape) in weight_shapes for shape in event.input_shapes)
+    ]
+    assert not copies, f"per-invocation weight-sized copies: {copies}"
 
 
 def assert_outputs_match(
