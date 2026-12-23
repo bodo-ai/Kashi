@@ -11,9 +11,12 @@ import torch
 from backend_spy import VLLM_BACKEND, VLLM_SPY
 from vllm_test_utils import (
     QWEN_MAX_TOKENS,
+    assert_no_weight_sized_copies,
     assert_outputs_match,
     generate_qwen38,
+    generate_qwen38_reference,
     qwen38_prompts,
+    run_aiter_test_in_subprocess,
 )
 
 pytestmark = pytest.mark.integration
@@ -133,8 +136,12 @@ def test_gpu_guard_rechecks_the_selected_device(monkeypatch):
         gpu_test_utils.require_gpu(1, min_free_bytes=7 * gib, min_cuda_major=8)
 
 
-def _assert_hybrid_attention_layers(*, expect_fp8):
-    """Check both attention types and, when requested, real FP8 weights."""
+def _assert_hybrid_attention_layers(*, expect_fp8, expect_decode=True):
+    """Check hybrid layers and real FP8 weights, plus observable Python calls.
+
+    Decode graph replay bypasses the Python spy, so only graph cases replace
+    its decode-count assertion with successful request-only replay observation.
+    """
     assert len(VLLM_SPY.calls) == 1
     graph, rebuilt = VLLM_SPY.calls[0]
     assert rebuilt is not graph.forward
@@ -171,7 +178,8 @@ def _assert_hybrid_attention_layers(*, expect_fp8):
     counts = set(VLLM_SPY.token_counts)
     lengths = [len(prompt["prompt_token_ids"]) for prompt in qwen38_prompts()]
     assert sum(lengths) in counts or set(lengths) <= counts
-    assert any(count in counts for count in range(1, len(lengths) + 1))
+    if expect_decode:
+        assert any(count in counts for count in range(1, len(lengths) + 1))
 
 
 def _assert_live_silu_calls(graph):
@@ -263,6 +271,80 @@ def _assert_silu_decomposition(compilation, *, decompose):
             )
 
 
+def _native_aiter_calls(graph):
+    """Find the native CK boundary and reject generic/Triton FP8 GEMM fallback."""
+    target = torch.ops.vllm.rocm_aiter_gemm_a8w8_blockscale
+    nodes = [
+        node
+        for module in graph.modules()
+        if isinstance(module, torch.fx.GraphModule)
+        for node in module.graph.nodes
+        if node.op == "call_function"
+    ]
+    calls = [node for node in nodes if node.target in (target, target.default)]
+    assert calls, "native vllm.rocm_aiter_gemm_a8w8_blockscale is absent"
+    assert not any(
+        "triton" in str(node.target).lower()
+        and any(name in str(node.target).lower() for name in ("gemm", "scaled_mm"))
+        for node in nodes
+    ), "native AITER GEMMs must not fall back to Triton"
+    return calls
+
+
+def _assert_fused_residual_rms_norm(compilation):
+    """Require a real multi-result epilogue and RMS reduction in one Flow dispatch."""
+    from iree.compiler import ir
+
+    def operations(operation):
+        yield operation
+        for region in operation.regions:
+            for block in region.blocks:
+                for child in block.operations:
+                    yield from operations(child.operation)
+
+    with ir.Context():
+        flow = ir.Module.parse(compilation.flow_ir.read_text())
+        all_ops = list(operations(flow.operation))
+        dispatches = [
+            operation
+            for operation in all_ops
+            if operation.name == "flow.dispatch" and len(operation.results) >= 2
+        ]
+        for executable in all_ops:
+            if executable.name != "flow.executable":
+                continue
+            name = ir.StringAttr(executable.attributes["sym_name"]).value
+            if not any(
+                f"@{name}::@" in str(dispatch.attributes["entry_points"])
+                for dispatch in dispatches
+            ):
+                continue
+            for function in operations(executable):
+                if function.name != "func.func":
+                    continue
+                body = list(operations(function))
+                epilogues = [
+                    operation
+                    for operation in body
+                    if operation.name == "linalg.generic"
+                    and len(operation.results) >= 2
+                    and all(
+                        "5120xbf16>" in str(result.type) for result in operation.results
+                    )
+                ]
+                if (
+                    epilogues
+                    and any(
+                        operation.name == "linalg.generic"
+                        and "reduction" in str(operation.attributes["iterator_types"])
+                        for operation in body
+                    )
+                    and any(operation.name == "math.rsqrt" for operation in body)
+                ):
+                    return
+        raise AssertionError("no fused full-width residual/RMSNorm Flow dispatch")
+
+
 def _assert_qk_fusions(compilation, source_graph, report_dir):
     """Fuse both Q/K paths despite the real model's opaque weight consumers."""
     from vllm.scalar_type import scalar_types
@@ -329,26 +411,46 @@ def _compare(
     gpu_device=None,
     unfused_fp8_activation=False,
     unfused_qk_norm_rope=False,
+    fp8_gemm_backend="auto",
+    decode_graph=False,
 ):
-    """Compare full-vocabulary scores on fixed prefixes in separate engines."""
+    """Compare bounded full-vocabulary fixed-prefix scores against native vLLM.
+
+    AITER uses explicit Triton for its uncompiled reference with all other
+    engine and activation-defusion settings unchanged; token parity is unused.
+    """
     from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
 
+    model_options = {
+        "gpu_device": gpu_device,
+        "unfused_fp8_activation": unfused_fp8_activation,
+        "unfused_qk_norm_rope": unfused_qk_norm_rope,
+    }
     compiled = generate_qwen38(
         model_dir,
         compilation_config,
         record_generation=True,
-        gpu_device=gpu_device,
-        unfused_fp8_activation=unfused_fp8_activation,
-        unfused_qk_norm_rope=unfused_qk_norm_rope,
+        fp8_gemm_backend=fp8_gemm_backend,
+        **model_options,
     )
-    reference = generate_qwen38(
-        model_dir,
-        CompilationConfig(mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE),
-        gpu_device=gpu_device,
-        unfused_fp8_activation=unfused_fp8_activation,
-        unfused_qk_norm_rope=unfused_qk_norm_rope,
+    if decode_graph:
+        assert compiled.cudagraph_replays > 0, (
+            "decode requests never replayed a real GPU graph"
+        )
+    if fp8_gemm_backend == "aiter":
+        reference = generate_qwen38_reference(model_dir, **model_options)
+    else:
+        reference = generate_qwen38(
+            model_dir,
+            CompilationConfig(
+                mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE
+            ),
+            fp8_gemm_backend=fp8_gemm_backend,
+            **model_options,
+        )
+    _assert_hybrid_attention_layers(
+        expect_fp8=expect_fp8, expect_decode=not decode_graph
     )
-    _assert_hybrid_attention_layers(expect_fp8=expect_fp8)
     assert_outputs_match(
         compiled,
         reference,
@@ -360,17 +462,69 @@ def _compare(
 
 
 @pytest.mark.parametrize(
-    "mode, decompose",
+    "mode, decompose, fp8_gemm_backend, decode_graph",
     [
-        pytest.param("fx", False, id="fx", marks=[pytest.mark.cuda, pytest.mark.rocm]),
-        pytest.param("cuda", False, id="cuda", marks=pytest.mark.cuda),
-        pytest.param("cuda", True, id="cuda-decomposed", marks=pytest.mark.cuda),
-        pytest.param("hip", False, id="hip", marks=pytest.mark.rocm),
-        pytest.param("hip", True, id="hip-decomposed", marks=pytest.mark.rocm),
+        pytest.param(
+            "fx",
+            False,
+            "auto",
+            False,
+            id="fx",
+            marks=[pytest.mark.cuda, pytest.mark.rocm],
+        ),
+        pytest.param("cuda", False, "auto", False, id="cuda", marks=pytest.mark.cuda),
+        pytest.param(
+            "cuda",
+            True,
+            "auto",
+            False,
+            id="cuda-decomposed",
+            marks=pytest.mark.cuda,
+        ),
+        pytest.param("hip", False, "auto", False, id="hip", marks=pytest.mark.rocm),
+        pytest.param(
+            "hip",
+            True,
+            "auto",
+            False,
+            id="hip-decomposed",
+            marks=pytest.mark.rocm,
+        ),
+        pytest.param(
+            "hip",
+            False,
+            "aiter",
+            False,
+            id="hip-aiter",
+            marks=pytest.mark.rocm,
+        ),
+        pytest.param(
+            "hip",
+            True,
+            "aiter",
+            False,
+            id="hip-aiter-decomposed",
+            marks=pytest.mark.rocm,
+        ),
+        pytest.param(
+            "hip",
+            True,
+            "aiter",
+            True,
+            id="hip-aiter-decomposed-decode-graph",
+            marks=pytest.mark.rocm,
+        ),
     ],
 )
 def test_qwen38_fp8_gpu_matches_uncompiled(
-    request, monkeypatch, tmp_path, mode, decompose, vllm_device
+    request,
+    monkeypatch,
+    tmp_path,
+    mode,
+    decompose,
+    fp8_gemm_backend,
+    decode_graph,
+    vllm_device,
 ):
     """Check FP8 generation with native custom ops and their IREE decompositions."""
     if (mode == "cuda" and not torch.version.cuda) or (
@@ -389,6 +543,12 @@ def test_qwen38_fp8_gpu_matches_uncompiled(
 
         if not current_platform.supports_fp8():
             pytest.skip("selected ROCm device does not support FP8")
+    if fp8_gemm_backend == "aiter":
+        arch = torch.cuda.get_device_properties(vllm_device).gcnArchName.split(":")[0]
+        if arch != "gfx942":
+            pytest.skip("native AITER FNUZ CK coverage requires gfx942")
+        if run_aiter_test_in_subprocess(monkeypatch, request.node.nodeid):
+            return
 
     import backend_spy
     from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
@@ -423,6 +583,16 @@ def test_qwen38_fp8_gpu_matches_uncompiled(
 
         def compile_iree(gm, inputs):
             _assert_live_silu_calls(gm)
+            weight_shapes = set()
+            if fp8_gemm_backend == "aiter":
+                native_calls = _native_aiter_calls(gm)
+                for node in native_calls:
+                    weight = node.args[1].meta.get(
+                        "val", node.args[1].meta.get("example_value")
+                    )
+                    assert isinstance(weight, torch.Tensor)
+                    assert weight.dtype == torch.float8_e4m3fnuz
+                    weight_shapes.add(tuple(weight.shape))
             result = compile_iree_fx(
                 gm, output_dir=tmp_path, decompose_custom_ops=decompose
             )
@@ -430,12 +600,29 @@ def test_qwen38_fp8_gpu_matches_uncompiled(
             assert result.hsaco_files if mode == "hip" else result.ptx_files
             assert result.vmfb_path is not None and result.vmfb_path.is_file()
             _assert_silu_decomposition(result, decompose=decompose)
+            if fp8_gemm_backend == "aiter":
+                assert len(_native_aiter_calls(result.graph)) == len(native_calls)
+                if decompose:
+                    _assert_fused_residual_rms_norm(result)
             if decompose:
                 _assert_qk_fusions(result, gm, tmp_path)
 
             def run(*args):
                 before = len(executions)
-                outputs = result.graph(*args)
+                if fp8_gemm_backend == "aiter":
+                    with torch.profiler.profile(
+                        activities=[torch.profiler.ProfilerActivity.CPU],
+                        record_shapes=True,
+                    ) as profile:
+                        outputs = result.graph(*args)
+                    events = profile.events()
+                    assert sum(
+                        event.name == "vllm::rocm_aiter_gemm_a8w8_blockscale"
+                        for event in events
+                    ) >= len(native_calls), "native AITER ops did not actually execute"
+                    assert_no_weight_sized_copies(events, weight_shapes)
+                else:
+                    outputs = result.graph(*args)
                 assert len(executions) > before
                 return outputs
 
@@ -451,20 +638,31 @@ def test_qwen38_fp8_gpu_matches_uncompiled(
         matmul.allow_bf16_reduced_precision_reduction_split_k,
     )
     matmul.allow_bf16_reduced_precision_reduction = True
+    rtol = 1e-4 if mode == "fx" else 2e-2
+    # Distinct FP8 GEMMs add native numerical differences to the compiler budget.
+    if fp8_gemm_backend == "aiter":
+        rtol = 3e-2
     try:
         _compare(
             model_dir,
             CompilationConfig(
                 mode=CompilationMode.DYNAMO_TRACE_ONCE,
                 backend=VLLM_BACKEND,
-                cudagraph_mode=CUDAGraphMode.NONE,
+                cudagraph_mode=(
+                    CUDAGraphMode.FULL_DECODE_ONLY
+                    if decode_graph
+                    else CUDAGraphMode.NONE
+                ),
+                **({"cudagraph_capture_sizes": [1, 2]} if decode_graph else {}),
             ),
             expect_fp8=True,
             gpu_device=vllm_device,
             unfused_fp8_activation=mode != "fx",
             unfused_qk_norm_rope=decompose,
+            fp8_gemm_backend=fp8_gemm_backend,
+            decode_graph=decode_graph,
             # FP8 can amplify BF16 rounding across layers in IREE comparisons.
-            rtol=2e-2 if mode != "fx" else 1e-4,
+            rtol=rtol,
             atol=2e-2 if mode != "fx" else 1e-5,
         )
     finally:

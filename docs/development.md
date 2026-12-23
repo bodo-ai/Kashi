@@ -397,6 +397,25 @@ To run Kashi's IREE backend with custom operator decomposition (Kashi decomposes
 IREE_CUDA_TARGET=sm_89 python scripts/profile_qwen38.py --platform H200 --use-kashi --decompose-custom-ops
 ```
 
+Kashi, eager vLLM, and Inductor profiles default to AITER's block-scaled FP8
+GEMM on ROCm `gfx942`, based on MI325X measurements. The script checks the
+first visible GPU, not the `--platform` label. Other architectures keep vLLM's
+selection. To request AITER explicitly on ROCm:
+
+```sh
+pixi run --locked --platform linux-64-rocm python scripts/profile_qwen38.py \
+    --platform MI325X --use-kashi --decompose-custom-ops --fp8-gemm-backend aiter
+```
+
+This sets `VLLM_ROCM_USE_AITER=1` and `VLLM_ROCM_USE_AITER_LINEAR=1` before
+importing vLLM, and overrides only `fp8_block_w8a8` in `kernel_config`.
+Tuning diagnostics default on, unless `AITER_LOG_TUNED_CONFIG` is explicitly set.
+`--fp8-gemm-backend triton` selects the existing vLLM implementation;
+`--fp8-gemm-backend auto` restores vLLM selection even on `gfx942`.
+AITER and Triton selections are included in the profile directory to keep comparison
+outputs separate. AITER's selected kernel and performance still depend on the
+GPU, FP8 representation, shapes, strides, and installed tuning data.
+
 Setting `IREE_CUDA_TARGET` is required on Hopper or newer since IREE does not support those architectures yet.
 Profiles are written to
  `profiles/<PLATFORM>_<BACKEND>_Qwen3.8-27B-FP8_cudagraphs-<GPU_GRAPHS>_bs-<BATCH_SIZE>_in-<INPUT_LEN>_out-<OUTPUT_LEN>`.
