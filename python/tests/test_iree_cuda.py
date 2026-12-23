@@ -27,7 +27,7 @@ def _write_manifest(directory, arguments, alignments, block, constants=0, offset
 
 @cuda_gpu_required
 def test_direct_ptx_uses_independent_output_offset_and_current_stream(tmp_path):
-    """An offset inserted by stream allocation must not shift a new output buffer."""
+    """Zero the separate output's byte offset, not its element count."""
     _write_manifest(
         tmp_path,
         [

@@ -326,6 +326,15 @@ def _pack_scalar(value, kind, label):
 
 
 def _empty_aligned(shape, dtype, device, alignment):
+    """Allocate a dense result whose starting address can meet byte alignment.
+
+    ``shape`` counts elements along each axis; ``alignment`` is a positive
+    power of two in BYTES from validated binding metadata. For requests above
+    64 bytes, reserve padding in elements (converting with ``dtype.itemsize``)
+    and select an aligned subview without copying data. Smaller requests use
+    the ordinary allocator; the caller checks every actual pointer before a
+    nonempty launch. Empty results need no usable launch address.
+    """
     if alignment <= 64 or not (count := prod(shape)):
         return torch.empty(shape, dtype=dtype, device=device)
     itemsize = dtype.itemsize
@@ -355,7 +364,15 @@ def _create_kernel(record, evaluate_grid, image, launch):
         tied_operands,
         result_device=None,
     ):
-        """Dispatch on the input device, or result_device for input-free kernels."""
+        """Allocate outputs and dispatch on the input or explicit result device.
+
+        Result shapes and argument_dims count tensor elements, whereas binding
+        alignments and shared-memory size count bytes. ``workload`` feeds the
+        group-count region; it is not itself the final launch grid. A tied
+        result reuses args[tied] instead of allocating independent storage.
+        ``result_device`` supplies the device when no input tensor exists.
+        """
+        # Dynamic shape operands are metadata, not extra kernel constants.
         if len(result_shapes) != len(result_dtypes) or len(result_shapes) != len(
             tied_operands
         ):
@@ -421,6 +438,9 @@ def _create_kernel(record, evaluate_grid, image, launch):
                 _unsupported(label, "flow result binding signature")
             grid = evaluate_grid(workload)
             if all(grid):
+                # data_ptr() names the logical first element, including any
+                # view offset. Check this address, not the allocation's base:
+                # contiguous storage need not start on the required byte boundary.
                 for tensor, alignment in zip(bindings, aligns):
                     if not tensor.data_ptr():
                         _unsupported(label, "null tensor binding in nonempty launch")

@@ -17,6 +17,7 @@ turns that into an MLIR ``NameLoc`` so later IREE passes can still group them.
 """
 
 import math
+import operator
 from collections import Counter
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -25,7 +26,7 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensor
 from torch.utils import _pytree as pytree
 
-from kashi.aliasing import check_aliases
+from kashi.aliasing import check_aliases, check_in_place
 
 DECOMPOSED_FROM_KEY = "kashi_decomposed_from"
 
@@ -108,94 +109,248 @@ def _silu_and_mul(emit: _Emitter, args: list) -> dict:
     return {emit.before: emit(aten.mul.Tensor, emit(aten.silu.default, gate), up)}
 
 
-def _rotate_pairs(emit: _Emitter, x1, x2, cos, sin) -> tuple:
-    """Emit a two-dimensional rotation for corresponding elements of x1 and x2.
+def _vllm_rms_norm(emit: _Emitter, args: list) -> dict:
+    """Normalize each last-axis vector while preserving vLLM's rounding points.
 
-    A channel is one numeric component of a vector. Rotary position encoding
-    groups channels in pairs and rotates each pair using position-dependent
-    cosine and sine factors. For a pair (a, b), return
-    (a * cos - b * sin, b * cos + a * sin). The factors broadcast across any
-    leading dimensions, so one factor table can serve many independent vectors.
+    ``args`` is (x, weight, epsilon, variance_size). Root-mean-square (RMS)
+    normalization divides each feature by sqrt(mean(features**2) + epsilon),
+    then optionally multiplies by a learned per-feature gain, ``weight``.
+    ``epsilon`` prevents division by zero for an all-zero vector. Statistics
+    use the last axis, or its first ``variance_size`` entries when supplied;
+    that single scale still applies to every feature in the vector. Other
+    axes identify independent vectors and are not reduced.
+
+    Accumulate the statistics and apply the inverse RMS in FP32 (32-bit float).
+    Before multiplying by a weight, cast to the WEIGHT dtype, then finally to
+    the input dtype. For BF16 (16-bit bfloat floating point) weights, that first
+    cast deliberately discards precision. Moving it after multiplication, or
+    replacing this sequence with a normalization having different cast rules,
+    changes the result even if the final tensor is still BF16.
+
+    Assume the original call supplies a valid last-axis reduction width and a
+    broadcast-compatible weight. Return the call-to-result FX replacement;
+    the result retains x's shape and dtype, without writing x's storage.
+
+    Example FX, with x:[T,2,8] and weight:[8] both BF16. T counts tokens, each
+    containing two independent eight-feature vectors; 8 is the program's head
+    width, not a width chosen by the decomposition. Scalar types abbreviated::
+
+        Before:
+          %out = vllm_ir.rms_norm(%x, %weight, 1e-6, None)
+        After:
+          %wide = aten.to.dtype(%x, torch.float32)
+          %square = aten.pow.Tensor_Scalar(%wide, 2)
+          %mean = aten.mean.dim(%square, [-1], True)  # [T,2,1]
+          %inv = aten.rsqrt(aten.add.Scalar(%mean, 1e-6))
+          %unit = aten.mul.Tensor(%wide, %inv)
+          %rounded = aten.to.dtype(%unit, torch.bfloat16)
+          %out = aten.mul.Tensor(%rounded, %weight)
+
+    The constant -1 selects the last axis; True retains its length-one axis
+    so the inverse RMS broadcasts over all eight features. With a non-None
+    variance_size, a prefix slice precedes the square and reduction instead.
     """
-    first = emit(
-        aten.sub.Tensor,
-        emit(aten.mul.Tensor, x1, cos),
-        emit(aten.mul.Tensor, x2, sin),
+    x, weight, epsilon, variance_size = args
+    dtype = x.meta["val"].dtype
+    wide = x if dtype == torch.float32 else emit(aten.to.dtype, x, torch.float32)
+    reduced = (
+        wide
+        if variance_size is None
+        else emit(aten.slice.Tensor, wide, -1, 0, variance_size)
     )
-    second = emit(
-        aten.add.Tensor,
-        emit(aten.mul.Tensor, x2, cos),
-        emit(aten.mul.Tensor, x1, sin),
+    squared = emit(aten.pow.Tensor_Scalar, reduced, 2)
+    mean = emit(aten.mean.dim, squared, [-1], True)
+    inverse = emit(aten.rsqrt.default, emit(aten.add.Scalar, mean, epsilon))
+    scaled = emit(aten.mul.Tensor, wide, inverse)
+    if weight is not None:
+        weight_dtype = weight.meta["val"].dtype
+        if scaled.meta["val"].dtype != weight_dtype:
+            scaled = emit(aten.to.dtype, scaled, weight_dtype)
+        scaled = emit(aten.mul.Tensor, scaled, weight)
+    if scaled.meta["val"].dtype != dtype:
+        scaled = emit(aten.to.dtype, scaled, dtype)
+    return {emit.before: scaled}
+
+
+def _columns(emit, reference, start, end):
+    """Create cache or channel indices on the captured tensor's device."""
+    return emit(
+        aten.arange.start_step,
+        start,
+        end,
+        1,
+        dtype=torch.long,
+        device=reference.meta["val"].device,
     )
-    return first, second
+
+
+def _rope_factors(emit, positions, cache, head_size, *, native=False):
+    """Return (rotary width, (cosine factors, sine factors)) for ordinary RoPE.
+
+    ``cache`` is [P,R]: P supported positions, each storing R/2 cosines then
+    R/2 sines. The integer vector ``positions`` has one row index per token;
+    gathering it yields two [T,R/2] tables for T tokens. Column i identifies
+    one channel pair's rotation angle, not a head or a token. The same tables
+    can therefore serve query/key tensors with different numbers of heads.
+
+    R must be positive, even, and at most ``head_size``; reject other widths.
+    Assume position indices are valid for the original call. ``native`` uses
+    vLLM IR's one-dimensional index_select lookup rather than legacy advanced
+    indexing, after the caller has truncated or flattened positions as needed.
+    """
+    width = cache.meta["val"].shape[-1]
+    if not 0 < width <= head_size or width % 2:
+        raise NotImplementedError(
+            f"invalid rotary width {width} for head size {head_size}"
+        )
+    table = (
+        emit(aten.index_select.default, cache, 0, positions)
+        if native
+        else emit(aten.index.Tensor, cache, [positions])
+    )
+    return width, (
+        emit(aten.slice.Tensor, table, -1, 0, width // 2),
+        emit(aten.slice.Tensor, table, -1, width // 2, width),
+    )
+
+
+def _tuple_results(op, results):
+    """Replace the live projections of a tuple-valued rotary call."""
+    for user in op.users:
+        if user.target is not operator.getitem or not isinstance(user.args[1], int):
+            raise NotImplementedError(
+                f"unsupported rotary result use: {user.format_node()}"
+            )
+    return {user: results[user.args[1]] for user in op.users}
 
 
 def _rotary_embedding(emit: _Emitter, args: list) -> dict:
-    """_C.rotary_embedding(positions, query, key, head_size, cos_sin_cache, ...)
-        replaced with an explicit NeoX rotation of query and key, in place.
+    """Replace legacy Q/K writes with indexed rotary position encoding (RoPE).
 
-        Matches vLLM's native implementation:
-    https://github.com/vllm-project/vllm/blob/v0.33.0rc3/vllm/model_executor/layers/rotary_embedding/base.py#L161-L201
+    Query/key are vectors that attention compares between tokens; each vector
+    contains independent groups called heads. Rotate pairs in each head's
+    cache-defined prefix using the position-dependent cosine/sine tables.
+    NeoX pairs the first half of that prefix with its second half. A shorter
+    cache width leaves the rest of the head unchanged; see ``_rotate_heads``
+    and the MRoPE before/after example below for the emitted indexed arithmetic.
 
-        With h = head_size // 2, each row of cos_sin_cache is [cos | sin] (h each):
-
-            cos = cos_sin_cache[positions, :h]       # [tokens, 1, h]
-            sin = cos_sin_cache[positions, h:]       # [tokens, 1, h]
-
-        and each head of x (query or key, viewed as [tokens, heads, head_size]) is
-        split into its first and second halves, x1 = x[..., :h], x2 = x[..., h:]:
-
-            x = cat(x1 * cos - x2 * sin,  x2 * cos + x1 * sin)
-
-        Only full-head NeoX rotation with a key (what Qwen3 uses) is supported.
+    ``args`` follows the legacy schema unpacked below. Return replacements for
+    query and key; the outer pass redirects later reads and checks aliases.
+    Reject non-NeoX pairing, a nonzero starting offset, inverse rotation, and
+    a missing key rather than silently computing a different variant.
     """
     positions, query, key, head_size, cache, is_neox, rope_dim_offset, inverse = args
-    problems = [
-        message
-        for failed, message in (
-            (not is_neox, "is_neox=False"),
-            (rope_dim_offset != 0, f"rope_dim_offset={rope_dim_offset}"),
-            (inverse, "inverse=True"),
-            (key is None, "key=None"),
-            (
-                cache.meta["val"].shape[-1] != head_size,
-                "partial rotary (cos_sin_cache width != head_size)",
-            ),
-        )
-        if failed
-    ]
-    if problems:
-        raise NotImplementedError(
-            f"unsupported _C.rotary_embedding: {', '.join(problems)}"
-        )
+    if not is_neox or rope_dim_offset != 0 or inverse or key is None:
+        raise NotImplementedError("unsupported _C.rotary_embedding variant")
+    width, factors = _rope_factors(emit, positions, cache, head_size)
+    q, k = _rotate_heads(emit, (query, key), factors, head_size, width, is_neox)
+    return {query: q, key: k}
 
-    # cos, sin = cos_sin_cache[positions] split into [:h] and [h:], with a heads
-    # dimension added so they broadcast over every head.
-    half = head_size // 2
-    cos_sin = emit(aten.index.Tensor, cache, [positions])
-    cos = emit(
-        aten.unsqueeze.default, emit(aten.slice.Tensor, cos_sin, -1, 0, half), -2
+
+def _token_count(emit, query):
+    """Return an FX value for the runtime number of query tokens.
+
+    Prefer an existing symbolic-size input: adding a size query on normalized
+    Q would introduce a driver boundary between normalization and rotation.
+    Match its symbolic expression, not the trace's example integer; if no
+    matching input exists, emit the necessary query instead. This count can
+    differ from the length of vLLM's reusable positions buffer.
+    """
+    count = query.meta["val"].shape[0]
+    if isinstance(count, torch.SymInt):
+        for node in emit.graph.find_nodes(op="placeholder"):
+            size = node.meta["val"]
+            # Compare expressions without adding a shape guard. The positions
+            # buffer can have a different size and still must be truncated.
+            if isinstance(size, torch.SymInt) and size.node.expr == count.node.expr:
+                return node
+    return emit(aten.sym_size.int, query, 0)
+
+
+def _vllm_rotary_embedding(emit: _Emitter, args: list) -> dict:
+    """Expose ordinary RoPE without selecting a vLLM execution provider.
+
+    ``args`` is (positions, query, key, head_size, cache, is_neox). Unlike MRoPE,
+    every channel pair uses the same position axis. A one-dimensional positions
+    buffer may be longer than the active query; use only its first T entries.
+    For batched positions [B,S], flatten them to T=B*S entries and interpret
+    query/key as [T,heads,head_size] for rotation, then restore their shapes.
+    B counts independent sequences and S counts tokens in each sequence.
+
+    Both NeoX (opposite-half) and GPT-J (adjacent-channel) pairing are supported,
+    as is a partial rotated prefix. Cast cache factors to each input's dtype
+    BEFORE multiplication, matching native BF16 (16-bit bfloat) or FP16
+    (16-bit half-precision) rounding rather than allowing an FP32 (32-bit float)
+    cache to widen the arithmetic. Return replacements for the live query/key
+    tuple selections; never overwrite their input buffers. The maybe_inplace
+    variant can reuse those buffers, so reject it when dropping its writes
+    would be visible through a graph input or another alias. As in the source
+    operation, positions must index valid cache rows and inputs must contain
+    whole, view-compatible heads; ``_rope_factors`` rejects invalid rotary widths.
+
+    Abbreviated FX example with Q:[T,2,8], K:[T,1,8], an FP32 [P,4] cache,
+    and BF16 Q/K. P is the number of cached positions; four rotated channels
+    per eight-channel head use two cosine/sine pairs. The constants come from
+    the source call::
+
+        Before:
+          %qk = vllm_ir.rotary_embedding(%pos, %q, %k, 8, %cache, True)
+          %q_out = getitem(%qk, 0)
+          %k_out = getitem(%qk, 1)
+        After:
+          %pos_t = aten.slice.Tensor(%pos, 0, 0, %T)
+          %table = aten.index_select(%cache, 0, %pos_t)  # [T,4]
+          %cos = aten.slice.Tensor(%table, -1, 0, 2)   # [T,2]
+          %sin = aten.slice.Tensor(%table, -1, 2, 4)   # [T,2]
+          %cos_b = aten.unsqueeze(%cos, -2)            # [T,1,2]
+          %sin_b = aten.unsqueeze(%sin, -2)
+          %heads = aten.view(%q, [-1, 2, 8])
+          %cos_low = aten.to.dtype(%cos_b, torch.bfloat16)
+          %c = aten.index_select(%cos_low, -1, %pair)
+          %sin_low = aten.to.dtype(%sin_b, torch.bfloat16)
+          %s = aten.index_select(%sin_low, -1, %pair)
+          %other = aten.index_select(%heads, -1, %partner)
+          %cross = aten.mul.Tensor(%other, %s)
+          %neg = aten.neg(%cross)
+          %signed = aten.where.self(%first, %neg, %cross)
+          %direct = aten.mul.Tensor(%heads, %c)
+          %rot = aten.add.Tensor(%direct, %signed)
+          %out = aten.where.self(%active, %rot, %heads)
+          %q_out = aten.view(%out, [-1, 2, 8])
+          # K uses the same unsqueezed factors, with a [-1,1,8] head view
+          # and final shape. There are no remaining getitem nodes.
+
+    Here %T is a runtime size input or query.shape[0], not the positions-buffer
+    length. %pair=[0,1,0,1,1,1,1,1] chooses a factor for each output channel;
+    %partner=[2,3,0,1,1,1,1,1] chooses its paired input. %first negates the
+    cross term for channels 0 and 1, and %active selects the unchanged input
+    for channels 4-7. The clamped tail indices keep unused reads in bounds.
+    In the batched case, reshape positions to [-1] instead of slicing; -1
+    infers B*S from its element count and runtime shape queries restore Q/K.
+    """
+    positions, query, key, head_size, cache, is_neox = args
+    op = emit.before
+    if op.target._schema.is_mutable:
+        # maybe_inplace may reuse Q/K storage ("donation"). The functional
+        # rewrite must not hide writes observable through either input or alias.
+        check_in_place(emit.graph, op, (query, key), "vllm_ir.rotary_embedding")
+    batched_positions = positions.meta["val"].ndim != 1
+    if not batched_positions:
+        positions = emit(aten.slice.Tensor, positions, 0, 0, _token_count(emit, query))
+    else:
+        positions = emit(aten.reshape.default, positions, [-1])
+    width, factors = _rope_factors(emit, positions, cache, head_size, native=True)
+    results = _rotate_heads(
+        emit,
+        (query, key),
+        factors,
+        head_size,
+        width,
+        is_neox,
+        cast_factors=True,
+        batched_positions=batched_positions,
     )
-    sin = emit(
-        aten.unsqueeze.default,
-        emit(aten.slice.Tensor, cos_sin, -1, half, head_size),
-        -2,
-    )
-
-    def rotate(x):
-        # The token dimension stays -1 so a symbolic token count is never baked in.
-        shape = list(x.meta["val"].shape[1:])
-        heads = math.prod(shape) // head_size
-        # x as [tokens, heads, head_size], then x1 = x[..., :h], x2 = x[..., h:].
-        heads_view = emit(aten.view.default, x, [-1, heads, head_size])
-        x1 = emit(aten.slice.Tensor, heads_view, -1, 0, half)
-        x2 = emit(aten.slice.Tensor, heads_view, -1, half, head_size)
-        first, second = _rotate_pairs(emit, x1, x2, cos, sin)
-        # x = cat(first, second), back in x's original shape.
-        rotated = emit(aten.cat.default, [first, second], -1)
-        return emit(aten.view.default, rotated, [-1, *shape])
-
-    return {query: rotate(query), key: rotate(key)}
+    return _tuple_results(op, results)
 
 
 def _mrope(emit: _Emitter, args: list) -> dict:
@@ -271,18 +426,7 @@ def _mrope(emit: _Emitter, args: list) -> dict:
     )
     half = rotary_dim // 2
 
-    def column_indices(start, end):
-        """Emit integer indices on the positions' device, without leaving fake mode."""
-        return emit(
-            aten.arange.start_step,
-            start,
-            end,
-            1,
-            dtype=torch.long,
-            device=positions.meta["val"].device,
-        )
-
-    freq = column_indices(0, half)
+    freq = _columns(emit, positions, 0, half)
     if interleaved:
         # Choose an axis before loading the cache, rather than loading all
         # three axes and discarding two values per frequency. Height occupies
@@ -306,12 +450,63 @@ def _mrope(emit: _Emitter, args: list) -> dict:
         use_height = emit(aten.ge.Scalar, freq, t)
         use_width = emit(aten.ge.Scalar, freq, t + h)
 
+    time, height, width = (
+        emit(aten.unsqueeze.default, emit(aten.select.int, positions, 0, axis), -1)
+        for axis in range(3)
+    )
+    row = emit(aten.where.self, use_height, height, time)
+    row = emit(aten.where.self, use_width, width, row)
+    cos = emit(aten.index.Tensor, cache, [row, freq])
+    sin = emit(
+        aten.index.Tensor, cache, [row, _columns(emit, positions, half, rotary_dim)]
+    )
+    return _tuple_results(
+        emit.before,
+        _rotate_heads(emit, (query, key), (cos, sin), head_size, rotary_dim, neox),
+    )
+
+
+def _rotate_heads(
+    emit,
+    values,
+    factors,
+    head_size,
+    rotary_dim,
+    neox,
+    *,
+    cast_factors=False,
+    batched_positions=False,
+):
+    """Emit identical indexed rotation for single- and multi-axis factors.
+
+    ``values`` contains query/key tensors whose features form whole heads of
+    ``head_size`` channels (numeric components). ``factors`` holds [T,R/2]
+    cosine and sine tables, where T counts tokens and R is ``rotary_dim``.
+    Adding a length-one head axis lets every head of a token share its factors.
+    Rotate pairs in the first R channels, leaving the tail intact. ``neox``
+    pairs opposite halves; otherwise pairs are adjacent. For each pair (a, b),
+    emit (a*cos - b*sin, b*cos + a*sin) using the supplied tables.
+
+    Return one FX tensor node per input with its original shape. With
+    ``cast_factors``, round factors to each input's dtype before multiplication;
+    otherwise retain the supplied factor dtype and normal ATen promotion.
+    ``batched_positions`` counts flattened batch/sequence tokens from the
+    factors rather than the first activation dimension. Assume a positive,
+    even R <= head_size, matching factor/token counts, and view-compatible
+    inputs with whole heads; the original call defines those constraints.
+    The complete indexed before/after example is at the MRoPE call site above.
+    """
+    cos, sin = (emit(aten.unsqueeze.default, factor, -2) for factor in factors)
+    # In a batched ordinary call, the position rows count all sequence tokens
+    # (batch × sequence), not just the first activation dimension.
+    tokens = emit(aten.sym_size.int, cos, 0) if batched_positions else None
+    half = rotary_dim // 2
     # Here a lane is a channel index, not a GPU thread. Each rotated output
     # reads its own channel and the other member of its pair. The tail outside
     # rotary_dim must stay unchanged, but where/select still evaluates both
     # candidate expressions. Clamp tail indices before their otherwise-unused
     # reads so an odd head size cannot cause an out-of-bounds partner access.
-    lanes = column_indices(0, head_size)
+    lanes = _columns(emit, cos, 0, head_size)
     partial = rotary_dim < head_size
     active = emit(aten.lt.Scalar, lanes, rotary_dim) if partial else None
     rotated_lane = (
@@ -332,30 +527,38 @@ def _mrope(emit: _Emitter, args: list) -> dict:
         pair_index = emit(aten.floor_divide.Scalar, rotated_lane, 2)
     partner_index = emit(aten.where.self, first, upper, lower)
 
-    time, height, width = (
-        emit(aten.unsqueeze.default, emit(aten.select.int, positions, 0, axis), -1)
-        for axis in range(3)
-    )
-    row = emit(aten.where.self, use_height, height, time)
-    row = emit(aten.where.self, use_width, width, row)
-    cos = emit(aten.index.Tensor, cache, [row, freq])
-    sin = emit(aten.index.Tensor, cache, [row, column_indices(half, rotary_dim)])
-    cos = emit(aten.unsqueeze.default, cos, -2)
-    sin = emit(aten.unsqueeze.default, sin, -2)
-
     def rotate(value):
-        """Return the rotated value in its original shape, keeping T inferred."""
-        shape = value.meta["val"].shape[1:]
-        heads = emit(
-            aten.view.default, value, [-1, math.prod(shape) // head_size, head_size]
-        )
+        """Return the rotated value in its original shape, keeping tokens dynamic."""
+        if tokens is None:
+            tail = value.meta["val"].shape[1:]
+            shape = [-1, *tail]
+            heads_shape = [-1, math.prod(tail) // head_size, head_size]
+        else:
+            shape = [
+                emit(aten.sym_size.int, value, dim)
+                for dim in range(value.meta["val"].ndim)
+            ]
+            heads_shape = [tokens, -1, head_size]
+        heads = emit(aten.view.default, value, heads_shape)
         # Interpret the data as [tokens, independent heads, channels per head].
         # Indexing each output channel's factor and partner in this form avoids
         # separate slice results and concatenation buffers. This representation
         # permits IREE to combine the indexing and arithmetic when legal;
         # it does not itself guarantee that the operations become one kernel.
-        lane_cos = emit(aten.index_select.default, cos, -1, pair_index)
-        lane_sin = emit(aten.index_select.default, sin, -1, pair_index)
+        # Keep factor reads after the head view so a segment cut at that view
+        # passes compact factor tables rather than expanded per-channel values.
+        dtype = value.meta["val"].dtype
+        lane_cos, lane_sin = (
+            emit(
+                aten.index_select.default,
+                emit(aten.to.dtype, factor, dtype)
+                if cast_factors and factor.meta["val"].dtype != dtype
+                else factor,
+                -1,
+                pair_index,
+            )
+            for factor in (cos, sin)
+        )
         partner = emit(aten.index_select.default, heads, -1, partner_index)
         cross = emit(aten.mul.Tensor, partner, lane_sin)
         signed_cross = emit(
@@ -366,10 +569,9 @@ def _mrope(emit: _Emitter, args: list) -> dict:
         )
         if active is not None:
             result = emit(aten.where.self, active, result, heads)
-        return emit(aten.view.default, result, [-1, *shape])
+        return emit(aten.view.default, result, shape)
 
-    results = (rotate(query), rotate(key))
-    return {user: results[user.args[1]] for user in emit.before.users}
+    return tuple(rotate(value) for value in values)
 
 
 _DECOMPOSITIONS: dict[str, _Rule] = {
@@ -378,6 +580,9 @@ _DECOMPOSITIONS: dict[str, _Rule] = {
     "kashi::silu_and_mul": _silu_and_mul,
     "kashi::mrope": _mrope,
     "_C::rotary_embedding": _rotary_embedding,
+    "vllm_ir::rotary_embedding": _vllm_rotary_embedding,
+    "vllm_ir::rotary_embedding.maybe_inplace": _vllm_rotary_embedding,
+    "vllm_ir::rms_norm": _vllm_rms_norm,
 }
 
 # Tags name the vLLM operator, not the functional version that replaced it.
@@ -431,11 +636,14 @@ def decompose_custom_ops(graph: torch.fx.Graph) -> None:
                     f"{tag} result {tuple(new.shape)}/{new.dtype} does not match "
                     f"{mutated.name} {tuple(old.shape)}/{old.dtype}"
                 )
+            if mutated is op:
+                op.replace_all_uses_with(value)
+                continue
             if mutated in op.users:
                 # This is a tuple selection such as getitem(mrope_result, 0),
                 # not an argument buffer. Its value exists only after the
-                # call, so replace every use. The importer already checked
-                # whether removing the original in-place writes was safe.
+                # call, so replace every use. The importer or decomposition
+                # rule has already checked any writes to the original inputs.
                 mutated.replace_all_uses_with(value)
                 graph.erase_node(mutated)
                 continue

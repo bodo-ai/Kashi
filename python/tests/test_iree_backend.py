@@ -281,6 +281,8 @@ def test_alias_only_graph_executes_without_iree_segments(
     assert result.untyped_storage().data_ptr() == source.untyped_storage().data_ptr()
     assert not compiled.ptx_files and compiled.vmfb_path is None
     assert compiled.flow_ir is None and compiled.kernel_manifest is None
+    torch_ir = (compiled.artifact_dir / "torch_ir.mlir").read_text()
+    assert "torch.aten." in torch_ir and "loc(" in torch_ir
 
 
 def test_alias_only_driver_accepts_distinct_input_devices(tmp_path):

@@ -2,6 +2,7 @@
 /// dispatch fusion.
 
 #include "fuse_sibling_epilogue.h"
+#include "optimization_pass.h"
 
 #include "iree/compiler/Dialect/Flow/IR/FlowOps.h"
 #include "iree/compiler/Dialect/TensorExt/IR/TensorExtOps.h"
@@ -315,7 +316,9 @@ GenericOp mergeIntoTail(IRRewriter &rewriter, GenericOp tail,
 }
 
 struct FuseSiblingEpilogue final
-    : PassWrapper<FuseSiblingEpilogue, OperationPass<ModuleOp>> {
+    : kashi::OptimizationPass<FuseSiblingEpilogue> {
+  explicit FuseSiblingEpilogue(std::uint64_t *applications = nullptr)
+      : OptimizationPass(applications) {}
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FuseSiblingEpilogue)
 
   StringRef getArgument() const override {
@@ -344,12 +347,14 @@ struct FuseSiblingEpilogue final
           break;
         }
         tail = mergeIntoTail(rewriter, tail, sibling);
+        recordApplication();
       }
     }
   }
 };
 } // namespace
 
-std::unique_ptr<mlir::Pass> kashi::createFuseSiblingEpiloguePass() {
-  return std::make_unique<FuseSiblingEpilogue>();
+std::unique_ptr<mlir::Pass>
+kashi::createFuseSiblingEpiloguePass(std::uint64_t *applications) {
+  return std::make_unique<FuseSiblingEpilogue>(applications);
 }

@@ -98,9 +98,13 @@ def _ref_silu_and_mul(x):
 
 
 def _ref_rope(positions, x, cache):
+    width = cache.shape[-1]
     cos, sin = (part.unsqueeze(-2) for part in cache[positions].chunk(2, -1))
-    x1, x2 = x.view(x.shape[0], -1, HEAD).chunk(2, -1)
-    return torch.cat((x1 * cos - x2 * sin, x2 * cos + x1 * sin), -1).view(x.shape)
+    heads = x.view(x.shape[0], -1, HEAD)
+    x1, x2 = heads[..., :width].chunk(2, -1)
+    return torch.cat(
+        (x1 * cos - x2 * sin, x2 * cos + x1 * sin, heads[..., width:]), -1
+    ).view(x.shape)
 
 
 # --- Numerics of each rule. ---------------------------------------------------
@@ -151,13 +155,88 @@ def test_silu_and_mul():
     torch.testing.assert_close(_decompose(_silu_and_mul, x)(x), _ref_silu_and_mul(x))
 
 
-def test_rotary_embedding_neox():
-    """Query and key are both rotated by the cached cos/sin at ``positions``."""
-    inputs = pos, q, k, cache = _rope_inputs()
+@pytest.mark.parametrize("width", [HEAD, HEAD // 2], ids=["full-head", "partial-head"])
+def test_rotary_embedding_neox(width):
+    """Rotate only the cache-defined prefix of each query and key head."""
+    inputs = pos, q, k, cache = _rope_inputs(width)
     q_out, k_out = _decompose(_rope, *inputs)(*inputs)
 
     torch.testing.assert_close(q_out, _ref_rope(pos, q, cache))
     torch.testing.assert_close(k_out, _ref_rope(pos, k, cache))
+
+
+@pytest.mark.parametrize("donate", [False, True], ids=["functional", "donated"])
+def test_vllm_rope_and_rms_norm_keep_native_precision(donate):
+    """Round to BF16 at the native gain/factor boundaries, not only at output.
+
+    RMS normalization divides by each vector's root-mean-square magnitude;
+    its learned per-channel gain multiplies an already-rounded BF16 value.
+    Rotary position encoding likewise rounds the FP32 cosine/sine cache to
+    BF16 before multiplying. Moving either cast would change these exact
+    results. The donated variant may reuse the normalized Q/K buffers.
+    """
+    from vllm import ir
+
+    def program(q, k, weight, positions, cache):
+        q = ir.ops.rms_norm(q, weight, EPS)
+        k = ir.ops.rms_norm(k, weight, EPS)
+        rotary = ir.ops.rotary_embedding
+        if donate:
+            rotary = rotary.maybe_inplace
+        q, k = rotary(positions, q, k, HEAD, cache, True)
+        return q, k
+
+    rng = torch.Generator().manual_seed(7)
+    q = torch.randn(T, 2, HEAD, generator=rng, dtype=torch.bfloat16)
+    k = torch.randn(T, 1, HEAD, generator=rng, dtype=torch.bfloat16)
+    weight = torch.randn(HEAD, generator=rng, dtype=torch.bfloat16)
+    cache = torch.randn(10, HEAD // 2, generator=rng)
+    # Native RoPE truncates a 1D positions buffer to the actual query length;
+    # the unused 99 is outside the ten-row cache and must never be looked up.
+    positions = torch.tensor([0, 3, 1, 9, 4, 99])
+    args = q, k, weight, positions, cache
+    q, k = (
+        _ref_rope(positions[:T], _ref_rms(x, weight), cache.bfloat16()) for x in (q, k)
+    )
+    torch.testing.assert_close(
+        _decompose(program, *args)(*args), (q, k), atol=0, rtol=0
+    )
+
+
+def test_vllm_rope_with_batched_positions():
+    """Use one cache row per sequence token, not per outer batch item."""
+    from vllm import ir
+
+    def program(positions, q, k, cache):
+        q_out, k_out = ir.ops.rotary_embedding(positions, q, k, HEAD, cache, True)
+        return q_out, k_out
+
+    rng = torch.Generator().manual_seed(7)
+    positions = torch.tensor([[2, 0, 3], [4, 1, 0]])
+    q = torch.randn(2, 3, 2 * HEAD, generator=rng)
+    k = torch.randn(2, 3, HEAD, generator=rng)
+    cache = torch.randn(5, HEAD, generator=rng)
+    expected = tuple(
+        _ref_rope(positions.flatten(), x.flatten(0, 1), cache).view_as(x)
+        for x in (q, k)
+    )
+    actual = _decompose(program, positions, q, k, cache)(positions, q, k, cache)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+def test_vllm_rope_rejects_donated_graph_inputs():
+    """Dropping the write would change what callers see in their input tensors."""
+    from vllm import ir
+
+    def program(q, k, positions, cache):
+        q_out, k_out = ir.ops.rotary_embedding.maybe_inplace(
+            positions, q, k, HEAD, cache, True
+        )
+        return q_out, k_out
+
+    positions, q, k, cache = _rope_inputs()
+    with pytest.raises(NotImplementedError, match="mutates a graph input"):
+        _normalize(_trace(program, q, k, positions, cache), decompose_custom_ops=True)
 
 
 @pytest.mark.parametrize("is_neox", [True, False], ids=["neox", "gptj"])
@@ -256,12 +335,11 @@ def test_rms_norm_then_rotary_through_views():
         ({"rope_dim_offset": 1}, HEAD),
         ({"inverse": True}, HEAD),
         ({"key": False}, HEAD),
-        ({}, HEAD // 2),  # partial rotary
     ],
-    ids=["not_neox", "rope_dim_offset", "inverse", "no_key", "partial_rotary"],
+    ids=["not_neox", "rope_dim_offset", "inverse", "no_key"],
 )
 def test_unsupported_rotary_variants_raise(variant, cache_width):
-    """Variants other than full-head NeoX with a key raise."""
+    """Reject non-NeoX, offset, inverse and query-only legacy calls."""
     gm = _trace(lambda *args: _rope(*args, **variant), *_rope_inputs(cache_width))
 
     with pytest.raises(NotImplementedError, match="rotary_embedding"):

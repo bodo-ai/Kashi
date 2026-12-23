@@ -24,27 +24,40 @@
 //                                                        Python: rebuild FX
 
 #include "kashi/iree_compiler.h"
+#include "../plugin/fold_identity_dtype_casts.h"
+#include "../plugin/fold_inverse_views.h"
+#include "../plugin/fuse_sibling_epilogue.h"
+#include "../plugin/fuse_whole_head_rope.h"
+#include "../plugin/redundant_resize.h"
+#include "../plugin/sink_rotary_normalization.h"
 #include "kashi/iree_partition.h"
 #include "kashi/kernel_manifest.h"
 #include "kernel_manifest_detail.h"
 
 #include <cassert>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <string_view>
 
 #include "iree/compiler/Dialect/VM/Target/Bytecode/BytecodeModuleTarget.h"
 #include "iree/compiler/Pipelines/Pipelines.h"
 #include "iree/compiler/embedding_api.h"
 #include "iree/compiler/mlir_interop.h"
 #include "mlir/CAPI/IR.h"
+#include "mlir/Pass/Pass.h" // IWYU pragma: keep
+#include "mlir/Pass/PassManager.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/Twine.h"
+#include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
 
 namespace kashi {
@@ -52,6 +65,38 @@ namespace {
 using namespace mlir;
 using llvm::StringLiteral;
 namespace fs = std::filesystem;
+struct Optimization {
+  StringLiteral name;
+  std::unique_ptr<Pass> (*create)(std::uint64_t *);
+};
+
+constexpr Optimization prePartitionOptimizations[] = {
+    {"kashi-fold-inverse-views", createFoldInverseViewsPass},
+    {"kashi-eliminate-redundant-resize", createRedundantResizePass},
+    {"kashi-fold-identity-dtype-casts", createFoldIdentityDtypeCastsPass},
+    {"kashi-sink-rotary-normalization", createSinkRotaryNormalizationPass},
+};
+constexpr Optimization postPartitionOptimizations[] = {
+    {"kashi-fuse-whole-head-rope", createFuseWholeHeadRopePass},
+    {"kashi-fuse-sibling-epilogue", createFuseSiblingEpiloguePass},
+};
+// Keys refer to the static descriptors; counters belong to one compilation.
+using OptimizationCounts = std::map<std::string_view, std::uint64_t>;
+
+/// Include enabled but unmatched or unreached optimizations with zero totals.
+OptimizationCounts makeOptimizationCounts() {
+  OptimizationCounts counts;
+  auto enable = [&](llvm::ArrayRef<Optimization> optimizations) {
+    for (const auto &optimization : optimizations) {
+      counts.emplace(
+          std::string_view(optimization.name.data(), optimization.name.size()),
+          0);
+    }
+  };
+  enable(prePartitionOptimizations);
+  enable(postPartitionOptimizations);
+  return counts;
+}
 
 template <auto Destroy> struct Deleter {
   /// Destroy a non-null embedding handle.
@@ -291,6 +336,24 @@ public:
     nextPhase = to;
   }
 
+  /// Run production passes with optional compilation-local application totals.
+  void runOptimizations(llvm::StringRef checkpoint,
+                        llvm::ArrayRef<Optimization> optimizations,
+                        OptimizationCounts *counts) {
+    auto module = takeModule();
+    PassManager manager(module->getContext());
+    for (const auto &optimization : optimizations) {
+      auto name =
+          std::string_view(optimization.name.data(), optimization.name.size());
+      manager.addPass(
+          optimization.create(counts ? &counts->at(name) : nullptr));
+    }
+    if (failed(manager.run(*module))) {
+      diagnostics.fail("pass at " + checkpoint);
+    }
+    putModule(std::move(module), "verify optimization checkpoint");
+  }
+
   /// Run a named pass pipeline against the current module.
   void runPasses(llvm::StringRef checkpoint, llvm::StringLiteral pipeline) {
     if (!ireeCompilerInvocationRunPassPipeline(handle.get(),
@@ -341,18 +404,31 @@ void writeModule(ModuleOp module, const fs::path &path,
                 });
 }
 
+/// Save counts only after native compilation succeeds; Python renders the
+/// report.
+void writeOptimizationCounts(const fs::path &dir,
+                             const OptimizationCounts *counts,
+                             Diagnostics &diagnostics) {
+  if (!counts) {
+    return;
+  }
+  llvm::json::Object object;
+  for (const auto &[name, applications] : *counts) {
+    object[llvm::StringRef(name.data(), name.size())] = applications;
+  }
+  writeArtifact(dir / "optimization-counts.json", diagnostics,
+                "write optimization counts", [&](llvm::raw_ostream &out) {
+                  out << llvm::formatv("{0:2}",
+                                       llvm::json::Value(std::move(object)))
+                      << '\n';
+                  return success();
+                });
+}
+
 struct PartitionResult {
   std::optional<std::string> sourceDevice;
   bool empty;
 };
-
-/// Return the pass pipeline that must run before splitting the original graph.
-/// See cpp/plugin directory and search for these strings to see what the
-/// pass does.
-StringLiteral prePartitionPasses() {
-  return "kashi-fold-inverse-views,kashi-eliminate-redundant-resize,"
-         "kashi-fold-identity-dtype-casts";
-}
 
 /// Outline and write driver and segment artifacts before lowering.
 PartitionResult partitionInput(Invocation &invocation, const fs::path &dir,
@@ -374,7 +450,10 @@ PartitionResult partitionInput(Invocation &invocation, const fs::path &dir,
 
 using Phase = mlir::iree_compiler::IREEVMPipelinePhase;
 
-/// Select the production or test passes for a checkpoint.
+/// Select verification/test passes after an IREE phase, or none for that hook.
+/// Phase::Start precedes IREE lowering; all other hooks see the completed
+/// phase's IR. These hooks act on already outlined segments, unlike the
+/// pre-partition optimizations that can still prevent driver boundaries.
 std::optional<StringLiteral>
 checkpointPasses(Phase phase, IreeBackend backend,
                  std::optional<IreeTestPipeline> testPipeline) {
@@ -386,8 +465,6 @@ checkpointPasses(Phase phase, IreeBackend backend,
       return StringLiteral("kashi-verify-segments,kashi-probe-torch");
     }
     return StringLiteral("kashi-verify-segments");
-  case Phase::GlobalOptimization:
-    return StringLiteral("kashi-fuse-sibling-epilogue");
   case Phase::Flow:
     if (testPipeline == IreeTestPipeline::FailAtFlow) {
       return StringLiteral("kashi-fail-flow-probe");
@@ -492,6 +569,7 @@ void emitVmBytecode(Invocation &invocation, const fs::path &dir,
 void lowerWithCheckpoints(Invocation &invocation, const fs::path &dir,
                           IreeBackend backend,
                           std::optional<IreeTestPipeline> testPipeline,
+                          OptimizationCounts *counts,
                           Diagnostics &diagnostics) {
   std::vector<KernelIdentity> identities;
   // The Flow identities and the HAL manifest are one contract: their backend
@@ -501,15 +579,20 @@ void lowerWithCheckpoints(Invocation &invocation, const fs::path &dir,
                                                          llvm::StringRef name,
                                                          llvm::StringRef) {
     const auto pipeline = checkpointPasses(phase, backend, testPipeline);
+    const bool optimize = phase == Phase::GlobalOptimization;
     const bool flowSnapshot = phase == Phase::Flow;
     const bool phaseSnapshot =
         phase == Phase::Stream || phase == Phase::ExecutableTargets;
     const bool manifest = native && phase == Phase::HAL;
-    if (!pipeline && !flowSnapshot && !phaseSnapshot && !manifest) {
+    if (!pipeline && !optimize && !flowSnapshot && !phaseSnapshot &&
+        !manifest) {
       return;
     }
     if (phase != Phase::Start) {
       invocation.lowerTo(name);
+    }
+    if (optimize) {
+      invocation.runOptimizations(name, postPartitionOptimizations, counts);
     }
     if (pipeline) {
       invocation.runPasses(name, *pipeline);
@@ -559,9 +642,16 @@ compile(const std::string &assembly, const IreeCompileOptions &options,
   const auto source = wrapSource(session, assembly, diagnostics);
   Invocation invocation(session, diagnostics);
   invocation.parse(source);
-  invocation.runPasses("imported Torch", prePartitionPasses());
+  std::optional<OptimizationCounts> optimizationCounts;
+  if (options.collectOptimizationCounts) {
+    optimizationCounts.emplace(makeOptimizationCounts());
+  }
+  auto *counts = optimizationCounts ? &*optimizationCounts : nullptr;
+  invocation.runOptimizations("imported Torch", prePartitionOptimizations,
+                              counts);
   auto partition = partitionInput(invocation, dir, options, diagnostics);
   if (partition.empty) {
+    writeOptimizationCounts(dir, counts, diagnostics);
     return std::move(partition.sourceDevice);
   }
   const auto &architecture = backend.backend == IreeBackend::ROCM
@@ -579,8 +669,9 @@ compile(const std::string &assembly, const IreeCompileOptions &options,
   if (error) {
     diagnostics.fail("create phase directory", error.message());
   }
-  lowerWithCheckpoints(invocation, dir, backend.backend, testPipeline,
+  lowerWithCheckpoints(invocation, dir, backend.backend, testPipeline, counts,
                        diagnostics);
+  writeOptimizationCounts(dir, counts, diagnostics);
   return std::move(partition.sourceDevice);
 }
 } // namespace

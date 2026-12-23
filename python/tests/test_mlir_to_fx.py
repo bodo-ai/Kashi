@@ -412,6 +412,28 @@ func.func @main(%arg0: !torch.vtensor<[3],f32>) -> !torch.vtensor<[3],f32> {
     )
 
 
+def test_rebuild_multi_result_custom_operator():
+    """Native tuple results retain their order and feed independent consumers."""
+    module = _parse("""
+func.func @main(%arg0: !torch.vtensor<[2,4],f32>) -> (!torch.vtensor<[2,2],si64>, !torch.vtensor<[2,2],f32>) {
+  %k = torch.constant.int 2
+  %dim = torch.constant.int -1
+  %true = torch.constant.bool true
+  %values, %indices = torch.operator "torch.aten.topk"(%arg0, %k, %dim, %true, %true) : (!torch.vtensor<[2,4],f32>, !torch.int, !torch.int, !torch.bool, !torch.bool) -> (!torch.vtensor<[2,2],f32>, !torch.vtensor<[2,2],si64>)
+  %alpha = torch.constant.int 1
+  %doubled = torch.aten.add.Tensor %values, %values, %alpha : !torch.vtensor<[2,2],f32>, !torch.vtensor<[2,2],f32>, !torch.int -> !torch.vtensor<[2,2],f32>
+  return %indices, %doubled : !torch.vtensor<[2,2],si64>, !torch.vtensor<[2,2],f32>
+}
+""")
+    rebuilt = rebuild_fx(module)
+    indices, doubled = rebuilt(
+        torch.tensor([[1.0, -2.0, 7.0, 3.0], [6.0, 2.0, 4.0, 0.0]])
+    )
+    torch.testing.assert_close(indices, torch.tensor([[2, 3], [0, 2]]))
+    torch.testing.assert_close(doubled, torch.tensor([[14.0, 6.0], [12.0, 8.0]]))
+    assert call_targets(rebuilt).count(torch.ops.aten.topk.default) == 1
+
+
 def _with_operator(name):
     return _parse(f"""
 func.func @main(%arg0: !torch.vtensor<[2],f32>, %arg1: !torch.any) -> !torch.vtensor<[2],f32> {{
