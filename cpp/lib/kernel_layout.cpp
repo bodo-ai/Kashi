@@ -11,7 +11,6 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Matchers.h"
 #include "llvm/ADT/DenseMap.h"
-#include "llvm/Support/MathExtras.h"
 
 namespace kashi {
 using namespace mlir;
@@ -248,7 +247,8 @@ LogicalResult readLayout(func::FuncOp function, KernelIdentity &identity) {
             !(integer.getType().isIndex() ||
               integer.getType().isSignlessInteger(32) ||
               integer.getType().isSignlessInteger(64)) ||
-            integer.getInt() <= 0 || !llvm::isPowerOf2_64(integer.getInt())) {
+            integer.getValue().isNegative() ||
+            !integer.getValue().isPowerOf2()) {
           return function.emitError("invalid stream.alignment on binding ")
                  << identity.alignments.size();
         }

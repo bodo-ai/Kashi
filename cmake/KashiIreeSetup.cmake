@@ -32,11 +32,6 @@ option(KASHI_USE_PUBLISHED_IREE_SDK "Download the pinned IREE SDK instead of bui
 if(KASHI_USE_PUBLISHED_IREE_SDK AND NOT KASHI_IREE_SDK_DIR)
   include("${CMAKE_CURRENT_LIST_DIR}/KashiIreeSdk.cmake")
   kashi_fetch_iree_sdk(KASHI_IREE_SDK_DIR)
-  if(NOT EXISTS "${KASHI_IREE_SDK_DIR}/iree/llvm-project/lib/libLLVMOrcJIT.a" OR
-     NOT EXISTS "${KASHI_IREE_SDK_DIR}/iree/llvm-project/lib/libLLVMJITLink.a")
-    message(STATUS "Published SDK lacks LLVM ORC/JITLink; building pinned IREE from source")
-    set(KASHI_IREE_SDK_DIR "")
-  endif()
 endif()
 if(KASHI_IREE_SDK_DIR)
   if(APPLE AND CMAKE_OSX_ARCHITECTURES AND NOT CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")

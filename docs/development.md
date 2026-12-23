@@ -430,9 +430,8 @@ CMake uses the published IREE SDKs, including LLVM CPU codegen, by default on
 Linux x86-64 and on arm64-only macOS 26 or newer builds that do not target an
 older macOS. Other configurations, including builds that request both CUDA
 and ROCm, default to building IREE from source. CI explicitly selects the
-published SDKs.
-SDKs must include LLVM OrcJIT and JITLink. When the published archive lacks
-these libraries, CMake builds pinned IREE from source instead.
+published SDKs. Locally built SDKs must also include LLVM OrcJIT and JITLink
+for dynamic dispatch grids. Rebuild older archives before using them.
 
 Set `KASHI_USE_PUBLISHED_IREE_SDK` to `ON` or `OFF` in the environment to
 override the default for a fresh build, or pass the option with `-D` to change

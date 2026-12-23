@@ -50,7 +50,8 @@ LogicalResult extractCudaBinary(IREE::HAL::ExecutableBinaryOp binary,
         kernelName ? StringRef(kernelName, flatbuffers_string_len(kernelName))
                    : StringRef();
     if (!exportName || !validGpuEntry(moduleIndex, images.size(), entryName)) {
-      return binary.emitError("invalid serialized CUDA module index or entry name");
+      return binary.emitError(
+          "invalid serialized CUDA module index or entry name");
     }
     auto bindings = iree_hal_cuda_BindingBits_vec_len(
         iree_hal_cuda_ExportDef_binding_flags(entry));

@@ -51,4 +51,4 @@ GridModule::Function GridModule::lookup(const std::string &entry) const {
   }
   return address->toPtr<Function>();
 }
-}
+} // namespace kashi

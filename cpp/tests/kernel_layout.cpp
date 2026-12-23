@@ -115,18 +115,12 @@ TEST_CASE_METHOD(LayoutFixture,
                  "Flow preserves tensor integer signedness and precision",
                  "[iree][layout]") {
   constexpr std::pair<const char *, ElementKind> kinds[] = {
-      {"i1", ElementKind::I1},
-      {"i8", ElementKind::I8},
-      {"i16", ElementKind::I16},
-      {"i32", ElementKind::I32},
-      {"i64", ElementKind::I64},
-      {"ui8", ElementKind::UI8},
-      {"ui16", ElementKind::UI16},
-      {"ui32", ElementKind::UI32},
-      {"ui64", ElementKind::UI64},
-      {"f16", ElementKind::F16},
-      {"bf16", ElementKind::BF16},
-      {"f32", ElementKind::F32},
+      {"i1", ElementKind::I1},     {"i8", ElementKind::I8},
+      {"i16", ElementKind::I16},   {"i32", ElementKind::I32},
+      {"i64", ElementKind::I64},   {"ui8", ElementKind::UI8},
+      {"ui16", ElementKind::UI16}, {"ui32", ElementKind::UI32},
+      {"ui64", ElementKind::UI64}, {"f16", ElementKind::F16},
+      {"bf16", ElementKind::BF16}, {"f32", ElementKind::F32},
       {"f64", ElementKind::F64},
   };
   for (auto [kind, expected] : kinds) {
@@ -164,7 +158,9 @@ TEST_CASE_METHOD(LayoutFixture,
                  "Stream uses independent binding and word ordinals",
                  "[iree][layout]") {
   KernelIdentity kernel{
-      "example", "entry", "stable",
+      "example",
+      "entry",
+      "stable",
       {TensorArgument{ElementKind::F32, TensorAccess::ReadOnly, {-1}},
        ScalarKind::I32,
        TensorArgument{ElementKind::F32, TensorAccess::WriteOnly, {-1}},
@@ -201,7 +197,9 @@ TEST_CASE_METHOD(LayoutFixture,
                  "Stream layouts join by stable name across executables",
                  "[iree][layout]") {
   std::vector<KernelIdentity> kernels{
-      {"a", "entry", "tensor",
+      {"a",
+       "entry",
+       "tensor",
        {TensorArgument{ElementKind::I1, TensorAccess::ReadWrite, {4}}}},
       {"b", "entry", "scalar", {ScalarKind::Index, ScalarKind::F32}}};
   auto module = parse(R"mlir(
@@ -223,14 +221,39 @@ TEST_CASE_METHOD(LayoutFixture,
   CHECK(kernels[1].bufferOffsetWordIndices.empty());
 }
 
+TEST_CASE_METHOD(LayoutFixture, "Stream preserves positive alignment limits",
+                 "[iree][layout]") {
+  KernelIdentity kernel{
+      "example",
+      "entry",
+      "stable",
+      {TensorArgument{ElementKind::F32, TensorAccess::ReadOnly, {4}},
+       TensorArgument{ElementKind::F32, TensorAccess::WriteOnly, {4}}}};
+  auto module = parse(R"mlir(
+    stream.executable private @example {
+      builtin.module {
+        func.func @stable(%a: !stream.binding {stream.alignment = 1 : i32},
+                          %b: !stream.binding {stream.alignment = 4611686018427387904 : i64}) {
+          return
+        }
+      }
+    }
+  )mlir");
+  REQUIRE(succeeded(kashi::collectStream(*module, kernel)));
+  CHECK(kernel.alignments == std::vector<uint64_t>{1, UINT64_C(1) << 62});
+}
+
 TEST_CASE_METHOD(LayoutFixture,
                  "Stream rejects malformed alignments and signatures",
                  "[iree][layout]") {
   KernelIdentity tensor{
-      "example", "entry", "stable",
+      "example",
+      "entry",
+      "stable",
       {TensorArgument{ElementKind::F32, TensorAccess::ReadOnly, {4}}}};
   for (const char *alignment :
-       {"3 : index", "0 : i32", "-8 : i64", "8 : i16", "\"16\""}) {
+       {"3 : index", "0 : i32", "-8 : i64", "-2147483648 : i32",
+        "-9223372036854775808 : i64", "8 : i16", "\"16\""}) {
     CAPTURE(alignment);
     rejectStream(std::string(R"mlir(
         stream.executable private @example {
@@ -238,6 +261,21 @@ TEST_CASE_METHOD(LayoutFixture,
                      alignment + "}) { return } } }",
                  tensor, "invalid stream.alignment");
   }
+  rejectStream(R"mlir(
+      stream.executable private @example {
+        builtin.module { func.func private @stable(!stream.binding) }
+      })mlir",
+               tensor, "expected a defined, void Stream function");
+  rejectStream(R"mlir(
+      stream.executable private @example {
+        builtin.module {
+          func.func @stable(%a: !stream.binding) -> i32 {
+            %zero = arith.constant 0 : i32
+            return %zero : i32
+          }
+        }
+      })mlir",
+               tensor, "expected a defined, void Stream function");
   rejectStream(R"mlir(
       stream.executable private @example {
         builtin.module { func.func @stable(%a: !stream.binding, %n: i32) { return } }
@@ -265,7 +303,9 @@ TEST_CASE_METHOD(LayoutFixture,
 TEST_CASE_METHOD(LayoutFixture, "Repeated offset uses share one zero-fill word",
                  "[iree][layout]") {
   KernelIdentity kernel{
-      "example", "entry", "stable",
+      "example",
+      "entry",
+      "stable",
       {TensorArgument{ElementKind::I32, TensorAccess::ReadOnly, {4}},
        TensorArgument{ElementKind::I32, TensorAccess::WriteOnly, {4}}}};
   auto module = parse(R"mlir(
@@ -291,17 +331,21 @@ TEST_CASE_METHOD(LayoutFixture, "Repeated offset uses share one zero-fill word",
 TEST_CASE_METHOD(LayoutFixture, "Stream rejects nonzero and unproven offsets",
                  "[iree][layout]") {
   KernelIdentity tensor{
-      "example", "entry", "stable",
+      "example",
+      "entry",
+      "stable",
       {TensorArgument{ElementKind::F32, TensorAccess::ReadOnly, {4}}}};
   for (const char *expression :
        {"arith.constant 4 : index", "arith.addi %word, %four : index",
-        "arith.divui %word, %four : index"}) {
+        "arith.divui %word, %four : index", "arith.shli %word, %width : index",
+        "arith.shli %four, %four : index"}) {
     CAPTURE(expression);
     rejectStream(std::string(R"mlir(
         stream.executable private @example {
           builtin.module {
             func.func @stable(%a: !stream.binding, %n: i32) {
               %four = arith.constant 4 : index
+              %width = arith.constant 64 : index
               %word = arith.index_cast %n : i32 to index
               %offset = )mlir") +
                      expression + R"mlir(
@@ -318,7 +362,9 @@ TEST_CASE_METHOD(LayoutFixture,
                  "Stream offset words cannot affect payload or shape",
                  "[iree][layout]") {
   KernelIdentity tensor{
-      "example", "entry", "stable",
+      "example",
+      "entry",
+      "stable",
       {TensorArgument{ElementKind::F32, TensorAccess::ReadOnly, {-1}}}};
   for (const char *extra :
        {"%v = arith.addi %n, %n : i32", "%v = arith.addi %index, %one : index",

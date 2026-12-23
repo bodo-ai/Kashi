@@ -103,8 +103,8 @@ namespace {
 LogicalResult checkGpuTarget(IREE::HAL::ExecutableExportOp op,
                              IreeBackend backend, KernelIdentity &identity) {
   using Dialect = LLVM::LLVMDialect;
-  auto inner = op->getParentOfType<IREE::HAL::ExecutableVariantOp>()
-                   .getInnerModule();
+  auto inner =
+      op->getParentOfType<IREE::HAL::ExecutableVariantOp>().getInnerModule();
   auto kernel = inner ? inner.lookupSymbol<LLVM::LLVMFuncOp>(op.getSymName())
                       : LLVM::LLVMFuncOp{};
   if (!kernel || kernel.isExternal()) {
@@ -113,8 +113,10 @@ LogicalResult checkGpuTarget(IREE::HAL::ExecutableExportOp op,
   }
 #ifdef KASHI_ENABLE_ROCM_CODEGEN
   if (backend == IreeBackend::ROCM &&
-      !kernel->hasAttrOfType<UnitAttr>(ROCDL::ROCDLDialect::getKernelFuncAttrName())) {
-    return kernel.emitError("expected a ROCDL kernel for ") << identity.stableName;
+      !kernel->hasAttrOfType<UnitAttr>(
+          ROCDL::ROCDLDialect::getKernelFuncAttrName())) {
+    return kernel.emitError("expected a ROCDL kernel for ")
+           << identity.stableName;
   }
 #endif
   auto type = kernel.getFunctionType();
@@ -308,7 +310,8 @@ LogicalResult addRecord(ModuleOp module, llvm::json::Object &manifest,
   llvm::json::Array arguments;
   for (auto &arg : identity.arguments) {
     if (auto *scalar = std::get_if<ScalarKind>(&arg)) {
-      arguments.push_back(llvm::json::Object{{"scalar", manifestName(*scalar)}});
+      arguments.push_back(
+          llvm::json::Object{{"scalar", manifestName(*scalar)}});
     } else {
       const auto &tensor = std::get<TensorArgument>(arg);
       llvm::json::Array shape;
@@ -316,9 +319,10 @@ LogicalResult addRecord(ModuleOp module, llvm::json::Object &manifest,
         shape.push_back(dim == -1 ? llvm::json::Value(nullptr)
                                   : llvm::json::Value(dim));
       }
-      arguments.push_back(llvm::json::Object{
-          {"access", manifestName(tensor.access)},
-          {"element", manifestName(tensor.element)}, {"shape", std::move(shape)}});
+      arguments.push_back(
+          llvm::json::Object{{"access", manifestName(tensor.access)},
+                             {"element", manifestName(tensor.element)},
+                             {"shape", std::move(shape)}});
     }
   }
   if (!manifest.getObject(identity.executable)) {

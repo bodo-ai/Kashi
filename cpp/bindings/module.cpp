@@ -59,9 +59,10 @@ NB_MODULE(_native, m) {
   namespace nb = nanobind;
   nb::class_<kashi::GridModule>(m, "_GridModule")
       .def(nb::init<const std::filesystem::path &>())
-      .def("lookup", [](const kashi::GridModule &module, const std::string &entry) {
-        return reinterpret_cast<uintptr_t>(module.lookup(entry));
-      });
+      .def("lookup",
+           [](const kashi::GridModule &module, const std::string &entry) {
+             return reinterpret_cast<uintptr_t>(module.lookup(entry));
+           });
   const nb::exception<kashi::UnsupportedPartition> unsupportedPartition(
       m, "_UnsupportedPartition", PyExc_NotImplementedError);
   m.def(

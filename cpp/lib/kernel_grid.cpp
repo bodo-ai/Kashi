@@ -35,7 +35,8 @@ namespace fs = std::filesystem;
 
 constexpr char gridBitcode[] = "grid.bc";
 
-/// Extract IREE's workgroup size calculation into a standalone function we can call
+/// Extract IREE's workgroup size calculation into a standalone function we can
+/// call
 LogicalResult extractGridFunction(ModuleOp host,
                                   HAL::ExecutableExportOp exportOp,
                                   KernelIdentity &identity) {
@@ -79,7 +80,8 @@ LogicalResult extractGridFunction(ModuleOp host,
       func::ReturnOp::create(b, op.getLoc(), results);
     } else {
       if (op.getNumRegions() || !isMemoryEffectFree(&op)) {
-        return op.emitOpError("expected a side-effect-free grid operation without regions");
+        return op.emitOpError(
+            "expected a side-effect-free grid operation without regions");
       }
       b.clone(op, mapping);
     }

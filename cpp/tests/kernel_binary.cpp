@@ -144,15 +144,16 @@ TEST_CASE_METHOD(BinaryFixture,
 TEST_CASE_METHOD(BinaryFixture, "CUDA rejects empty or truncated PTX images") {
   for (auto text : {llvm::StringRef(), llvm::StringRef("a\0b", 3)}) {
     auto binary = cuda(text);
-    CHECK(mlir::failed(kashi::detail::extractCudaBinary(
-        *binary, directory, nextImage, locations)));
+    CHECK(mlir::failed(kashi::detail::extractCudaBinary(*binary, directory,
+                                                        nextImage, locations)));
     CHECK(locations.empty());
     CHECK(fs::is_empty(directory));
   }
 }
 
 #ifdef KASHI_ENABLE_ROCM_CODEGEN
-TEST_CASE_METHOD(BinaryFixture, "HIP preserves opaque images and export metadata") {
+TEST_CASE_METHOD(BinaryFixture,
+                 "HIP preserves opaque images and export metadata") {
   llvm::StringRef bytes("a\0b", 3);
   llvm::StringRef stable;
   SECTION("linked name only") {}
@@ -181,8 +182,8 @@ TEST_CASE_METHOD(BinaryFixture, "HIP rejects incomplete serialized exports") {
   SECTION("empty entry") { name = ""; }
   SECTION("embedded null") { name = llvm::StringRef("a\0b", 3); }
   auto binary = hip(bytes, ordinal, "stable", name);
-  CHECK(mlir::failed(kashi::detail::extractHipBinary(
-      *binary, directory, nextImage, locations)));
+  CHECK(mlir::failed(kashi::detail::extractHipBinary(*binary, directory,
+                                                     nextImage, locations)));
   CHECK(locations.empty());
 }
 #endif

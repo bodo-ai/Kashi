@@ -115,12 +115,14 @@ TEST_CASE("GPU exports validate the lowered LLVM definition before linking") {
   Type result = LLVM::LLVMVoidType::get(&context);
   Attribute marker;
   Attribute alignment = builder.getI32IntegerAttr(16);
+  uint64_t expectedAlignment = 16;
   StringRef attribute = "llvm.noalias";
   unsigned index = 0;
   bool accepted = false;
   bool declaration = false;
   bool variadic = false;
   SECTION("CUDA needs no kernel marker") { accepted = true; }
+  SECTION("CUDA rejects HIP's inreg attribute") { attribute = "llvm.inreg"; }
   SECTION("unused binding") {
     attribute = "llvm.readnone";
     accepted = true;
@@ -136,6 +138,16 @@ TEST_CASE("GPU exports validate the lowered LLVM definition before linking") {
   SECTION("wrong constant type") { params[2] = builder.getI64Type(); }
   SECTION("unsupported attribute") { attribute = "llvm.byval"; }
   SECTION("zero alignment") { alignment = builder.getI32IntegerAttr(0); }
+  SECTION("largest power-of-two alignment representable in uint64_t") {
+    alignment = builder.getIntegerAttr(builder.getIntegerType(128),
+                                       llvm::APInt::getOneBitSet(128, 63));
+    expectedAlignment = uint64_t{1} << 63;
+    accepted = true;
+  }
+  SECTION("alignment exceeds uint64_t") {
+    alignment = builder.getIntegerAttr(builder.getIntegerType(128),
+                                       llvm::APInt::getOneBitSet(128, 64));
+  }
   SECTION("non-power-of-two alignment") {
     alignment = builder.getI32IntegerAttr(3);
   }
@@ -157,7 +169,8 @@ TEST_CASE("GPU exports validate the lowered LLVM definition before linking") {
   auto inner = ModuleOp::create(builder, grids.loc);
   builder.setInsertionPointToStart(inner.getBody());
   auto type = LLVM::LLVMFunctionType::get(result, params, variadic);
-  auto kernel = LLVM::LLVMFuncOp::create(builder, grids.loc, op.getSymName(), type);
+  auto kernel =
+      LLVM::LLVMFuncOp::create(builder, grids.loc, op.getSymName(), type);
   if (!declaration) {
     builder.setInsertionPointToStart(kernel.addEntryBlock(builder));
     LLVM::ReturnOp::create(builder, grids.loc, ValueRange{});
@@ -170,7 +183,7 @@ TEST_CASE("GPU exports validate the lowered LLVM definition before linking") {
   kernel.setArgAttr(1, "llvm.align", builder.getI32IntegerAttr(16));
   REQUIRE(succeeded(grids.compile(backend)) == accepted);
   if (accepted) {
-    CHECK(identity.alignments == std::vector<uint64_t>{16, 32});
+    CHECK(identity.alignments == std::vector<uint64_t>{expectedAlignment, 32});
   }
 }
 
@@ -243,6 +256,20 @@ TEST_CASE("HAL host grids preserve IREE arithmetic for valid workloads") {
   CHECK(run(5, {15, 1}) == Counts{7, 1, 1});
 }
 
+TEST_CASE("HAL static counts include both uint32 endpoints") {
+  Grids grids;
+  grids.add(R"mlir(
+    %zero = arith.constant 0 : index
+    %one = arith.constant 1 : index
+    %max = arith.constant 4294967295 : index
+    return %zero, %one, %max : index, index, index
+  )mlir");
+  REQUIRE(succeeded(grids.compile()));
+  CHECK(std::get<Counts>(grids.records.front().grid) ==
+        Counts{0, 1, UINT32_MAX});
+  CHECK(fs::is_empty(grids.dir));
+}
+
 TEST_CASE("Invalid HAL launches fail before grid bitcode emission") {
   Grids grids;
   auto backend = kashi::IreeBackend::LLVMCPU;
@@ -295,7 +322,8 @@ TEST_CASE("Invalid HAL launches fail before grid bitcode emission") {
   }
   SECTION("side effects") {
     auto op = grids.add(fixedGrid);
-    grids.builder.setInsertionPoint(op.getWorkgroupCountBody()->getTerminator());
+    grids.builder.setInsertionPoint(
+        op.getWorkgroupCountBody()->getTerminator());
     func::CallOp::create(grids.builder, grids.loc, "external", TypeRange{},
                          ValueRange{});
   }

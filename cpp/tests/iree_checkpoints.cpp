@@ -29,8 +29,8 @@
 
 namespace {
 namespace fs = std::filesystem;
-using kashi::IreeBackend;
 using kashi::ElementKind;
+using kashi::IreeBackend;
 using kashi::ScalarKind;
 using kashi::TensorAccess;
 using kashi::TensorArgument;
@@ -671,15 +671,15 @@ TEST_CASE("CPU manifest rejects inconsistent linked dispatch records") {
   mlir::MLIRContext context;
   auto module =
       makeCpuExecutable(context, readBinaryFile(KASHI_CPU_MANIFEST_FIXTURE));
-  kashi::KernelIdentity record{"original",
-                               "second",
-                               "fixture_dispatch_second",
-                               {ScalarKind::I64,
-                                TensorArgument{ElementKind::F32,
-                                               TensorAccess::WriteOnly, {8}}},
-                               {16},
-                               3,
-                               {1}};
+  kashi::KernelIdentity record{
+      "original",
+      "second",
+      "fixture_dispatch_second",
+      {ScalarKind::I64,
+       TensorArgument{ElementKind::F32, TensorAccess::WriteOnly, {8}}},
+      {16},
+      3,
+      {1}};
   SECTION("binding count") { record.alignments.clear(); }
   SECTION("constant word count") { record.constantWordCount = 2; }
   SECTION("bad stream alignment") { record.alignments[0] = 12; }
@@ -846,7 +846,8 @@ TEST_CASE("CUDA manifest checks module indices and serialized entry names") {
       REQUIRE(exported->getString("entry") == llvm::StringRef(kernel));
     } else {
       REQUIRE(mlir::failed(result));
-      REQUIRE(diagnostic == "invalid serialized CUDA module index or entry name");
+      REQUIRE(diagnostic ==
+              "invalid serialized CUDA module index or entry name");
       REQUIRE(!fs::exists(manifest));
     }
   }

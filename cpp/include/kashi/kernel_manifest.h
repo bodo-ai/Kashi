@@ -15,7 +15,19 @@ namespace kashi {
 enum class ScalarKind { I32, F32, I64, Index };
 
 enum class ElementKind {
-  F64, F32, F16, BF16, I1, I8, UI8, I16, UI16, I32, UI32, I64, UI64
+  F64,
+  F32,
+  F16,
+  BF16,
+  I1,
+  I8,
+  UI8,
+  I16,
+  UI16,
+  I32,
+  UI32,
+  I64,
+  UI64
 };
 
 enum class TensorAccess { ReadOnly, WriteOnly, ReadWrite };
@@ -52,7 +64,8 @@ struct KernelIdentity {
   std::vector<uint64_t> alignments;
   // How many words of constant data are required by the kernel
   uint32_t constantWordCount = 0;
-  // What indices in the constant words contain buffer offsets for tensor arguments.
+  // What indices in the constant words contain buffer offsets for tensor
+  // arguments.
   std::vector<uint32_t> bufferOffsetWordIndices;
   std::array<int64_t, 3> workgroupSize{1, 1, 1};
   int64_t workgroupLocalMemoryBytes = 0;

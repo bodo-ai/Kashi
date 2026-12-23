@@ -12,9 +12,8 @@ LogicalResult extractHipBinary(IREE::HAL::ExecutableBinaryOp binary,
                                const std::filesystem::path &directory,
                                size_t &nextImage,
                                llvm::StringMap<KernelLocation> &locations) {
-  auto flatbuffer =
-      readGpuHeader(binary, ManifestBackend::HIP,
-                    iree_hal_hip_ExecutableDef_file_identifier);
+  auto flatbuffer = readGpuHeader(binary, ManifestBackend::HIP,
+                                  iree_hal_hip_ExecutableDef_file_identifier);
   if (!flatbuffer) {
     return failure();
   }
@@ -46,7 +45,8 @@ LogicalResult extractHipBinary(IREE::HAL::ExecutableBinaryOp binary,
     auto name = kernel ? StringRef(kernel, flatbuffers_string_len(kernel))
                        : StringRef();
     if (!validGpuEntry(moduleIndex, images.size(), name)) {
-      return binary.emitError("invalid serialized HIP module index or entry name");
+      return binary.emitError(
+          "invalid serialized HIP module index or entry name");
     }
     auto debug = iree_hal_hip_ExportDef_debug_info(entry);
     auto original = debug ? iree_hal_debug_ExportDef_name(debug) : nullptr;

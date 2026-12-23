@@ -68,7 +68,8 @@ LogicalResult extractCpuBinary(IREE::HAL::ExecutableBinaryOp binary,
     auto name =
         StringAttr::get(binary.getContext(), exports->names[i]).getValue();
     const auto &attrs = exports->attrs[i];
-    KernelLocation location{*file, name, attrs.binding_count, attrs.constant_count};
+    KernelLocation location{*file, name, attrs.binding_count,
+                            attrs.constant_count};
     if (failed(recordLocation(binary, ManifestBackend::CPU, locations, name,
                               std::move(location)))) {
       return failure();
