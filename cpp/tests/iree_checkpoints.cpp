@@ -1,6 +1,7 @@
 #include "kashi/iree_compiler.h"
 #include "kashi/kernel_manifest.h"
 
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -55,12 +56,52 @@ struct Artifacts {
   }
 };
 
+/// Check the report against hand-derived totals for every enabled pass.
+void checkOptimizationCounts(const Artifacts &artifacts,
+                             const std::array<int64_t, 6> &expected) {
+  auto report = llvm::json::parse(artifacts.read("optimization-counts.json"));
+  REQUIRE(static_cast<bool>(report));
+  const auto *counts = report->getAsObject();
+  REQUIRE(counts);
+  constexpr std::array names = {
+      "kashi-eliminate-redundant-resize", "kashi-fold-identity-dtype-casts",
+      "kashi-fold-inverse-views",         "kashi-fuse-sibling-epilogue",
+      "kashi-fuse-whole-head-rope",       "kashi-sink-rotary-normalization"};
+  for (std::size_t index = 0; index < names.size(); ++index) {
+    CAPTURE(names[index]);
+    CHECK(counts->getInteger(names[index]) == expected[index]);
+  }
+}
+
 constexpr auto fixture = R"mlir(
 module {
   func.func @main(%x: !torch.vtensor<[1024],f32>) -> !torch.vtensor<[1024],f32> {
     %y = torch.aten.relu %x : !torch.vtensor<[1024],f32> -> !torch.vtensor<[1024],f32>
     %z = torch.aten.neg %y : !torch.vtensor<[1024],f32> -> !torch.vtensor<[1024],f32>
     return %z : !torch.vtensor<[1024],f32>
+  }
+}
+)mlir";
+
+constexpr auto optimizationFixture = R"mlir(
+module {
+  func.func @main(%x: !torch.vtensor<[2,2],f32>) -> !torch.vtensor<[2,2],f32> {
+    %two = torch.constant.int 2
+    %four = torch.constant.int 4
+    %dtype = torch.constant.int 6
+    %false = torch.constant.bool false
+    %none = torch.constant.none
+    %contiguous = torch.constant.int 0
+    %matrix = torch.prim.ListConstruct %two, %two : (!torch.int, !torch.int) -> !torch.list<int>
+    %vector = torch.prim.ListConstruct %four : (!torch.int) -> !torch.list<int>
+    %base = torch.aten.clone %x, %contiguous : !torch.vtensor<[2,2],f32>, !torch.int -> !torch.vtensor<[2,2],f32>
+    %flat = torch.aten.view %base, %vector {kashi.dense_view} : !torch.vtensor<[2,2],f32>, !torch.list<int> -> !torch.vtensor<[4],f32>
+    %restored = torch.aten.view %flat, %matrix {kashi.dense_view} : !torch.vtensor<[4],f32>, !torch.list<int> -> !torch.vtensor<[2,2],f32>
+    %identity = torch.aten.reshape %restored, %matrix {kashi.dense_view} : !torch.vtensor<[2,2],f32>, !torch.list<int> -> !torch.vtensor<[2,2],f32>
+    %cast1 = torch.aten.to.dtype %identity, %dtype, %false, %false, %none : !torch.vtensor<[2,2],f32>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[2,2],f32>
+    %cast2 = torch.aten.to.dtype %cast1, %dtype, %false, %false, %none : !torch.vtensor<[2,2],f32>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[2,2],f32>
+    %out = torch.aten.neg %cast2 : !torch.vtensor<[2,2],f32> -> !torch.vtensor<[2,2],f32>
+    return %out : !torch.vtensor<[2,2],f32>
   }
 }
 )mlir";
@@ -231,6 +272,64 @@ TEST_CASE("A Flow pass failure does not poison the next embedded invocation") {
   REQUIRE(healthy.read("flow.mlir").find("flow.dispatch") != std::string::npos);
 }
 
+TEST_CASE("Optimization counts do not leak between compilations",
+          "[optimization-counts]") {
+  struct Case {
+    const char *assembly;
+    std::array<int64_t, 6> counts;
+  };
+  for (const auto &test : {Case{optimizationFixture, {1, 2, 1, 0, 0, 0}},
+                           Case{fixture, {0, 0, 0, 0, 0, 0}}}) {
+    Artifacts artifacts;
+    kashi::IreeCompileOptions options{
+        artifacts.directory, IreeBackend::VMVX, {}};
+    options.collectOptimizationCounts = true;
+    kashi::compileIree(test.assembly, options);
+    checkOptimizationCounts(artifacts, test.counts);
+    CHECK_FALSE(artifacts.read("module.vmfb").empty());
+  }
+}
+
+TEST_CASE("Driver-only compilation reports zero optimization counts",
+          "[optimization-counts]") {
+  Artifacts artifacts;
+  kashi::IreeCompileOptions options{artifacts.directory, IreeBackend::CUDA, {}};
+  options.collectOptimizationCounts = true;
+  REQUIRE_FALSE(kashi::compileIree(
+      "module { func.func @main(%x: !torch.vtensor<[4],f32>) -> "
+      "!torch.vtensor<[4],f32> { return %x : !torch.vtensor<[4],f32> } }",
+      options));
+  checkOptimizationCounts(artifacts, {0, 0, 0, 0, 0, 0});
+  CHECK(fs::exists(artifacts.directory / "driver.mlir"));
+  CHECK_FALSE(fs::exists(artifacts.directory / "module.vmfb"));
+}
+
+TEST_CASE("Optimization count failures cannot publish successful reports",
+          "[optimization-counts]") {
+  Artifacts artifacts;
+  kashi::IreeCompileOptions options{artifacts.directory, IreeBackend::VMVX, {}};
+  options.collectOptimizationCounts = true;
+  SECTION("a failed Flow checkpoint has no partial counts") {
+    REQUIRE_THROWS_WITH(
+        kashi::compileIreeForTesting(optimizationFixture, options,
+                                     kashi::IreeTestPipeline::FailAtFlow),
+        Catch::Matchers::ContainsSubstring("pass at flow"));
+    CHECK_FALSE(fs::exists(artifacts.directory / "optimization-counts.json"));
+    CHECK_FALSE(fs::exists(artifacts.directory / "module.vmfb"));
+  }
+  SECTION("a count artifact write failure propagates") {
+    REQUIRE(
+        fs::create_directory(artifacts.directory / "optimization-counts.json"));
+    options.target = IreeBackend::CUDA;
+    REQUIRE_THROWS_WITH(
+        kashi::compileIree("module { func.func @main() { return } }", options),
+        Catch::Matchers::ContainsSubstring("write optimization counts failed"));
+    CHECK_FALSE(
+        fs::is_regular_file(artifacts.directory / "optimization-counts.json"));
+    CHECK(fs::exists(artifacts.directory / "driver.mlir"));
+  }
+}
+
 TEST_CASE("VMVX checkpoints produce a Flow snapshot without CUDA artifacts") {
   Artifacts artifacts;
   kashi::compileIreeForTesting(fixture,
@@ -244,6 +343,79 @@ TEST_CASE("VMVX checkpoints produce a Flow snapshot without CUDA artifacts") {
           std::string::npos);
   REQUIRE(!artifacts.read("phases/module.stream.mlir").empty());
   REQUIRE(!artifacts.read("phases/module.executable-targets.mlir").empty());
+}
+
+TEST_CASE("Residual add and RMSNorm compile to one dispatch",
+          "[fuse-sibling-epilogue][optimization-counts]") {
+  constexpr auto residualRmsNorm = R"mlir(
+module {
+  func.func @main(%arg0: !torch.vtensor<[5120],bf16>, %arg1: !torch.vtensor<[?,5120],bf16>, %arg2: !torch.vtensor<[?,5120],bf16>) -> (!torch.vtensor<[?,5120],bf16>, !torch.vtensor<[?,5120],bf16>) {
+    %int6 = torch.constant.int 6
+    %false = torch.constant.bool false
+    %false_0 = torch.constant.bool false
+    %none = torch.constant.none
+    %float1.000000e00 = torch.constant.float 1.000000e+00
+    %int1 = torch.constant.int 1
+    %int6_1 = torch.constant.int 6
+    %false_2 = torch.constant.bool false
+    %false_3 = torch.constant.bool false
+    %none_4 = torch.constant.none
+    %int6_5 = torch.constant.int 6
+    %false_6 = torch.constant.bool false
+    %false_7 = torch.constant.bool false
+    %none_8 = torch.constant.none
+    %int1_9 = torch.constant.int 1
+    %int15 = torch.constant.int 15
+    %false_10 = torch.constant.bool false
+    %false_11 = torch.constant.bool false
+    %none_12 = torch.constant.none
+    %int2 = torch.constant.int 2
+    %int-1 = torch.constant.int -1
+    %0 = torch.prim.ListConstruct %int-1 : (!torch.int) -> !torch.list<int>
+    %true = torch.constant.bool true
+    %none_13 = torch.constant.none
+    %float9.999990e-07 = torch.constant.float 9.9999999999999995E-7
+    %int1_14 = torch.constant.int 1
+    %int15_15 = torch.constant.int 15
+    %false_16 = torch.constant.bool false
+    %false_17 = torch.constant.bool false
+    %none_18 = torch.constant.none
+    %1 = torch.aten.to.dtype %arg0, %int6, %false, %false_0, %none : !torch.vtensor<[5120],bf16>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[5120],f32>
+    %2 = torch.aten.add.Scalar %1, %float1.000000e00, %int1 : !torch.vtensor<[5120],f32>, !torch.float, !torch.int -> !torch.vtensor<[5120],f32>
+    %3 = torch.aten.to.dtype %arg1, %int6_1, %false_2, %false_3, %none_4 : !torch.vtensor<[?,5120],bf16>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[?,5120],f32>
+    %4 = torch.aten.to.dtype %arg2, %int6_5, %false_6, %false_7, %none_8 : !torch.vtensor<[?,5120],bf16>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[?,5120],f32>
+    %5 = torch.aten.add.Tensor %3, %4, %int1_9 : !torch.vtensor<[?,5120],f32>, !torch.vtensor<[?,5120],f32>, !torch.int -> !torch.vtensor<[?,5120],f32>
+    %6 = torch.aten.to.dtype %5, %int15, %false_10, %false_11, %none_12 : !torch.vtensor<[?,5120],f32>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[?,5120],bf16>
+    %7 = torch.aten.pow.Tensor_Scalar %5, %int2 : !torch.vtensor<[?,5120],f32>, !torch.int -> !torch.vtensor<[?,5120],f32>
+    %8 = torch.aten.mean.dim %7, %0, %true, %none_13 : !torch.vtensor<[?,5120],f32>, !torch.list<int>, !torch.bool, !torch.none -> !torch.vtensor<[?,1],f32>
+    %9 = torch.aten.add.Scalar %8, %float9.999990e-07, %int1_14 : !torch.vtensor<[?,1],f32>, !torch.float, !torch.int -> !torch.vtensor<[?,1],f32>
+    %10 = torch.aten.rsqrt %9 : !torch.vtensor<[?,1],f32> -> !torch.vtensor<[?,1],f32>
+    %11 = torch.aten.mul.Tensor %5, %10 : !torch.vtensor<[?,5120],f32>, !torch.vtensor<[?,1],f32> -> !torch.vtensor<[?,5120],f32>
+    %12 = torch.aten.mul.Tensor %11, %2 : !torch.vtensor<[?,5120],f32>, !torch.vtensor<[5120],f32> -> !torch.vtensor<[?,5120],f32>
+    %13 = torch.aten.to.dtype %12, %int15_15, %false_16, %false_17, %none_18 : !torch.vtensor<[?,5120],f32>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[?,5120],bf16>
+    return %6, %13 : !torch.vtensor<[?,5120],bf16>, !torch.vtensor<[?,5120],bf16>
+  }
+}
+)mlir";
+  Artifacts artifacts;
+  kashi::IreeCompileOptions options{artifacts.directory, IreeBackend::VMVX, {}};
+  options.collectOptimizationCounts = true;
+  kashi::compileIree(residualRmsNorm, options);
+  checkOptimizationCounts(artifacts, {0, 0, 0, 1, 0, 0});
+  Artifacts next;
+  kashi::IreeCompileOptions nextOptions{next.directory, IreeBackend::VMVX, {}};
+  nextOptions.collectOptimizationCounts = true;
+  kashi::compileIree(fixture, nextOptions);
+  checkOptimizationCounts(next, {0, 0, 0, 0, 0, 0});
+  const auto flow = artifacts.read("flow.mlir");
+  INFO(flow);
+  constexpr std::string_view executable = "flow.executable private";
+  int executables = 0;
+  for (auto offset = flow.find(executable); offset != std::string::npos;
+       offset = flow.find(executable, offset + executable.size())) {
+    ++executables;
+  }
+  CHECK(executables == 1);
 }
 
 TEST_CASE("Only VMVX hoists computed constants out of segments") {
@@ -863,12 +1035,11 @@ TEST_CASE("ROCm manifest maps Flow exports to linked kernels") {
       REQUIRE(flow.find(exported.first.str()) != std::string::npos);
       auto *kernel = exported.second.getAsObject();
       REQUIRE(kernel);
-      auto file = kernel->getString("file");
-      auto entry = kernel->getString("entry");
-      REQUIRE(file);
-      REQUIRE(entry);
-      REQUIRE_FALSE(entry->empty());
-      REQUIRE(fs::file_size(artifacts.directory / file->str()) > 0);
+      auto file = kernel->getString("file").value_or("");
+      auto entry = kernel->getString("entry").value_or("");
+      REQUIRE_FALSE(file.empty());
+      REQUIRE_FALSE(entry.empty());
+      REQUIRE(fs::file_size(artifacts.directory / file.str()) > 0);
     }
   }
 }

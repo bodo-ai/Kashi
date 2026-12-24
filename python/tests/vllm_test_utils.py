@@ -1,15 +1,28 @@
 """Shared setup, generation and parity checks for the vLLM integration tests."""
 
 import gc
-import math
+import multiprocessing
 import os
-from contextlib import contextmanager
+import subprocess
+import sys
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from functools import partial
 from unittest.mock import patch
 
 import torch
 from backend_spy import VLLM_SPY
 from gpu_test_utils import GPU_MEMORY_UTILIZATION
+
+
+@dataclass(frozen=True)
+class GenerationResult:
+    """Request lengths, pre-sampler scores and successful request-only graph replays."""
+
+    token_counts: tuple[int, ...]
+    logprobs: tuple[torch.Tensor, ...]
+    cudagraph_replays: int = 0
+
 
 # Local configs and token IDs avoid downloading a model or tokenizer. A head
 # size of 64 is supported by both vLLM's CPU and GPU attention backends.
@@ -45,13 +58,12 @@ QWEN_PROMPTS = [
 ]
 QWEN_MAX_TOKENS = 4
 _QWEN38_WEIGHT_SEED = 20
-# Same prompt lengths, with distinct top-two BF16 scores on simulated H100.
+# Preserve the backend-specific prompts independently of the numerical comparison.
 _QWEN38_TRITON_PROMPTS = [
     {"prompt_token_ids": [1, 2, 3, 4, 6]},
     {"prompt_token_ids": [10, 11, 12, 13, 14, 15, 16, 17, 19]},
 ]
-# Same prompt lengths; on simulated MI300X the default prompts tie exactly in
-# BF16, while these keep top-two scores at least four BF16 ULPs apart.
+# ROCm uses distinct tokens with the same prefill and decode batch sizes.
 _QWEN38_ROCM_PROMPTS = [
     {"prompt_token_ids": [1, 2, 3, 4, 8]},
     {"prompt_token_ids": [10, 11, 12, 13, 14, 15, 16, 17, 21]},
@@ -129,8 +141,6 @@ def fill_qwen38_weights(model, *, seed=_QWEN38_WEIGHT_SEED):
     vLLM's dummy loader repeats its seed for each tensor. Distinct seeds make
     erroneous cross-layer weight reuse observable. Initializing scales before
     kernel processing also preserves transformations such as Marlin's bias.
-    The seed avoids tied top-token scores for the fixed prompts on the tested
-    GPUs with both full and reduced-precision BF16 reductions.
 
     Args:
         model: vLLM model whose parameters have already been loaded.
@@ -172,8 +182,8 @@ def generate(
     dtype="float32",
     weights_preinitialized=False,
     gpu_device=None,
-):
-    """Generate completions from a seeded dummy model and always clean up vLLM."""
+) -> GenerationResult:
+    """Capture pre-sampler scores on fixed prefixes and always clean up vLLM."""
     from vllm import LLM, SamplingParams
     from vllm.distributed.parallel_state import cleanup_dist_env_and_memory
 
@@ -209,10 +219,44 @@ def generate(
             # Exclude vLLM's startup/profile calls: these counts must come from
             # the actual requests, not warmup of the compiled graph.
             VLLM_SPY.token_counts.clear()
-        outputs = llm.generate(
-            prompts, SamplingParams(**sampling_options), **(generation_options or {})
+        (model_type,) = llm.apply_model(type)
+        original_compute_logits = model_type.compute_logits
+        logprobs = []
+
+        def compute_logits(model, *args, **kwargs):
+            """Retain normalized scores before the sampler masks the vocabulary."""
+            logits = original_compute_logits(model, *args, **kwargs)
+            logprobs.append(logits.detach().float().log_softmax(-1).cpu())
+            return logits
+
+        # Force the same prefixes without changing the model's unmasked scores.
+        sampling_params = SamplingParams(
+            **{**sampling_options, "allowed_token_ids": [1]}
         )
-        return [output.outputs[0] for output in outputs]
+        replays = 0
+        original_replay = torch.cuda.CUDAGraph.replay
+
+        def replay(graph):
+            """Count successful real replays during requests, excluding startup."""
+            nonlocal replays
+            result = original_replay(graph)
+            replays += 1
+            return result
+
+        with (
+            patch.object(model_type, "compute_logits", compute_logits),
+            patch.object(torch.cuda.CUDAGraph, "replay", replay)
+            if record_generation
+            else nullcontext(),
+        ):
+            outputs = llm.generate(
+                prompts, sampling_params, **(generation_options or {})
+            )
+        return GenerationResult(
+            token_counts=tuple(len(output.outputs[0].token_ids) for output in outputs),
+            logprobs=tuple(logprobs),
+            cudagraph_replays=replays,
+        )
     finally:
         try:
             if llm is not None:
@@ -233,7 +277,7 @@ def generate(
 
 def generate_qwen(
     model_dir, compilation_config, *, record_generation=False, gpu_device=None
-):
+) -> GenerationResult:
     """Run the offline Qwen3 configuration with fixed seeds and engine options."""
     return generate(
         model_dir,
@@ -256,7 +300,6 @@ def generate_qwen(
             "max_tokens": QWEN_MAX_TOKENS,
             "temperature": 0,
             "seed": 42,
-            "logprobs": 5,
             "ignore_eos": True,
         },
         generation_options={"use_tqdm": False},
@@ -266,8 +309,8 @@ def generate_qwen(
 
 
 @contextmanager
-def _qwen38_dummy_loader():
-    """Initialize raw checkpoint-format tensors before vLLM's kernel packing."""
+def _qwen38_dummy_loader(*, unfused_fp8_activation=False, unfused_qk_norm_rope=False):
+    """Initialize checkpoint tensors and optionally expose ops before packing."""
     from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 
     original = DummyModelLoader.load_weights
@@ -275,6 +318,20 @@ def _qwen38_dummy_loader():
     def load_weights(loader, model, model_config):
         original(loader, model, model_config)
         fill_qwen38_weights(model)
+        if unfused_fp8_activation or unfused_qk_norm_rope:
+            for layer in model.language_model.model.layers:
+                if unfused_fp8_activation:
+                    # Preserve native/Marlin GEMMs while exposing the activation.
+                    layer.mlp.down_proj.requires_unquantized_input = True
+                if unfused_qk_norm_rope and layer.layer_type == "full_attention":
+                    # Expose normalization instead of vLLM's fused Q/K kernel.
+                    attention = layer.self_attn
+                    attention.use_fused_qk_norm_rope_gate = False
+                    # HIP's registered MRoPE wrapper shares CUDA's Triton kernel
+                    # but exposes the operator to decomposition.
+                    attention.rotary_emb._forward_method = (
+                        attention.rotary_emb.forward_hip
+                    )
 
     # These integration engines disable multiprocessing, so the patch is
     # local to the model load and is restored even if initialization fails.
@@ -352,9 +409,32 @@ def _qwen38_cpu_attention_profile():
         yield
 
 
+@contextmanager
+def _qwen38_fp8_gemm(backend, additional_config):
+    """Configure one engine; AITER callers run in a fresh preconfigured process."""
+    from kashi.vllm_config import configure_fp8_gemm
+    from vllm import envs
+
+    previous_getattr = envs.__getattr__
+    try:
+        with patch.dict(os.environ):
+            options = configure_fp8_gemm(backend, additional_config=additional_config)
+            envs.disable_envs_cache()
+            yield options
+    finally:
+        envs.__getattr__ = previous_getattr
+
+
 def generate_qwen38(
-    model_dir, compilation_config, *, record_generation=False, gpu_device=None
-):
+    model_dir,
+    compilation_config,
+    *,
+    record_generation=False,
+    gpu_device=None,
+    unfused_fp8_activation=False,
+    unfused_qk_norm_rope=False,
+    fp8_gemm_backend="auto",
+) -> GenerationResult:
     """Generate fixed-token completions from a two-layer Qwen3.8 model.
 
     Args:
@@ -362,21 +442,29 @@ def generate_qwen38(
         compilation_config: vLLM compilation mode and backend selection.
         record_generation: Keep backend token counts for request invocations.
         gpu_device: Visible CUDA ordinal, or None for the platform default.
+        unfused_fp8_activation: Keep SiLU separate from activation quantization
+            without changing the selected FP8 GEMM implementation.
+        unfused_qk_norm_rope: Expose separate Q/K normalization and registered
+            MRoPE instead of upstream fused/direct-Triton kernels for coverage.
+        fp8_gemm_backend: Select auto, triton or aiter block-scaled FP8 GEMMs;
+            the legacy Triton test override applies only to auto selection.
 
     Returns:
-        The first completion for each fixed prompt, including log probabilities.
+        Request token counts and normalized full-vocabulary scores.
     """
-    kernel_options = (
-        {
-            "kernel_config": {"linear_backend_per_quant": {"fp8_block_w8a8": "triton"}},
-            "additional_config": {"gdn_prefill_backend": "triton"},
-        }
-        if os.environ.get("KASHI_TEST_QWEN38_TRITON") == "1"
-        else {}
+    triton_gdn = os.environ.get("KASHI_TEST_QWEN38_TRITON") == "1"
+    backend = (
+        "triton" if fp8_gemm_backend == "auto" and triton_gdn else fp8_gemm_backend
     )
+    # Hold GDN prefill fixed when comparing FP8 GEMM implementations.
+    additional_config = {"gdn_prefill_backend": "triton"} if backend != "auto" else None
     with (
+        _qwen38_fp8_gemm(backend, additional_config) as kernel_options,
         _qwen38_compilable_model(),
-        _qwen38_dummy_loader(),
+        _qwen38_dummy_loader(
+            unfused_fp8_activation=unfused_fp8_activation,
+            unfused_qk_norm_rope=unfused_qk_norm_rope,
+        ),
         _qwen38_cpu_attention_profile(),
     ):
         return generate(
@@ -403,7 +491,6 @@ def generate_qwen38(
                 "max_tokens": QWEN_MAX_TOKENS,
                 "temperature": 0,
                 "seed": 42,
-                "logprobs": 5,
                 "ignore_eos": True,
             },
             generation_options={"use_tqdm": False},
@@ -412,47 +499,141 @@ def generate_qwen38(
         )
 
 
+def run_aiter_test_in_subprocess(monkeypatch, nodeid):
+    """Run a pytest node in a fresh process with AITER flags set before import.
+
+    ``monkeypatch`` restores the parent's environment; ``nodeid`` selects the
+    exact case. Return True when the child handled it, or False in that child
+    so its caller executes the actual assertions.
+    """
+    if os.environ.get("KASHI_AITER_TEST_CASE") == nodeid:
+        return False
+    from kashi.vllm_config import configure_fp8_gemm
+
+    # vLLM freezes GDN and fusion choices at import, before test setup.
+    with monkeypatch.context() as child_env:
+        child_env.setenv("KASHI_AITER_TEST_CASE", nodeid)
+        for name in (
+            "VLLM_ROCM_USE_AITER_RMSNORM",
+            "VLLM_ROCM_USE_AITER_MHA",
+            "VLLM_ROCM_USE_AITER_MLA",
+            "VLLM_ROCM_USE_AITER_MOE",
+            "VLLM_ROCM_USE_AITER_CUSTOM_AR",
+            "VLLM_ROCM_USE_AITER_TRITON_GEMM",
+        ):
+            child_env.setenv(name, "0")
+        # Track direct helper writes so the parent environment stays unchanged.
+        child_env.setenv("VLLM_ROCM_USE_AITER", "1")
+        child_env.setenv("VLLM_ROCM_USE_AITER_LINEAR", "1")
+        child_env.setenv("AITER_LOG_TUNED_CONFIG", "1")
+        configure_fp8_gemm("aiter")
+        entrypoint = ["-m", "pytest"]
+        if os.environ.get("VGPU_GPU") == "amd/mi300x":
+            entrypoint = [".github/scripts/test-rocm-python.py", "--overlay"]
+        subprocess.run(
+            [sys.executable, *entrypoint, "-vv", "--tb=short", nodeid],
+            check=True,
+        )
+    return True
+
+
+def _qwen38_reference_worker(connection, model_dir, bf16_reductions, **model_options):
+    """Preserve numerical settings and transferred storage in the fresh worker."""
+    from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
+
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = bf16_reductions
+    with connection:
+        result = generate_qwen38(
+            model_dir,
+            CompilationConfig(
+                mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE
+            ),
+            fp8_gemm_backend="triton",
+            **model_options,
+        )
+        connection.send(result)
+        # PyTorch transfers storage handles whose sender must remain alive.
+        connection.recv()
+
+
+def generate_qwen38_reference(model_dir, **model_options):
+    """Generate Triton scores with the compiled engine's non-GEMM settings.
+
+    Pass the same ``model_dir``, GPU and activation and Q/K fusion options as
+    the compiled call to ``generate_qwen38``. Retain AITER feature flags and
+    BF16 reduction settings. Return a GenerationResult with CPU scores; the
+    worker remains alive until their storage is received by the parent.
+    """
+    context = multiprocessing.get_context("spawn")
+    receiver, sender = context.Pipe()
+    matmul = torch.backends.cuda.matmul
+    bf16_reductions = (
+        matmul.allow_bf16_reduced_precision_reduction,
+        matmul.allow_bf16_reduced_precision_reduction_split_k,
+    )
+    worker = context.Process(
+        target=_qwen38_reference_worker,
+        args=(sender, model_dir, bf16_reductions),
+        kwargs=model_options,
+    )
+    # Only kernel_config changes: the master flag also controls GDN decode.
+    worker.start()
+    sender.close()
+    try:
+        result = receiver.recv()
+        receiver.send(None)
+    finally:
+        receiver.close()
+        worker.join()
+    assert worker.exitcode == 0, "uncompiled Triton reference process failed"
+    return result
+
+
+def assert_no_weight_sized_copies(events, weight_shapes):
+    """Reject weight materialization in CPU-profiler ``events``.
+
+    ``weight_shapes`` identifies persistent weights whose per-call copies are
+    forbidden; smaller activation copies remain allowed.
+    """
+    copy_ops = {
+        "aten::clone",
+        "aten::contiguous",
+        "aten::to",
+        "aten::_to_copy",
+        "aten::copy_",
+    }
+    copies = [
+        (event.name, event.input_shapes)
+        for event in events
+        if event.name in copy_ops
+        and any(tuple(shape) in weight_shapes for shape in event.input_shapes)
+    ]
+    assert not copies, f"per-invocation weight-sized copies: {copies}"
+
+
 def assert_outputs_match(
-    actual,
-    expected,
+    actual: GenerationResult,
+    expected: GenerationResult,
     *,
     num_prompts=None,
     max_tokens=None,
-    check_logprob_length=False,
-    check_finite=False,
-    rtol=None,
-    atol=None,
-    near_tie_message=None,
-    require_two_logprobs=False,
+    rtol=1e-4,
+    atol=1e-5,
 ):
-    """Compare token IDs and selected log-probabilities with optional model-specific checks."""
+    """Require matching request sizes and bounded finite scores for every class."""
+    assert len(actual.token_counts) == len(expected.token_counts)
     if num_prompts is not None:
-        assert len(actual) == len(expected) == num_prompts
-    close_options = {}
-    if rtol is not None:
-        close_options["rtol"] = rtol
-    if atol is not None:
-        close_options["atol"] = atol
-    for got, want in zip(actual, expected, strict=True):
-        if max_tokens is not None:
-            assert len(got.token_ids) == len(want.token_ids) == max_tokens
-        assert list(got.token_ids) == list(want.token_ids)
-        if check_logprob_length:
-            assert got.logprobs is not None and want.logprobs is not None
-            assert len(got.logprobs) == len(want.logprobs) == max_tokens
-        for token, got_step, want_step in zip(
-            want.token_ids, got.logprobs, want.logprobs, strict=True
-        ):
-            got_logprob = got_step[token].logprob
-            want_logprob = want_step[token].logprob
-            if check_finite:
-                assert math.isfinite(got_logprob) and math.isfinite(want_logprob)
-            torch.testing.assert_close(
-                torch.tensor(got_logprob), torch.tensor(want_logprob), **close_options
-            )
-            if near_tie_message is not None:
-                top = sorted((lp.logprob for lp in want_step.values()), reverse=True)
-                if require_two_logprobs:
-                    assert len(top) >= 2 and top[0] - top[1] > 1e-4, near_tie_message
-                else:
-                    assert top[0] - top[1] > 1e-4, near_tie_message
+        assert len(actual.token_counts) == num_prompts
+    assert actual.token_counts == expected.token_counts
+    if max_tokens is not None:
+        assert all(count == max_tokens for count in actual.token_counts)
+    assert len(actual.logprobs) == len(expected.logprobs)
+    score_rows = 0
+    for got, want in zip(actual.logprobs, expected.logprobs, strict=True):
+        assert got.ndim == want.ndim == 2
+        assert got.shape == want.shape
+        assert torch.isfinite(got).all(), "actual scores must be finite"
+        assert torch.isfinite(want).all(), "expected scores must be finite"
+        torch.testing.assert_close(got, want, rtol=rtol, atol=atol)
+        score_rows += got.shape[0]
+    assert score_rows == sum(actual.token_counts)

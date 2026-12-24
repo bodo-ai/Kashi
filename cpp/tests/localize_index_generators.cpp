@@ -102,8 +102,10 @@ TEST_CASE("Index generators stay local without changing observed values",
   auto module = parseSourceString<ModuleOp>(source, &context);
   REQUIRE(module);
   PassManager manager(&context);
-  manager.addPass(kashi::createLocalizeIndexGeneratorsPass());
+  std::uint64_t applications = 0;
+  manager.addPass(kashi::createLocalizeIndexGeneratorsPass(&applications));
   REQUIRE(succeeded(manager.run(*module)));
+  REQUIRE(applications == (runtime ? 0 : observed ? 1 : 2));
 
   auto function = *module->getOps<func::FuncOp>().begin();
   auto reads = llvm::to_vector(function.front().getOps<AtenIndexSelectOp>());

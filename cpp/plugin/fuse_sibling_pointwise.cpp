@@ -136,10 +136,13 @@ linalg::GenericOp buildFused(linalg::GenericOp first, linalg::GenericOp second,
 
 struct FuseSiblings final : OpRewritePattern<linalg::GenericOp> {
   DominanceInfo &dominance;
+  std::uint64_t *applications;
 
   /// Reuse block dominance across rewrites; this pass never changes the CFG.
-  FuseSiblings(MLIRContext *context, DominanceInfo &dominance)
-      : OpRewritePattern(context), dominance(dominance) {}
+  FuseSiblings(MLIRContext *context, DominanceInfo &dominance,
+               std::uint64_t *applications)
+      : OpRewritePattern(context), dominance(dominance),
+        applications(applications) {}
 
   // Before (abridged Linalg IR; T = tokens, F = factors):
   //   %positions = linalg.generic ... -> tensor<?xFxi64>
@@ -208,6 +211,9 @@ struct FuseSiblings final : OpRewritePattern<linalg::GenericOp> {
       const unsigned firstResults = first->getNumResults();
       rewriter.replaceOp(first, fused->getResults().take_front(firstResults));
       rewriter.replaceOp(second, fused->getResults().drop_front(firstResults));
+      if (applications) {
+        ++*applications;
+      }
       return success();
     }
     return failure();
@@ -217,6 +223,12 @@ struct FuseSiblings final : OpRewritePattern<linalg::GenericOp> {
 struct FuseSiblingPointwise final
     : PassWrapper<FuseSiblingPointwise, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FuseSiblingPointwise)
+
+  /// Share the optional counter with the compiler's optimization report.
+  explicit FuseSiblingPointwise(std::uint64_t *applications)
+      : applications(applications) {}
+
+  std::uint64_t *applications;
 
   /// Identify the post-GlobalOptimization checkpoint transformation.
   StringRef getArgument() const override {
@@ -264,7 +276,7 @@ struct FuseSiblingPointwise final
           });
         });
     DominanceInfo dominance(getOperation());
-    patterns.add<FuseSiblings>(&getContext(), dominance);
+    patterns.add<FuseSiblings>(&getContext(), dominance, applications);
     GreedyRewriteConfig config;
     config.setUseTopDownTraversal(true);
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns),
@@ -275,6 +287,7 @@ struct FuseSiblingPointwise final
 };
 } // namespace
 
-std::unique_ptr<mlir::Pass> kashi::createFuseSiblingPointwisePass() {
-  return std::make_unique<FuseSiblingPointwise>();
+std::unique_ptr<mlir::Pass>
+kashi::createFuseSiblingPointwisePass(std::uint64_t *applications) {
+  return std::make_unique<FuseSiblingPointwise>(applications);
 }

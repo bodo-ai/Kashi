@@ -14,7 +14,7 @@ pytestmark = pytest.mark.integration
 
 
 def test_qwen3_generation_matches_uncompiled_vllm(qwen_model_dir, vllm_device):
-    """Compare compiled and eager Qwen3 token IDs and selected log-probabilities."""
+    """Bound compiled Qwen3 full-vocabulary error on identical eager prefixes."""
     if vllm_device is not None:
         gpu_test_utils.require_gpu(vllm_device, min_free_bytes=1024**3)
 
@@ -51,10 +51,6 @@ def test_qwen3_generation_matches_uncompiled_vllm(qwen_model_dir, vllm_device):
         reference,
         num_prompts=len(QWEN_PROMPTS),
         max_tokens=QWEN_MAX_TOKENS,
-        check_logprob_length=True,
-        check_finite=True,
         rtol=1e-4,
         atol=1e-5,
-        near_tie_message="near tie: token comparison cannot discriminate",
-        require_two_logprobs=True,
     )

@@ -6,6 +6,7 @@ import tempfile
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 import torch
@@ -220,6 +221,53 @@ def _preserve_segment_results(handlers, functions):
     }
 
 
+def _complete_compilation(
+    compilation: IreeCompilation,
+    gm: torch.fx.GraphModule,
+    report_enabled: bool,
+) -> IreeCompilation:
+    """Publish a persistent report only after executable FX reconstruction."""
+    if not report_enabled:
+        return compilation
+
+    counts = json.loads(
+        (compilation.artifact_dir / "optimization-counts.json").read_text()
+    )
+    compiled_at = datetime.now(UTC)
+    text = (
+        "# Kashi Optimization Report\n\n"
+        f"Compiled at (UTC): {compiled_at.isoformat()}\n\n"
+        f"Graph: `{gm.__class__.__name__}`\n\n"
+        f"Artifacts: `{compilation.artifact_dir.resolve()}`\n\n"
+        f"Execution mode: `{compilation.execution_mode}`\n\n"
+        "| Optimization | Applications |\n"
+        "| --- | ---: |\n"
+    )
+    # NamedTemporaryFile uses exclusive creation and supplies a unique suffix.
+    # The report belongs in cwd, not the backend's disposable artifact workspace.
+    report_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix=f"kashi-optimization-report-{compiled_at:%Y-%m-%d_%H-%M-%S-%f}Z-",
+            suffix=".md",
+            dir=Path.cwd(),
+            delete=False,
+        ) as report:
+            report_path = Path(report.name)
+            report.write(text)
+            for name, count in sorted(
+                counts.items(), key=lambda item: (-item[1], item[0])
+            ):
+                report.write(f"| {name} | {count} |\n")
+    except BaseException:
+        if report_path is not None:
+            report_path.unlink(missing_ok=True)
+        raise
+    return compilation
+
+
 def compile_iree_fx(
     gm: torch.fx.GraphModule,
     *,
@@ -249,7 +297,9 @@ def compile_iree_fx(
     Raises:
         NotImplementedError: If a segment cannot be represented or rebuilt.
         RuntimeError: If IREE compilation or its expected phase dump fails.
+        OSError: If an enabled optimization report cannot be read or written.
     """
+    report_enabled = os.environ.get("KASHI_OPTIMIZATION_REPORT") not in (None, "", "0")
     if cuda_target is not None and rocm_target is not None:
         raise ValueError("cuda_target and rocm_target cannot both be set")
     mode = os.environ.get("KASHI_IREE_EXECUTION")
@@ -266,6 +316,8 @@ def compile_iree_fx(
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     artifact_dir = Path(tempfile.mkdtemp(prefix="kashi-iree-", dir=output_dir))
+    torch_ir = imported.module.operation.get_asm(enable_debug_info=True)
+    (artifact_dir / "torch_ir.mlir").write_text(torch_ir)
     target_error = None
     target = None
     device_hint = None
@@ -302,8 +354,9 @@ def compile_iree_fx(
     try:
         with _rocm_linker_path(rocm):
             partition_device = _native.compile_iree(
-                imported.module.operation.get_asm(enable_debug_info=True),
+                torch_ir,
                 artifact_dir,
+                collect_optimization_counts=report_enabled,
                 **(
                     {"target": "llvm-cpu"}
                     if cpu
@@ -332,8 +385,12 @@ def compile_iree_fx(
     functions = _segment_functions(partitioned)
     if not functions:
         graph = rebuild_fx(driver, imported.out_spec, segment_handlers={})
-        return IreeCompilation(
-            graph, artifact_dir, None, (), None, None, native_mode, None
+        return _complete_compilation(
+            IreeCompilation(
+                graph, artifact_dir, None, (), None, None, native_mode, None
+            ),
+            gm,
+            report_enabled,
         )
 
     # Scalar-only segments have no tensor to reveal their device, so CPU graphs
@@ -374,16 +431,20 @@ def compile_iree_fx(
         manifest,
         kind="cpu" if cpu else "hsaco" if rocm else "ptx",
     )
-    return IreeCompilation(
-        graph,
-        artifact_dir,
-        flow_ir,
-        ptx_files,
-        kernels_ptx,
-        vmfb_path,
-        native_mode,
-        kernel_manifest,
-        hsaco_files,
+    return _complete_compilation(
+        IreeCompilation(
+            graph,
+            artifact_dir,
+            flow_ir,
+            ptx_files,
+            kernels_ptx,
+            vmfb_path,
+            native_mode,
+            kernel_manifest,
+            hsaco_files,
+        ),
+        gm,
+        report_enabled,
     )
 
 

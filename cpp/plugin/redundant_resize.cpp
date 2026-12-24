@@ -1,6 +1,7 @@
 // Removes proven redundant Torch reshape, view and slice ops.
 
 #include "redundant_resize.h"
+#include "optimization_pass.h"
 #include "torch_ir_utils.h"
 
 #include <cassert>
@@ -237,9 +238,7 @@ void forwardInput(Operation *op) {
 //
 // CHAIN COLLAPSE
 // Before: both resizes preserve six elements on canonical
-// layout. The intermediate has a side user. The omitted constant lists are
-// %shape_2x3 = [2,3] and %shape_3x2 = [3,2]: program-supplied examples of
-// grouping the same six consecutive elements; the pass does not choose them.
+// layout. The intermediate has a side user. Shape list definitions omitted.
 //   %x = torch.vtensor.literal(dense<1.0> : tensor<6xf32>)
 //       : !torch.vtensor<[6],f32>
 //   %r = torch.aten.reshape %x, %shape_2x3
@@ -258,7 +257,9 @@ void forwardInput(Operation *op) {
 //       !torch.vtensor<[3,2],f32>
 
 struct EliminateRedundantResize final
-    : PassWrapper<EliminateRedundantResize, OperationPass<ModuleOp>> {
+    : kashi::OptimizationPass<EliminateRedundantResize> {
+  explicit EliminateRedundantResize(std::uint64_t *applications = nullptr)
+      : OptimizationPass(applications) {}
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(EliminateRedundantResize)
 
   /// Return the registered pass pipeline name.
@@ -284,13 +285,7 @@ struct EliminateRedundantResize final
   }
 
   /// Fold identities and collapse chains while keeping live intermediates.
-  /// The shared alias scans reject mutation and identity observers. Identity
-  /// removal also excludes escaping results because callers can observe their
-  /// separate tensor metadata. Chain collapse instead keeps the final view and
-  /// its shape operand, so it need not exclude an escaping final result.
-  /// See [partitioning](../../specs/partitioning.md#pipeline-order) for shared
-  /// pre-partition policy and the complementary inverse-view pass.
-  static void rewriteResizes(Block &body) {
+  void rewriteResizes(Block &body) {
     SymbolicShapes shapes;
     const auto observed = findObservedAliases(body);
     const auto escaped = findEscapes(body);
@@ -324,6 +319,7 @@ struct EliminateRedundantResize final
         if (source == target && !escaped.contains(result) &&
             isFullSlice(slice, source)) {
           forwardInput(op);
+          recordApplication();
         }
         continue;
       }
@@ -340,6 +336,7 @@ struct EliminateRedundantResize final
       if (source == target && !escaped.contains(result) &&
           matchesInputShape(dims, input, source.getSizes())) {
         forwardInput(op);
+        recordApplication();
         continue;
       }
       if (!proveResize(dims, input, result, shapes, observed)) {
@@ -348,6 +345,7 @@ struct EliminateRedundantResize final
       canonicalResizes.insert(result);
       if (inputIsResize) {
         bypassResize(op, input, dead);
+        recordApplication();
       }
     }
     llvm::for_each(dead, [](Operation *op) { op->erase(); });
@@ -355,6 +353,7 @@ struct EliminateRedundantResize final
 };
 } // namespace
 
-std::unique_ptr<mlir::Pass> kashi::createRedundantResizePass() {
-  return std::make_unique<EliminateRedundantResize>();
+std::unique_ptr<mlir::Pass>
+kashi::createRedundantResizePass(std::uint64_t *applications) {
+  return std::make_unique<EliminateRedundantResize>(applications);
 }

@@ -7,7 +7,7 @@ import shutil
 
 import pytest
 import torch
-from gpu_test_utils import cuda_codegen_only
+from gpu_test_utils import cuda_codegen_only, skip_cuda_on_rocm
 from iree.compiler import ir
 from kashi.mlir_to_fx import rebuild_fx
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -237,7 +237,7 @@ module {
 
 @pytest.mark.parametrize(
     ("mode", "rocm"),
-    [("cuda", False), ("hip", True)],
+    [pytest.param("cuda", False, marks=skip_cuda_on_rocm), ("hip", True)],
 )
 def test_alias_only_graph_executes_without_iree_segments(
     tmp_path, monkeypatch, mode, rocm
@@ -264,6 +264,8 @@ def test_alias_only_graph_executes_without_iree_segments(
     assert result.untyped_storage().data_ptr() == source.untyped_storage().data_ptr()
     assert not compiled.ptx_files and compiled.vmfb_path is None
     assert compiled.flow_ir is None and compiled.kernel_manifest is None
+    torch_ir = (compiled.artifact_dir / "torch_ir.mlir").read_text()
+    assert "torch.aten." in torch_ir and "loc(" in torch_ir
 
 
 def test_alias_only_driver_accepts_distinct_input_devices(tmp_path):
@@ -287,6 +289,7 @@ def test_alias_only_driver_accepts_distinct_input_devices(tmp_path):
     assert passthrough is other
 
 
+@skip_cuda_on_rocm
 def test_nonempty_graph_reports_missing_cuda_target(tmp_path, monkeypatch):
     """Target discovery errors are deferred only for graphs with no segments."""
     from kashi.iree_backend import compile_iree_fx

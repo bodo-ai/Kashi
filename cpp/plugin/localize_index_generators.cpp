@@ -153,7 +153,7 @@ private:
 /// and returned tensors must remain valid. Only dead original generators are
 /// erased. Unknown extents, runtime inputs, random operations, and tensors seen
 /// through mutation/identity observers keep their original producer and uses.
-void localize(Block &body) {
+void localize(Block &body, std::uint64_t *applications) {
   auto observed = findObservedAliases(body);
   Generators generators(body, observed);
   for (Operation &op : llvm::make_early_inc_range(body.without_terminator())) {
@@ -175,10 +175,16 @@ void localize(Block &body) {
       continue;
     }
     OpBuilder builder(&op);
+    bool changed = false;
     for (OpOperand &operand : op.getOpOperands()) {
       if (generators.contains(operand.get())) {
-        operand.set(generators.materialize(operand.get(), builder));
+        Value replacement = generators.materialize(operand.get(), builder);
+        changed |= replacement != operand.get();
+        operand.set(replacement);
       }
+    }
+    if (changed && applications) {
+      ++*applications;
     }
   }
   // All matched operations are deterministic and non-aliasing. Unlike a blanket
@@ -197,6 +203,12 @@ struct LocalizeIndexGenerators final
     : PassWrapper<LocalizeIndexGenerators, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LocalizeIndexGenerators)
 
+  /// Share the optional counter with the compiler's optimization report.
+  explicit LocalizeIndexGenerators(std::uint64_t *applications)
+      : applications(applications) {}
+
+  std::uint64_t *applications;
+
   /// Name the pass selected before ROCm segment outlining.
   StringRef getArgument() const override {
     return "kashi-localize-index-generators";
@@ -209,13 +221,14 @@ struct LocalizeIndexGenerators final
   void runOnOperation() override {
     for (auto function : getOperation().getOps<func::FuncOp>()) {
       if (auto *body = getStraightLineBody(function)) {
-        localize(*body);
+        localize(*body, applications);
       }
     }
   }
 };
 } // namespace
 
-std::unique_ptr<mlir::Pass> kashi::createLocalizeIndexGeneratorsPass() {
-  return std::make_unique<LocalizeIndexGenerators>();
+std::unique_ptr<mlir::Pass>
+kashi::createLocalizeIndexGeneratorsPass(std::uint64_t *applications) {
+  return std::make_unique<LocalizeIndexGenerators>(applications);
 }

@@ -112,27 +112,10 @@ bool isDriverList(Operation &op, const PartitionPlan &plan) {
   return false;
 }
 
-// Before (abridged driver IR, treating `to.dtype` as a potential alias):
-//   %x = func.call @segment_0(%input)              // e.g. neg, BF16 out
-//   %wide = torch.aten.to.dtype %x, %f32, %false, %false, %none
-//   %out = func.call @segment_1(%wide)             // e.g. relu, FP32 out
-//
-// After (driver):
-//   %out = func.call @segment_0(%input)
-// After (outlined @segment_0 body):
-//   %x = torch.aten.neg %input                     // BF16
-//   %wide = torch.aten.to.dtype %x, %f32, %false, %false, %none
-//   %out = torch.aten.relu %wide                   // FP32
-//   return %out
-//
-// The cast still executes: a proven numeric dtype change produces fresh
-// storage, so its schema's possible alias does not require a cut. This is
-// not a stride proof. The FX importer rewrites conversions of non-contiguous
-// inputs to `aten._to_copy`, which stays in the driver for the dense ABI.
-// Same-dtype, unknown-dtype, and layout-changing `to.dtype` ops do not qualify
-// for this exception to the usual boundary rules.
-//
-/// A real dtype change cannot return the input, unlike a same-dtype `to`.
+/// Recognize a dtype change that must produce storage separate from its input.
+/// Generally, real dtype changes like float to int get new storage.
+/// Casts to the same dtype with copy=false don't get new storage.
+/// Layout changes also generate new storage.
 bool isValueDtypeConversion(Operation &op) {
   auto cast = dyn_cast<Torch::AtenToDtypeOp>(&op);
   if (!cast) {
@@ -214,28 +197,19 @@ bool hasConstantViewParameters(Operation &op, const PartitionPlan &plan) {
   });
 }
 
-// Before (abridged driver IR, treating every view as a boundary):
-//   %x = func.call @segment_0(%input)          // neg, shape [T,8]
-//   %v = torch.aten.view %x, %shape {kashi.dense_view}
-//   %out = func.call @segment_1(%v)            // relu, shape [T,2,4]
-//
-// After (driver):
-//   %out = func.call @segment_0(%input)
-// After (outlined @segment_0 body):
-//   %x = torch.aten.neg %input
-//   %v = torch.aten.view %x, %shape {kashi.dense_view}
-//   %out = torch.aten.relu %v
-//   return %out
-//
-// Here T is the number of rows; the constant %shape = [-1,2,4] splits each
-// row's eight consecutive elements into two groups of four. These example
-// extents are supplied by the program, not chosen by the partitioner. -1 asks
-// view to infer T from the unchanged element count. The view still executes,
-// but its shared storage is visible only inside the segment; only the fresh
-// relu result crosses the segment interface. Returning %v would instead expose
-// that storage alias. The same reasoning applies to marked reshape, select,
-// and unsqueeze operations with constant parameters.
-//
+/// Before (abridged driver IR, treating every view as a boundary):
+///   %x = func.call @segment_0(%input)          // neg, shape [T,8]
+///   %v = torch.aten.view %x, %shape {kashi.dense_view}
+///   %out = func.call @segment_1(%v)            // relu, shape [T,2,4]
+///
+/// After (driver):
+///   %out = func.call @segment_0(%input)
+/// After (outlined @segment_0 body):
+///   %x = torch.aten.neg %input
+///   %v = torch.aten.view %x, %shape {kashi.dense_view}
+///   %out = torch.aten.relu %v
+///   return %out
+///
 /// Remove a view boundary only when ALL its users are safe within one run.
 /// `body` is the original block and `plan` contains its tentative boundaries
 /// and constants. Update those boundaries in place; do not rewrite the view
@@ -275,27 +249,23 @@ SmallVector<Value> mapped(ValueRange values, const IRMapping &mapping) {
       values, [&](Value value) { return mapping.lookup(value); });
 }
 
-// Before (abridged driver IR, treating `to.dtype` as a potential alias):
-//   %x = func.call @segment_0(%input)          // neg, f32 elements
-//   %int = torch.aten.to.dtype %x, %si32, %false, %false, %none
-//   %out = func.call @segment_1(%int)          // relu, si32 elements
-//
-// After (driver):
-//   %out = func.call @segment_0(%input)
-// After (outlined @segment_0 body; constant definitions abbreviated):
-//   %x = torch.aten.neg %input
-//   %int = torch.aten.to.dtype %x, %si32, %false, %false, %none
-//   %out = torch.aten.relu %int
-//   return %out
-//
-// %si32 is the Torch dtype literal for signed 32-bit integers (ID 3). The two
-// %false operands request neither asynchronous conversion nor a forced copy;
-// %none requests no explicit memory-format change. Tensor shapes are unchanged.
-// The conversion still executes; only the boundary disappears because an actual
-// dtype change cannot alias its input. Unlike the view exception, this does not
-// need all result readers to be local: its fresh storage may safely leave the
-// segment. The separate input-layout obligation is described above.
-//
+/// Before (abridged driver IR, treating `to.dtype` as a potential alias):
+///   %x = func.call @segment_0(%input)          // neg, f32 elements
+///   %int = torch.aten.to.dtype %x, %si32, %false, %false, %none
+///   %out = func.call @segment_1(%int)          // relu, si32 elements
+///
+/// After (driver):
+///   %out = func.call @segment_0(%input)
+/// After (outlined @segment_0 body; constant definitions abbreviated):
+///   %x = torch.aten.neg %input
+///   %int = torch.aten.to.dtype %x, %si32, %false, %false, %none
+///   %out = torch.aten.relu %int
+///   return %out
+///
+/// The boundary can disappear for an actual dtype change since the output
+/// cannot alias the input. Unlike the view exception, this does not need all
+/// result readers to be local: its fresh storage may safely leave the segment.
+///
 /// Plan runs without changing `body`, rejecting unsupported source operations.
 /// Populate `plan` with constants and tentative driver boundaries first, then
 /// reconsider internal dense views once all constants and consumers are known.

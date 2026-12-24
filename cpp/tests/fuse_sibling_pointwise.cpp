@@ -22,13 +22,14 @@ namespace {
 using namespace mlir;
 
 /// Parse and run the real pass in an isolated context owned by the caller.
-OwningOpRef<ModuleOp> transform(MLIRContext &context, StringRef source) {
+OwningOpRef<ModuleOp> transform(MLIRContext &context, StringRef source,
+                                std::uint64_t *applications = nullptr) {
   context.loadDialect<arith::ArithDialect, func::FuncDialect,
                       linalg::LinalgDialect, tensor::TensorDialect>();
   auto module = parseSourceString<ModuleOp>(source, &context);
   REQUIRE(module);
   PassManager manager(&context);
-  manager.addPass(kashi::createFuseSiblingPointwisePass());
+  manager.addPass(kashi::createFuseSiblingPointwisePass(applications));
   REQUIRE(succeeded(manager.run(*module)));
   return module;
 }
@@ -142,7 +143,9 @@ module {
 }
 )mlir";
   MLIRContext context;
-  auto module = transform(context, source);
+  std::uint64_t applications = 0;
+  auto module = transform(context, source, &applications);
+  REQUIRE(applications == 1);
   auto function = *module->getOps<func::FuncOp>().begin();
   auto returned = cast<func::ReturnOp>(function.front().getTerminator());
   auto fused = returned.getOperand(0).getDefiningOp<linalg::GenericOp>();

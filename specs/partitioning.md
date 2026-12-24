@@ -16,15 +16,14 @@ A segment is not a GPU kernel. IREE subsequently decides how many kernel dispatc
 ## Pipeline order
 
 1. **Normalize and import FX.** [`importer.py`](../python/src/kashi/importer.py) copies the FX graph, normalizes operators and metadata, and optionally decomposes supported custom operations. Precision promotion, when requested by the IREE backend, runs after decomposition. The importer then rewrites known noncontiguous dtype changes before Torch IR loses the original stride information. `_LayoutNodeImporter` attaches layout evidence to supported views during import.
-2. **Simplify imported Torch IR before partitioning.** [`prePartitionPasses`](../cpp/lib/iree_compiler.cpp) runs the following passes in order, before `partitionTorchModule` and before IREE's lowering pipeline:
-   - `kashi-fold-inverse-views`: removes proven flatten/unflatten round trips; see [inverse views](#flattenunflatten-round-trip-removal).
+2. **Simplify imported Torch IR before partitioning.** [`prePartitionOptimizations`](../cpp/lib/iree_compiler.cpp) runs the following passes in order before `partitionTorchModule` and before IREE's lowering pipeline:
+   - `kashi-fold-inverse-views`: removes proven flatten/unflatten round trips and resolves size queries on their intermediate views; see [inverse views](#flattenunflatten-round-trip-removal).
    - `kashi-eliminate-redundant-resize`: removes proven redundant reshape/view/slice operations and collapses supported resize chains. Its implementation and local IR examples are in [`redundant_resize.cpp`](../cpp/plugin/redundant_resize.cpp).
    - `kashi-fold-identity-dtype-casts`: removes conversions proven to return their input unchanged; see [identity casts](#identity-cast-removal).
-   - `kashi-sink-rotary-normalization`: moves a normalization chain next to its position-dependent channel-pair rotation, across unrelated lookup preparation, when alias and user-order checks permit. This keeps the arithmetic adjacent for the partitioner without changing its operations or rounding. The implementation and before/after IR are in [`sink_rotary_normalization.cpp`](../cpp/plugin/sink_rotary_normalization.cpp).
+   - `kashi-sink-rotary-normalization`: moves a normalization chain next to its position-dependent channel-pair rotation, across unrelated lookup preparation, when alias and user-order checks permit. Size queries use the raw head's shape when a last-axis, keepdim reduction and channel-only gain prove normalization preserves it. Shape queries remain in the driver without requiring a normalized tensor before lookup preparation. Actual data readers, mutations, and strided conversions keep their existing safeguards. The arithmetic and rounding are unchanged. The implementation and before/after IR are in [`sink_rotary_normalization.cpp`](../cpp/plugin/sink_rotary_normalization.cpp).
+   - On ROCm, `kashi-localize-index-generators` then clones proven constant-only integer/bool generator recipes into their consuming runs. This avoids transporting shared index or mask tensors across segment calls while preserving observed values and the original arithmetic. Runtime dependencies, unknown extents, random operations, and mutation/identity observations prevent localization. The implementation is [`localize_index_generators.cpp`](../cpp/plugin/localize_index_generators.cpp).
 3. **Classify and outline.** The native partitioner produces `partitioned.mlir` with segment definitions and `driver.mlir` with their calls and retained operations.
-4. **Lower segments and rebuild execution.** IREE lowers only the segment module. After its GlobalOptimization phase and before it creates dispatches (separately scheduled kernel calls), Kashi runs `kashi-fuse-whole-head-rope` on every backend. This rewrites matched normalization and channel-pair rotation inside a segment to share per-vector reduction results; it does not merge Kashi segments. Its tensor dimensions, rounding requirements, and before/after IR are documented in [`fuse_whole_head_rope.cpp`](../cpp/plugin/fuse_whole_head_rope.cpp). IREE still decides which operations share a dispatch. [`iree_backend.py`](../python/src/kashi/iree_backend.py) and [`iree_reassembly.py`](../python/src/kashi/iree_reassembly.py) splice the resulting dispatches into the reconstructed FX driver. The importer's saved output tree description restores the original nested Python result structure.
-
-Identity simplifications must happen before outlining: once related operations are in different functions, removing an operation inside one segment does not rejoin the driver calls. A graph containing only driver operations needs no segment compilation.
+4. **Lower segments and rebuild execution.** IREE lowers only the segment module. After its GlobalOptimization phase and before it creates dispatches (separately scheduled kernel calls), Kashi runs `kashi-fuse-whole-head-rope` followed by `kashi-fuse-sibling-epilogue` on every backend. Whole-head fusion rewrites matched normalization and channel-pair rotation inside a segment to share per-vector reduction results; it does not merge Kashi segments. Its tensor dimensions, rounding requirements, and before/after IR are documented in [`fuse_whole_head_rope.cpp`](../cpp/plugin/fuse_whole_head_rope.cpp). Sibling epilogue fusion merges compatible elementwise siblings into the tail of a reduction or matmul's consumer chain, as described in [`fuse_sibling_epilogue.cpp`](../cpp/plugin/fuse_sibling_epilogue.cpp). On ROCm, `kashi-fuse-sibling-pointwise` runs afterward: it inlines cheap coordinate recipes and merges compatible read-only pointwise siblings with a proven common iteration domain and shared indexed inputs, preserving both result orders and scalar computations. Its implementation is [`fuse_sibling_pointwise.cpp`](../cpp/plugin/fuse_sibling_pointwise.cpp). IREE still decides which operations share a dispatch. [`iree_backend.py`](../python/src/kashi/iree_backend.py) and [`iree_reassembly.py`](../python/src/kashi/iree_reassembly.py) splice the resulting dispatches into the reconstructed FX driver. The importer's saved output tree description restores the original nested Python result structure.
 
 ## Partitioning algorithm
 
@@ -44,7 +43,7 @@ Empty runs are not outlined, but their indices are preserved when naming segment
 
 ### Explicit driver operations
 
-[`isExplicitBoundary`](../cpp/lib/iree_partition.cpp) recognizes these operation names and overload families:
+[`isExplicitBoundary`](../cpp/lib/iree_boundary.h), shared by partitioning and index-generator localization, recognizes these operation names and overload families:
 
 | Operation | Why it remains in the driver |
 |---|---|
@@ -86,7 +85,18 @@ A tensor's **strides** specify the storage step for advancing one index along ea
 
 Here **dense** or **contiguous** means accepted by PyTorch's default `is_contiguous()` check. All ordinary PyTorch tensors have strides, even contiguous ones. The informal distinction between “non-strided” and “strided” conversions means contiguous versus noncontiguous inputs here; it does not mean `torch.strided` versus sparse tensors. A channels-last tensor may be dense in another sense while failing this default-contiguous requirement.
 
-The compiled tensor interface carries shapes and element types, not arbitrary PyTorch stride vectors. [`_SegmentConverter._tensor_import`](../python/src/kashi/iree_reassembly.py) inserts `aten.contiguous` for executable segment imports: this is a no-op on contiguous inputs and packs noncontiguous inputs when needed. [`_create_kernel`](../python/src/kashi/iree_dispatch.py) rejects noncontiguous dispatch bindings. A contiguous view can begin at a nonzero storage offset; pointer alignment is a separate launch requirement.
+The compiled tensor interface carries shapes and element types, not arbitrary PyTorch stride vectors. [`_SegmentConverter._tensor_import`](../python/src/kashi/iree_reassembly.py) inserts `aten.contiguous` for executable segment imports: this is a no-op on contiguous inputs and packs noncontiguous inputs when needed. A contiguous view can still begin at an offset that violates a compiled binding's pointer alignment. Dispatch reassembly uses the launcher's per-binding alignment requirements to copy only inputs needing realignment; already-aligned tensors are reused. [`_create_kernel`](../python/src/kashi/iree_dispatch.py) still rejects noncontiguous or misaligned bindings from callers that invoke the lower-level launcher directly.
+
+Input-free dispatches use the imported graph's source device because no tensor argument exists to infer it.
+
+For example, dispatch reassembly preserves an already aligned view and packs a misaligned one before launch:
+
+```python
+# Before binding alignment is applied:
+kernel(contiguous_view)
+# After binding alignment is applied:
+kernel(_aligned_binding(contiguous_view, required_alignment))
+```
 
 There are two independent obligations:
 
@@ -97,7 +107,7 @@ Packing an input is useful for value-only arithmetic. It is not a general proof 
 
 ### Dtype conversions
 
-A **dtype** specifies each element's numeric representation, such as BF16 (16-bit bfloat floating point) or FP32 (32-bit floating point). A **memory format** is a PyTorch storage-order option, such as contiguous order or channels-last order. `Preserve` asks PyTorch to preserve the input's layout where supported; it does not require the result to be default-contiguous.
+A **memory format** is a PyTorch storage-order option, such as contiguous order or channels-last order. `Preserve` asks PyTorch to preserve the input's layout where supported; it does not require the result to be default-contiguous.
 
 [`isLayoutPreservingDtypeCast`](../cpp/lib/iree_dtype_cast.h) supplies the common destination-operand checks used by two different decisions below. It accepts a supported literal dtype ID agreeing with the caller's requested MLIR element type and only `None` or literal `Preserve` for memory format. Runtime dtype/format choices, explicit `Contiguous`/`ChannelsLast` requests, unknown IDs, and conflicting dtype literals do not pass these checks. This helper alone proves neither identity, fresh storage, nor contiguity.
 
@@ -212,7 +222,7 @@ The dedicated pre-partition pass is **`kashi-fold-inverse-views`**, implemented 
 | `getViewShapeFactor` | Validates constant shape lists and computes their positive explicit-size product without integer overflow. |
 | `findInverseView` | Recognizes two marked dense `torch.aten.view` operations that restore the original tensor type and infer the same runtime extent. |
 | `FoldInverseViews::rewriteViews` | Checks observed/escaping values, replaces the outer view with the original input, and erases dead views. |
-| `createFoldInverseViewsPass` | Constructs the pass, registered in [`registration.cpp`](../cpp/plugin/registration.cpp) and scheduled by [`prePartitionPasses`](../cpp/lib/iree_compiler.cpp). |
+| `createFoldInverseViewsPass` | Constructs the pass, registered in [`registration.cpp`](../cpp/plugin/registration.cpp) and scheduled by [`prePartitionOptimizations`](../cpp/lib/iree_compiler.cpp). |
 
 Example with constant shape lists and types abbreviated:
 
@@ -230,9 +240,9 @@ Example with constant shape lists and types abbreviated:
 
 Here `T` is the number of input rows, each containing four groups of 256 elements. In attention code these groups are called **heads**: independently processed feature groups for the same input item. Flattening joins the last two axes into 1024 elements; unflattening restores the groups without reordering elements.
 
-The two shape lists must contain positive static extents matching their tensor types and at most one `-1` for the unknown extent. Both `-1` entries infer the total element count divided by `1024 = 4 * 256`; this proves they denote the same `T`, including when `T` is zero. Matching `?` type dimensions alone would not prove equality. Multiple inferred extents, explicit zero dimensions, unsupported shape expressions, mutable shape lists, or overflowing products prevent the proof.
+The two shape lists must contain positive explicit extents matching their tensor types and at most one `-1` for an inferred extent. With an unknown extent, both `-1` entries infer the total element count divided by `1024 = 4 * 256`; this proves they denote the same `T`, including when `T` is zero. With fully static types, equal total element counts prove the round trip even if a `-1` has been specialized, as for single-token decode. Matching `?` type dimensions alone would not prove equality. Multiple inferred extents, explicit zero dimensions, unsupported shape expressions, mutable shape lists, or overflowing products prevent the proof.
 
-The pass also requires ranked, nonsparse intermediate/result value-tensor types with matching element types and an original input type equal to the restored type. Both views need density markers. Conservative alias/escape scans in [`torch_ir_utils.h`](../cpp/plugin/torch_ir_utils.h) protect identities, mutations, shape-list dependencies, and returned metadata; they analyze only straight-line bodies. In particular, the outer result cannot escape to a return, and observed aliases prevent the rewrite. If the intermediate has another user, only the outer view is removed.
+The pass also requires ranked, nonsparse intermediate/result value-tensor types with matching element types and an original input type equal to the restored type. Both views need density markers. Conservative alias/escape scans in [`torch_ir_utils.h`](../cpp/plugin/torch_ir_utils.h) protect identities, mutations, shape-list dependencies, and returned metadata; they analyze only straight-line bodies. In particular, the outer result cannot escape to a return, and observed aliases prevent the rewrite. Size queries on the intermediate use its explicit dimensions and read the sole inferred extent from the original tensor. The equal-product proof establishes which runtime extent to read, even if the view moves it to another axis. A runtime-selected query axis is left unchanged. Other data users retain the intermediate view.
 
 “Flatten/unflatten” describes the shape transformation, not a blanket match on every operator with those names: this pass specifically matches a pair of `torch.aten.view` operations. It **removes redundant views**; the internal-view exception above instead **retains necessary views inside one segment**.
 
@@ -266,5 +276,6 @@ In particular, the partitioner is not a backend support probe that retries faile
 
 - [`cpp/tests/iree_partition.cpp`](../cpp/tests/iree_partition.cpp) and [`python/tests/test_iree_partition.py`](../python/tests/test_iree_partition.py): native rules, boundaries, interface wiring, and rejections.
 - [`cpp/tests/iree_checkpoints.cpp`](../cpp/tests/iree_checkpoints.cpp) and [`cpp/tests/redundant_resize.cpp`](../cpp/tests/redundant_resize.cpp): pre-partition simplifications and placement.
+- [`cpp/tests/localize_index_generators.cpp`](../cpp/tests/localize_index_generators.cpp) and [`cpp/tests/fuse_sibling_pointwise.cpp`](../cpp/tests/fuse_sibling_pointwise.cpp): constant-generator localization and safe pointwise sibling fusion.
 - [`python/tests/test_embedded_iree.py`](../python/tests/test_embedded_iree.py): normalization placement before partitioning and fused normalization/rotary dispatches on supported CPU and GPU compiler targets.
 - [`python/tests/test_import_fx.py`](../python/tests/test_import_fx.py), [`test_iree_execution.py`](../python/tests/test_iree_execution.py), and [`test_iree_dispatch.py`](../python/tests/test_iree_dispatch.py): importer evidence, executable layout/storage behavior, and dispatch validation.

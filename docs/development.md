@@ -155,6 +155,19 @@ ROCm compilation invokes IREE's packaged `iree-lld` executable. Kashi temporaril
 prepends its directory to the process-wide `PATH` while compiling, then restores
 the previous value; other threads launching processes can observe that change.
 
+Set `KASHI_OPTIMIZATION_REPORT=1` to write an optimization report after each
+successful FX compilation, including driver-only graphs. Reports are persistent
+Markdown files in the current working directory, named
+`kashi-optimization-report-YYYY-MM-DD_HH-MM-SS-microsecondsZ-<unique>.md` with UTC
+timestamps. Each report includes the compilation time, graph and artifact
+context, and successful applications of all five enabled Kashi optimizations,
+including zeros, sorted by descending count and then name. Counts aggregate the
+original graph and all lowered segments. Executing an already compiled graph
+does not create another report. Unset, empty, and `0` disable reporting; any
+other nonempty value enables it. Failed compilation or FX reconstruction does
+not produce a report. Report I/O errors propagate, and partial reports are
+removed; reports remain after temporary backend artifacts are cleaned up.
+
 ## Formatting and Linting
 
 Run all check-only tasks with `pixi run --locked lint`. The Linux CI job
@@ -249,8 +262,11 @@ pixi run --locked test-python -v python/tests/test_iree_qwen3_integration.py
 The test exercises direct CUDA launches using the same seeded, offline,
 one-layer dummy Qwen3 model and prompts as the uncompiled reference. It checks
 that IREE-generated kernels launch during each compiled graph call, including
-request prefill and decode. The assertions compare generated token IDs exactly
-and selected-token log-probabilities with `rtol=1e-4`, `atol=1e-5`. Pytest reports
+request prefill and decode. Generation uses identical fixed token prefixes, and
+assertions compare finite, full-vocabulary log-probabilities before sampling
+with `rtol=1e-4`, `atol=1e-5`. They do not require identical autoregressive token
+choices, which can diverge after small numerical differences. Decomposition-on
+cases also require supported model operations to be rewritten. Pytest reports
 pass or failure; it does not print the compared values. The vLLM tests run in
 the pytest process and share one session-selected GPU within
 `CUDA_VISIBLE_DEVICES`; vLLM receives its visible ordinal via `device_ids`.
@@ -281,10 +297,18 @@ pixi run --locked --no-install test-pantheonsim -k 'sigmoid and not parity'
 
 The task selects `cuda` tests by default and accepts pytest options and node
 IDs. It uses a Linux x86-64 container, which requires x86-64 emulation on
-Apple silicon. The first run downloads the locked CUDA dependencies;
-Docker's BuildKit cache can reuse them on later runs. The runner removes its
-container and temporary image tag when it exits. Local ROCm simulation is
-unavailable until PantheonSim releases HIPK support.
+Apple silicon. The first run downloads the locked dependencies into
+`build/pantheonsim/<platform>/`, outside Docker's storage filesystem, and reuses
+them on later runs. The checkout is mounted read-only; each platform has separate
+writable package and build directories. The runner removes its container and
+temporary image tag when it exits. Pass `--rocm` to use the same
+HIPK-capable PantheonSim image as CI and run ROCm tests on a simulated MI300X:
+
+```sh
+pixi run --locked --no-install test-pantheonsim --rocm python/tests/test_iree_hip.py
+```
+
+These are functional tests, not GPU performance measurements.
 
 ### Coverage
 
@@ -352,20 +376,45 @@ It also has options for configuring batch size, input lengths, output lengths, a
 For example, to run the legacy vLLM model with the Inductor backend on a B200 GPU (CUDA Graphs ON), use:
 
 ``` shell
-python scripts/profile_qwen38.py --platform B200
+python scripts/profile_qwen38.py --platform H200
 ```
 
 To run vLLM in eager mode with the latest model definition (CUDA Graphs ON), use:
 
 ``` shell
-python scripts/profile_qwen38.py --platform B200 --use-eager-vllm
+python scripts/profile_qwen38.py --platform H200 --use-eager-vllm
 ```
 
 To run Kashi's IREE CUDA backend (CUDA Graphs ON), use:
 
 ``` shell
-IREE_CUDA_TARGET=sm_89 python scripts/profile_qwen38.py --platform B200 --use-kashi
+IREE_CUDA_TARGET=sm_89 python scripts/profile_qwen38.py --platform H200 --use-kashi
 ```
+
+To run Kashi's IREE backend with custom operator decomposition (Kashi decomposes some vLLM custom ops, such as mrope, during FX import), use:
+
+``` shell
+IREE_CUDA_TARGET=sm_89 python scripts/profile_qwen38.py --platform H200 --use-kashi --decompose-custom-ops
+```
+
+Kashi, eager vLLM, and Inductor profiles default to AITER's block-scaled FP8
+GEMM on ROCm `gfx942`, based on MI325X measurements. The script checks the
+first visible GPU, not the `--platform` label. Other architectures keep vLLM's
+selection. To request AITER explicitly on ROCm:
+
+```sh
+pixi run --locked --platform linux-64-rocm python scripts/profile_qwen38.py \
+    --platform MI325X --use-kashi --decompose-custom-ops --fp8-gemm-backend aiter
+```
+
+This sets `VLLM_ROCM_USE_AITER=1` and `VLLM_ROCM_USE_AITER_LINEAR=1` before
+importing vLLM, and overrides only `fp8_block_w8a8` in `kernel_config`.
+Tuning diagnostics default on, unless `AITER_LOG_TUNED_CONFIG` is explicitly set.
+`--fp8-gemm-backend triton` selects the existing vLLM implementation;
+`--fp8-gemm-backend auto` restores vLLM selection even on `gfx942`.
+AITER and Triton selections are included in the profile directory to keep comparison
+outputs separate. AITER's selected kernel and performance still depend on the
+GPU, FP8 representation, shapes, strides, and installed tuning data.
 
 Setting `IREE_CUDA_TARGET` is required on Hopper or newer since IREE does not support those architectures yet.
 Profiles are written to
@@ -423,7 +472,7 @@ option through `CMAKE_ARGS` so it overrides any cached CMake value:
 
 ```sh
 CMAKE_ARGS="-DKASHI_IREE_SDK_DIR=$PWD/build/sdk-extract/iree-sdk" \
-  pixi run python -m pip install --no-deps -e .
+  pixi run build
 ```
 
 The SDK includes upstream libraries, not Kashi's plugin object. The consumer
