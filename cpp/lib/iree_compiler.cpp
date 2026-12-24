@@ -27,7 +27,9 @@
 #include "../plugin/fold_identity_dtype_casts.h"
 #include "../plugin/fold_inverse_views.h"
 #include "../plugin/fuse_sibling_epilogue.h"
+#include "../plugin/fuse_sibling_pointwise.h"
 #include "../plugin/fuse_whole_head_rope.h"
+#include "../plugin/localize_index_generators.h"
 #include "../plugin/redundant_resize.h"
 #include "../plugin/sink_rotary_normalization.h"
 #include "kashi/iree_partition.h"
@@ -74,10 +76,12 @@ constexpr Optimization prePartitionOptimizations[] = {
     {"kashi-eliminate-redundant-resize", createRedundantResizePass},
     {"kashi-fold-identity-dtype-casts", createFoldIdentityDtypeCastsPass},
     {"kashi-sink-rotary-normalization", createSinkRotaryNormalizationPass},
+    {"kashi-localize-index-generators", createLocalizeIndexGeneratorsPass},
 };
 constexpr Optimization postPartitionOptimizations[] = {
     {"kashi-fuse-whole-head-rope", createFuseWholeHeadRopePass},
     {"kashi-fuse-sibling-epilogue", createFuseSiblingEpiloguePass},
+    {"kashi-fuse-sibling-pointwise", createFuseSiblingPointwisePass},
 };
 // Keys refer to the static descriptors; counters belong to one compilation.
 using OptimizationCounts = std::map<std::string_view, std::uint64_t>;

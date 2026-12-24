@@ -3,6 +3,8 @@ set(_kashi_plugin_sources
   "${CMAKE_CURRENT_LIST_DIR}/fold_inverse_views.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/fuse_whole_head_rope.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/fuse_sibling_epilogue.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/fuse_sibling_pointwise.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/localize_index_generators.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/registration.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/redundant_resize.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/sink_rotary_normalization.cpp"

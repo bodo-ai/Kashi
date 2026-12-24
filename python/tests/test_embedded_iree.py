@@ -1,6 +1,7 @@
 """Exercise the private compiler without a compiler executable or CUDA device."""
 
 import os
+import re
 from pathlib import Path
 
 import packed_effects_test_utils  # noqa: F401 -- process-wide test operator registration
@@ -201,21 +202,20 @@ def _packed_attention_reference(inputs, kind, geometry):
     )
 
 
+_CUDA_PREFILL = pytest.param(
+    "cuda",
+    5,
+    id="cuda",
+    marks=[pytest.mark.cuda, pytest.mark.cuda_codegen_only, skip_iree_gpu_on_macos],
+)
+
+
 @pytest.mark.parametrize(
     "target,tokens",
     [
         pytest.param("llvm-cpu", 5, id="llvm-cpu-prefill"),
         pytest.param("llvm-cpu", 1, id="llvm-cpu-decode"),
-        pytest.param(
-            "cuda",
-            5,
-            id="cuda",
-            marks=[
-                pytest.mark.cuda,
-                pytest.mark.cuda_codegen_only,
-                skip_iree_gpu_on_macos,
-            ],
-        ),
+        _CUDA_PREFILL,
         pytest.param(
             "rocm",
             5,
@@ -246,6 +246,7 @@ def test_packed_rms_norm_and_rope_share_segments(
     [
         pytest.param("llvm-cpu", 5, id="llvm-cpu-prefill"),
         pytest.param("llvm-cpu", 1, id="llvm-cpu-decode"),
+        _CUDA_PREFILL,
         pytest.param(
             "rocm",
             5,
@@ -264,8 +265,8 @@ def test_profile_packed_rms_norm_and_rope_share_dispatches(
     """Exercise the profiled Q24/K4, D256, R64 packed-attention geometry.
 
     The 14,336-column projection contains 12,288 query/gate, 1,024 key,
-    and 1,024 value columns. CPU executes both prefill and decode; gfx942
-    cross-compilation checks fusion without requiring an AMD device.
+    and 1,024 value columns. CPU executes both prefill and decode; CUDA and
+    ROCm cross-compilation check fusion without requiring a GPU.
     """
     _check_packed_rms_norm_and_rope(
         tmp_path,
@@ -467,25 +468,42 @@ def _check_packed_rms_norm_and_rope(
                     yield from walk(child.operation)
 
     flow = ir.Module.parse((artifacts / "flow.mlir").read_text(), ir.Context())
-    fused = []
-    for executable in flow.body.operations:
-        if executable.operation.name != "flow.executable":
-            continue
-        for function in walk(executable.operation):
-            if function.name != "func.func":
-                continue
-            operations = {op.name for op in walk(function)}
-            if (
-                '"reduction"' in str(function)
-                and {"tensor.extract", "math.rsqrt"} <= operations
-            ):
-                fused.append(function)
-    # Inspect individual dispatch functions, not an executable containing a
-    # standalone norm and a separate rotary kernel. Both Q and K must fuse.
-    assert len(fused) == 2
-    if target == "rocm":
-        assert list(artifacts.glob("kernel_*.hsaco"))
-    if target != "llvm-cpu":
+    # Equal-shaped Q and K can dispatch the same fused kernel twice in decode.
+    # Resolve each call so a separate norm and rotary kernel cannot count as fused.
+    functions = {}
+    entries = []
+    for op in flow.body.operations:
+        if op.operation.name == "flow.executable":
+            executable = ir.StringAttr(op.attributes["sym_name"]).value
+            for function in walk(op.operation):
+                if function.name == "func.func":
+                    name = ir.StringAttr(function.attributes["sym_name"]).value
+                    functions[executable, name] = function
+        elif op.operation.name == "util.func":
+            for dispatch in walk(op.operation):
+                if dispatch.name == "flow.dispatch":
+                    (entry,) = ir.ArrayAttr(dispatch.attributes["entry_points"])
+                    entries.append(tuple(ir.SymbolRefAttr(entry).value))
+    kernels = [functions[entry] for entry in entries]
+    reductions = [kernel for kernel in kernels if '"reduction"' in str(kernel)]
+    assert len(reductions) == 2
+    for kernel in reductions:
+        assert {"tensor.extract", "math.rsqrt"} <= {op.name for op in walk(kernel)}
+    if target in ("cuda", "rocm"):
+        # Constant channel indices/masks must be scalarized into their consumers,
+        # not exported by Q for K or emitted as standalone GPU setup dispatches.
+        # Every remaining kernel either gathers position factors or fuses a head's
+        # reduction with rotary partner/factor reads.
+        assert all(any(op.name == "tensor.extract" for op in walk(k)) for k in kernels)
+        if kind != "ordinary":
+            # Both compact factors must be emitted together, rather than writing
+            # position indices for a second gather dispatch to consume.
+            lookups = [kernel for kernel in kernels if kernel not in reductions]
+            assert len(lookups) == 1
+            assert sum(op.name == "tensor.extract" for op in walk(lookups[0])) == 2
+            assert not re.search(r"writeonly:tensor<[^>]*i64>", str(lookups[0]))
+        if target == "rocm":
+            assert list(artifacts.glob("kernel_*.hsaco"))
         return
 
     expected, normalized, raw = _packed_attention_reference(inputs, kind, geometry)

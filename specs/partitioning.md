@@ -16,13 +16,14 @@ A segment is not a GPU kernel. IREE subsequently decides how many kernel dispatc
 ## Pipeline order
 
 1. **Normalize and import FX.** [`importer.py`](../python/src/kashi/importer.py) copies the FX graph, normalizes operators and metadata, and optionally decomposes supported custom operations. Precision promotion, when requested by the IREE backend, runs after decomposition. The importer then rewrites known noncontiguous dtype changes before Torch IR loses the original stride information. `_LayoutNodeImporter` attaches layout evidence to supported views during import.
-2. **Simplify imported Torch IR before partitioning.** [`prePartitionPasses`](../cpp/lib/iree_compiler.cpp) runs the following passes in order to decrease the number of partitions created in the following `partitionTorchModule` and before IREE's lowering pipeline:
+2. **Simplify imported Torch IR before partitioning.** [`prePartitionOptimizations`](../cpp/lib/iree_compiler.cpp) runs the following passes in order before `partitionTorchModule` and before IREE's lowering pipeline:
    - `kashi-fold-inverse-views`: removes proven flatten/unflatten round trips and resolves size queries on their intermediate views; see [inverse views](#flattenunflatten-round-trip-removal).
    - `kashi-eliminate-redundant-resize`: removes proven redundant reshape/view/slice operations and collapses supported resize chains. Its implementation and local IR examples are in [`redundant_resize.cpp`](../cpp/plugin/redundant_resize.cpp).
    - `kashi-fold-identity-dtype-casts`: removes conversions proven to return their input unchanged; see [identity casts](#identity-cast-removal).
    - `kashi-sink-rotary-normalization`: moves a normalization chain next to its position-dependent channel-pair rotation, across unrelated lookup preparation, when alias and user-order checks permit. Size queries use the raw head's shape when a last-axis, keepdim reduction and channel-only gain prove normalization preserves it. Shape queries remain in the driver without requiring a normalized tensor before lookup preparation. Actual data readers, mutations, and strided conversions keep their existing safeguards. The arithmetic and rounding are unchanged. The implementation and before/after IR are in [`sink_rotary_normalization.cpp`](../cpp/plugin/sink_rotary_normalization.cpp).
+   - `kashi-localize-index-generators` then clones proven constant-only integer/bool generator recipes into their consuming runs. This avoids transporting shared index or mask tensors across segment calls while preserving observed values and the original arithmetic. Runtime dependencies, unknown extents, random operations, and mutation/identity observations prevent localization. The implementation is [`localize_index_generators.cpp`](../cpp/plugin/localize_index_generators.cpp).
 3. **Classify and outline.** The native partitioner produces `partitioned.mlir` with segment definitions and `driver.mlir` with their calls and retained operations.
-4. **Lower segments and rebuild execution.** IREE lowers only the segment module. After its GlobalOptimization phase and before it creates dispatches (separately scheduled kernel calls), Kashi runs `kashi-fuse-whole-head-rope` on every backend. This rewrites matched normalization and channel-pair rotation inside a segment to share per-vector reduction results; it does not merge Kashi segments. Its tensor dimensions, rounding requirements, and before/after IR are documented in [`fuse_whole_head_rope.cpp`](../cpp/plugin/fuse_whole_head_rope.cpp). IREE still decides which operations share a dispatch. [`iree_backend.py`](../python/src/kashi/iree_backend.py) and [`iree_reassembly.py`](../python/src/kashi/iree_reassembly.py) splice the resulting dispatches into the reconstructed FX driver. The importer's saved output tree description restores the original nested Python result structure.
+4. **Lower segments and rebuild execution.** IREE lowers only the segment module. After its GlobalOptimization phase and before it creates dispatches (separately scheduled kernel calls), Kashi runs `kashi-fuse-whole-head-rope` followed by `kashi-fuse-sibling-epilogue` on every backend. Whole-head fusion rewrites matched normalization and channel-pair rotation inside a segment to share per-vector reduction results; it does not merge Kashi segments. Its tensor dimensions, rounding requirements, and before/after IR are documented in [`fuse_whole_head_rope.cpp`](../cpp/plugin/fuse_whole_head_rope.cpp). Sibling epilogue fusion merges compatible elementwise siblings into the tail of a reduction or matmul's consumer chain, as described in [`fuse_sibling_epilogue.cpp`](../cpp/plugin/fuse_sibling_epilogue.cpp). `kashi-fuse-sibling-pointwise` runs afterward on every backend. It inlines cheap coordinate recipes and merges two single-output pointwise operations only when they have the same proven iteration domain and are the only consumers of an identically indexed pointwise intermediate. This gives IREE a chance to eliminate the intermediate. If each result feeds a separate reduction or contraction, Kashi leaves the pair available for independent fusion instead. Its implementation is [`fuse_sibling_pointwise.cpp`](../cpp/plugin/fuse_sibling_pointwise.cpp). IREE still decides which operations share a dispatch. [`iree_backend.py`](../python/src/kashi/iree_backend.py) and [`iree_reassembly.py`](../python/src/kashi/iree_reassembly.py) splice the resulting dispatches into the reconstructed FX driver. The importer's saved output tree description restores the original nested Python result structure.
 
 ## Partitioning algorithm
 
@@ -42,7 +43,7 @@ Empty runs are not outlined, but their indices are preserved when naming segment
 
 ### Explicit driver operations
 
-[`isExplicitBoundary`](../cpp/lib/iree_partition.cpp) recognizes these operation names and overload families:
+[`isExplicitBoundary`](../cpp/lib/iree_boundary.h), shared by partitioning and index-generator localization, recognizes these operation names and overload families:
 
 | Operation | Why it remains in the driver |
 |---|---|
@@ -221,7 +222,7 @@ The dedicated pre-partition pass is **`kashi-fold-inverse-views`**, implemented 
 | `getViewShapeFactor` | Validates constant shape lists and computes their positive explicit-size product without integer overflow. |
 | `findInverseView` | Recognizes two marked dense `torch.aten.view` operations that restore the original tensor type and infer the same runtime extent. |
 | `FoldInverseViews::rewriteViews` | Checks observed/escaping values, replaces the outer view with the original input, and erases dead views. |
-| `createFoldInverseViewsPass` | Constructs the pass, registered in [`registration.cpp`](../cpp/plugin/registration.cpp) and scheduled by [`prePartitionPasses`](../cpp/lib/iree_compiler.cpp). |
+| `createFoldInverseViewsPass` | Constructs the pass, registered in [`registration.cpp`](../cpp/plugin/registration.cpp) and scheduled by [`prePartitionOptimizations`](../cpp/lib/iree_compiler.cpp). |
 
 Example with constant shape lists and types abbreviated:
 
@@ -275,5 +276,6 @@ In particular, the partitioner is not a backend support probe that retries faile
 
 - [`cpp/tests/iree_partition.cpp`](../cpp/tests/iree_partition.cpp) and [`python/tests/test_iree_partition.py`](../python/tests/test_iree_partition.py): native rules, boundaries, interface wiring, and rejections.
 - [`cpp/tests/iree_checkpoints.cpp`](../cpp/tests/iree_checkpoints.cpp) and [`cpp/tests/redundant_resize.cpp`](../cpp/tests/redundant_resize.cpp): pre-partition simplifications and placement.
+- [`cpp/tests/localize_index_generators.cpp`](../cpp/tests/localize_index_generators.cpp) and [`cpp/tests/fuse_sibling_pointwise.cpp`](../cpp/tests/fuse_sibling_pointwise.cpp): constant-generator localization and safe pointwise sibling fusion.
 - [`python/tests/test_embedded_iree.py`](../python/tests/test_embedded_iree.py): normalization placement before partitioning and fused normalization/rotary dispatches on supported CPU and GPU compiler targets.
 - [`python/tests/test_import_fx.py`](../python/tests/test_import_fx.py), [`test_iree_execution.py`](../python/tests/test_iree_execution.py), and [`test_iree_dispatch.py`](../python/tests/test_iree_dispatch.py): importer evidence, executable layout/storage behavior, and dispatch validation.
