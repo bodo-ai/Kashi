@@ -57,22 +57,36 @@ bool sameDomain(Value a, Value b) {
   return ae && be && llvm::equal(ae.getDynamicSizes(), be.getDynamicSizes());
 }
 
-/// A shared tensor with the same indexing map is the reusable work/data that
-/// justifies merging siblings rather than packing unrelated computations.
-bool shareInput(linalg::GenericOp a, linalg::GenericOp b) {
+/// Merging the last two consumers gives IREE a chance to inline the producer.
+/// Sharing a model input or a tensor still needed elsewhere is not enough.
+bool sharePrivateIntermediate(linalg::GenericOp a, linalg::GenericOp b) {
   auto am = a.getIndexingMapsArray();
   auto bm = b.getIndexingMapsArray();
   for (auto [i, input] : llvm::enumerate(a.getInputs())) {
-    if (!isa<RankedTensorType>(input.getType())) {
-      continue;
-    }
     for (auto [j, other] : llvm::enumerate(b.getInputs())) {
-      if (input == other && am[i] == bm[j]) {
+      if (input != other || am[i] != bm[j]) {
+        continue;
+      }
+      auto producer = input.getDefiningOp<linalg::GenericOp>();
+      if (isPointwise(producer) &&
+          llvm::all_of(input.getUsers(), [&](Operation *user) {
+            return user == a || user == b;
+          })) {
         return true;
       }
     }
   }
   return false;
+}
+
+/// Leave each sibling available for fusion into its own reduction or matmul.
+/// A reduction consuming both siblings does not compete with their fusion.
+bool feedsSeparateReduction(Value result, Value sibling) {
+  return llvm::any_of(result.getUsers(), [&](Operation *user) {
+    auto op = dyn_cast<linalg::LinalgOp>(user);
+    return op && op.getNumReductionLoops() &&
+           !llvm::is_contained(user->getOperands(), sibling);
+  });
 }
 
 /// Build one multi-output operation for a pair whose domain and dominance
@@ -177,23 +191,24 @@ struct FuseSiblings final : OpRewritePattern<linalg::GenericOp> {
   /// Merge compatible siblings without invalidating either result's users.
   LogicalResult matchAndRewrite(linalg::GenericOp second,
                                 PatternRewriter &rewriter) const override {
-    if (!isPointwise(second) ||
+    // Never grow an already fused pair on a later greedy iteration.
+    if (second->getNumResults() != 1 || !isPointwise(second) ||
         !dominance.hasSSADominance(second->getBlock())) {
       return failure();
     }
     for (Operation *previous = second->getPrevNode(); previous;
          previous = previous->getPrevNode()) {
       auto first = dyn_cast<linalg::GenericOp>(previous);
-      if (!isPointwise(first) || !shareInput(first, second)) {
+      if (!first || first->getNumResults() != 1 || !isPointwise(first) ||
+          !sharePrivateIntermediate(first, second)) {
         continue;
       }
-      Value witness = first.getOutputs().front();
-      if (!llvm::all_of(
-              first.getOutputs(),
-              [&](Value output) { return sameDomain(witness, output); }) ||
-          !llvm::all_of(second.getOutputs(), [&](Value output) {
-            return sameDomain(witness, output);
-          })) {
+      Value a = first->getResult(0), b = second->getResult(0);
+      if (feedsSeparateReduction(a, b) && feedsSeparateReduction(b, a)) {
+        continue;
+      }
+      if (!sameDomain(first.getOutputs().front(),
+                      second.getOutputs().front())) {
         continue;
       }
       llvm::SetVector<Value> captures;
@@ -208,9 +223,8 @@ struct FuseSiblings final : OpRewritePattern<linalg::GenericOp> {
       }
 
       auto fused = buildFused(first, second, rewriter);
-      const unsigned firstResults = first->getNumResults();
-      rewriter.replaceOp(first, fused->getResults().take_front(firstResults));
-      rewriter.replaceOp(second, fused->getResults().drop_front(firstResults));
+      rewriter.replaceOp(first, fused->getResult(0));
+      rewriter.replaceOp(second, fused->getResult(1));
       if (applications) {
         ++*applications;
       }

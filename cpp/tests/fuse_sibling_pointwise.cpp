@@ -54,7 +54,8 @@ SmallVector<int64_t> foldedResults(ModuleOp module, func::FuncOp evaluation) {
 /// multi-output regions. Substitute literal inputs/coordinates into the fused
 /// body, then canonicalize the actual arithmetic and tensor.extract operations;
 /// this does not reimplement either fusion or the arithmetic being tested.
-SmallVector<int64_t> evaluate(ModuleOp module, linalg::GenericOp op) {
+SmallVector<int64_t> evaluate(ModuleOp module, linalg::GenericOp op,
+                              ArrayRef<int64_t> sharedValues) {
   auto type = cast<RankedTensorType>(op.getOutputs().front().getType());
   REQUIRE(type.getRank() == 2);
   REQUIRE(type.hasStaticShape());
@@ -83,12 +84,16 @@ SmallVector<int64_t> evaluate(ModuleOp module, linalg::GenericOp op) {
     for (int64_t column = 0; column < type.getDimSize(1); ++column) {
       IRMapping mapping = constants;
       for (auto [i, input] : llvm::enumerate(op.getInputs())) {
-        auto constant = input.getDefiningOp<arith::ConstantOp>();
-        REQUIRE(constant);
-        auto values = cast<DenseIntElementsAttr>(constant.getValue())
-                          .getValues<int64_t>();
-        int64_t value =
-            *std::next(values.begin(), row * type.getDimSize(1) + column);
+        const auto lane = row * type.getDimSize(1) + column;
+        // Supply the shared producer's output directly at the fused boundary.
+        int64_t value = sharedValues[lane];
+        if (auto constant = input.getDefiningOp<arith::ConstantOp>()) {
+          auto values = cast<DenseIntElementsAttr>(constant.getValue())
+                            .getValues<int64_t>();
+          value = *std::next(values.begin(), lane);
+        } else {
+          REQUIRE(input.getDefiningOp<linalg::GenericOp>());
+        }
         mapping.map(body.getArgument(i),
                     arith::ConstantIntOp::create(builder, loc, value, 64));
       }
@@ -118,10 +123,18 @@ TEST_CASE("Sibling fusion retains both scalar recipes and result order",
   // result even though the merged operation would still verify successfully.
   constexpr auto source = R"mlir(
 module {
-  func.func @main() -> (tensor<2x3xi64>, tensor<2x3xi64>) {
-    %x = arith.constant dense<[[0, 1, 2], [3, 4, 5]]> : tensor<2x3xi64>
+  func.func @main(%seed: tensor<2x3xi64>) -> (tensor<2x3xi64>, tensor<2x3xi64>) {
     %y = arith.constant dense<[[10, 20, 30], [40, 50, 60]]> : tensor<2x3xi64>
     %empty = tensor.empty() : tensor<2x3xi64>
+    %x = linalg.generic {
+      indexing_maps = [affine_map<(t, f) -> (t, f)>, affine_map<(t, f) -> (t, f)>],
+      iterator_types = ["parallel", "parallel"]
+    } ins(%seed : tensor<2x3xi64>) outs(%empty : tensor<2x3xi64>) {
+    ^bb0(%in: i64, %out: i64):
+      %one = arith.constant 1 : i64
+      %next = arith.addi %in, %one : i64
+      linalg.yield %next : i64
+    } -> tensor<2x3xi64>
     %a = linalg.generic {
       indexing_maps = [affine_map<(t, f) -> (t, f)>, affine_map<(t, f) -> (t, f)>, affine_map<(t, f) -> (t, f)>],
       iterator_types = ["parallel", "parallel"]
@@ -156,7 +169,7 @@ module {
 
   // Literal, hand-computed lane-major pairs catch reversed inputs or yields.
   REQUIRE(
-      evaluate(*module, fused) ==
+      evaluate(*module, fused, {0, 1, 2, 3, 4, 5}) ==
       SmallVector<int64_t>({10, 10, 21, 19, 32, 28, 43, 37, 54, 46, 65, 55}));
 }
 
@@ -165,8 +178,16 @@ TEST_CASE("Coordinate generators inline without moving an early result user",
   constexpr auto source = R"mlir(
 module {
   func.func private @observe(tensor<?x3xi64>)
-  func.func @main(%x: tensor<?x3xi64>, %n: index) -> (tensor<?x3xi64>, tensor<?x3xi64>) {
+  func.func @main(%seed: tensor<?x3xi64>, %n: index) -> (tensor<?x3xi64>, tensor<?x3xi64>) {
     %empty = tensor.empty(%n) : tensor<?x3xi64>
+    %x = linalg.generic {
+      indexing_maps = [affine_map<(t, f) -> (t, f)>, affine_map<(t, f) -> (t, f)>],
+      iterator_types = ["parallel", "parallel"]
+    } ins(%seed : tensor<?x3xi64>) outs(%empty : tensor<?x3xi64>) {
+    ^bb0(%in: i64, %out: i64):
+      %square = arith.muli %in, %in : i64
+      linalg.yield %square : i64
+    } -> tensor<?x3xi64>
     %a = linalg.generic {
       indexing_maps = [affine_map<(t, f) -> (t, f)>, affine_map<(t, f) -> (t, f)>],
       iterator_types = ["parallel", "parallel"]
@@ -214,6 +235,173 @@ module {
   REQUIRE(indices.front().getDim() == 1);
 }
 
+TEST_CASE("Sibling fusion needs a private pointwise intermediate",
+          "[sibling-pointwise]") {
+  const std::string kind = GENERATE("argument", "third-user", "private");
+  CAPTURE(kind);
+  std::string source = R"mlir(
+#id = affine_map<(i) -> (i)>
+module {
+  func.func private @observe(tensor<4xf32>)
+  func.func @main()mlir";
+  source += kind == "argument" ? "%x" : "%arg";
+  source += R"mlir( : tensor<4xf32>) -> (tensor<4xf32>, tensor<4xf32>) {
+    %empty = tensor.empty() : tensor<4xf32>
+)mlir";
+  if (kind != "argument") {
+    source += R"mlir(
+    %x = linalg.generic {indexing_maps = [#id, #id], iterator_types = ["parallel"]}
+        ins(%arg : tensor<4xf32>) outs(%empty : tensor<4xf32>) {
+    ^bb0(%in: f32, %out: f32):
+      %square = arith.mulf %in, %in : f32
+      linalg.yield %square : f32
+    } -> tensor<4xf32>
+)mlir";
+  }
+  if (kind == "third-user") {
+    source += "func.call @observe(%x) : (tensor<4xf32>) -> ()\n";
+  }
+  source += R"mlir(
+    %a = linalg.generic {indexing_maps = [#id, #id], iterator_types = ["parallel"]}
+        ins(%x : tensor<4xf32>) outs(%empty : tensor<4xf32>) {
+    ^bb0(%in: f32, %out: f32):
+      %double = arith.addf %in, %in : f32
+      linalg.yield %double : f32
+    } -> tensor<4xf32>
+    %b = linalg.generic {indexing_maps = [#id, #id], iterator_types = ["parallel"]}
+        ins(%x : tensor<4xf32>) outs(%empty : tensor<4xf32>) {
+    ^bb0(%in: f32, %out: f32):
+      %negated = arith.negf %in : f32
+      linalg.yield %negated : f32
+    } -> tensor<4xf32>
+    return %a, %b : tensor<4xf32>, tensor<4xf32>
+  }
+}
+)mlir";
+  MLIRContext context;
+  auto module = transform(context, source);
+  auto fn = module->lookupSymbol<func::FuncOp>("main");
+  auto *ret = fn.front().getTerminator();
+  const bool fused =
+      ret->getOperand(0).getDefiningOp() == ret->getOperand(1).getDefiningOp();
+  REQUIRE(fused == (kind == "private"));
+}
+
+TEST_CASE("A multi-output sibling cannot grow into a three-output fusion",
+          "[sibling-pointwise]") {
+  const bool pairFirst = GENERATE(false, true);
+  const std::string pair = R"mlir(
+    %pair:2 = linalg.generic {indexing_maps = [#id, #id, #id], iterator_types = ["parallel"]}
+        ins(%x : tensor<4xf32>) outs(%e, %e : tensor<4xf32>, tensor<4xf32>) {
+    ^bb0(%in: f32, %a: f32, %b: f32):
+      %double = arith.addf %in, %in : f32
+      %negated = arith.negf %in : f32
+      linalg.yield %double, %negated : f32, f32
+    } -> (tensor<4xf32>, tensor<4xf32>)
+)mlir";
+  const std::string single = R"mlir(
+    %single = linalg.generic {indexing_maps = [#id, #id], iterator_types = ["parallel"]}
+        ins(%x : tensor<4xf32>) outs(%e : tensor<4xf32>) {
+    ^bb0(%in: f32, %out: f32):
+      %square = arith.mulf %in, %in : f32
+      linalg.yield %square : f32
+    } -> tensor<4xf32>
+)mlir";
+  const std::string source = R"mlir(
+#id = affine_map<(i) -> (i)>
+module {
+  func.func @main(%arg: tensor<4xf32>) -> (tensor<4xf32>, tensor<4xf32>, tensor<4xf32>) {
+    %e = tensor.empty() : tensor<4xf32>
+    %x = linalg.generic {indexing_maps = [#id, #id], iterator_types = ["parallel"]}
+        ins(%arg : tensor<4xf32>) outs(%e : tensor<4xf32>) {
+    ^bb0(%in: f32, %out: f32):
+      %square = arith.mulf %in, %in : f32
+      linalg.yield %square : f32
+    } -> tensor<4xf32>
+)mlir" + (pairFirst ? pair + single : single + pair) +
+                             R"mlir(
+    return %pair#0, %pair#1, %single : tensor<4xf32>, tensor<4xf32>, tensor<4xf32>
+  }
+}
+)mlir";
+  MLIRContext context;
+  auto module = transform(context, source);
+  auto *ret =
+      module->lookupSymbol<func::FuncOp>("main").front().getTerminator();
+  REQUIRE(ret->getOperand(0).getDefiningOp() !=
+          ret->getOperand(2).getDefiningOp());
+}
+
+TEST_CASE("Sibling fusion preserves independent reduction and matmul inputs",
+          "[sibling-pointwise]") {
+  const std::string kind =
+      GENERATE("two-matmuls", "matmul-reduction", "same-matmul");
+  CAPTURE(kind);
+  std::string source = R"mlir(
+#id = affine_map<(i,j) -> (i,j)>
+module {
+  func.func @main(%arg: tensor<2x2xf32>, %w: tensor<2x2xf32>) -> tensor<2x2xf32> {
+    %e = tensor.empty() : tensor<2x2xf32>
+    %zero = arith.constant dense<0.0> : tensor<2x2xf32>
+    %x = linalg.generic {indexing_maps = [#id, #id], iterator_types = ["parallel", "parallel"]}
+        ins(%arg : tensor<2x2xf32>) outs(%e : tensor<2x2xf32>) {
+    ^bb0(%in: f32, %out: f32):
+      %square = arith.mulf %in, %in : f32
+      linalg.yield %square : f32
+    } -> tensor<2x2xf32>
+    %a = linalg.generic {indexing_maps = [#id, #id], iterator_types = ["parallel", "parallel"]}
+        ins(%x : tensor<2x2xf32>) outs(%e : tensor<2x2xf32>) {
+    ^bb0(%in: f32, %out: f32):
+      %double = arith.addf %in, %in : f32
+      linalg.yield %double : f32
+    } -> tensor<2x2xf32>
+    %b = linalg.generic {indexing_maps = [#id, #id], iterator_types = ["parallel", "parallel"]}
+        ins(%x : tensor<2x2xf32>) outs(%e : tensor<2x2xf32>) {
+    ^bb0(%in: f32, %out: f32):
+      %negated = arith.negf %in : f32
+      linalg.yield %negated : f32
+    } -> tensor<2x2xf32>
+)mlir";
+  if (kind == "same-matmul") {
+    source += R"mlir(
+    %result = linalg.matmul ins(%a, %b : tensor<2x2xf32>, tensor<2x2xf32>)
+        outs(%zero : tensor<2x2xf32>) -> tensor<2x2xf32>
+)mlir";
+  } else {
+    source += R"mlir(
+    %lhs = linalg.matmul ins(%a, %w : tensor<2x2xf32>, tensor<2x2xf32>)
+        outs(%zero : tensor<2x2xf32>) -> tensor<2x2xf32>
+)mlir";
+    if (kind == "two-matmuls") {
+      source += R"mlir(
+    %result = linalg.matmul ins(%b, %w : tensor<2x2xf32>, tensor<2x2xf32>)
+        outs(%lhs : tensor<2x2xf32>) -> tensor<2x2xf32>
+)mlir";
+    } else {
+      source += R"mlir(
+    %result = linalg.generic {
+      indexing_maps = [affine_map<(i,j,k) -> (i,k)>, affine_map<(i,j,k) -> (i,j)>],
+      iterator_types = ["parallel", "parallel", "reduction"]
+    } ins(%b : tensor<2x2xf32>) outs(%lhs : tensor<2x2xf32>) {
+    ^bb0(%in: f32, %out: f32):
+      %sum = arith.addf %in, %out : f32
+      linalg.yield %sum : f32
+    } -> tensor<2x2xf32>
+)mlir";
+    }
+  }
+  source += "return %result : tensor<2x2xf32> } }";
+  MLIRContext context;
+  auto module = transform(context, source);
+  auto fn = module->lookupSymbol<func::FuncOp>("main");
+  auto first = *fn.front().getOps<linalg::MatmulOp>().begin();
+  auto *last = fn.front().getTerminator()->getOperand(0).getDefiningOp();
+  auto secondInput = last->getOperand(kind == "same-matmul" ? 1 : 0);
+  const bool fused =
+      first->getOperand(0).getDefiningOp() == secondInput.getDefiningOp();
+  REQUIRE(fused == (kind == "same-matmul"));
+}
+
 TEST_CASE("Sibling fusion requires a proven domain and safe scalar bodies",
           "[sibling-pointwise]") {
   const std::string kind =
@@ -238,9 +426,15 @@ TEST_CASE("Sibling fusion requires a proven domain and safe scalar bodies",
   const std::string source =
       "module { func.func private @touch(i64) -> i64\n"
       "func.func private @later() -> tensor<3xi64>\n"
-      "func.func @main(%columns: tensor<3xi64>, %n: index, %m: index) -> (" +
+      "func.func @main(%seed: tensor<3xi64>, %n: index, %m: index) -> (" +
       aType + ", " + bType +
       ") {\n"
+      "%empty = tensor.empty() : tensor<3xi64>\n"
+      "%columns = linalg.generic { indexing_maps = [affine_map<(f) -> (f)>, "
+      "affine_map<(f) -> (f)>], iterator_types = [\"parallel\"] } "
+      "ins(%seed : tensor<3xi64>) outs(%empty : tensor<3xi64>) {\n"
+      "^bb0(%v: i64, %o: i64): %square = arith.muli %v, %v : i64\n"
+      "linalg.yield %square : i64 } -> tensor<3xi64>\n"
       "%ae = tensor.empty(" +
       (dynamic ? "%n" : "") + ") : " + aType + "\n" +
       (kind == "destination-read"
@@ -290,13 +484,20 @@ TEST_CASE("Fused gathers preserve negative positions and distinct columns",
           "[sibling-pointwise]") {
   constexpr auto source = R"mlir(
 module {
-  func.func @main() -> (tensor<1x2xi64>, tensor<1x2xi64>) {
-    %positions = arith.constant dense<[[-1, 1]]> : tensor<1x2xi64>
+  func.func @main(%seed: tensor<1x2xi64>) -> (tensor<1x2xi64>, tensor<1x2xi64>) {
     %cache = arith.constant dense<[[0, 1, 2, 3], [10, 11, 12, 13], [20, 21, 22, 23], [30, 31, 32, 33]]> : tensor<4x4xi64>
     %zero = arith.constant 0 : i64
     %four = arith.constant 4 : i64
     %two = arith.constant 2 : index
     %empty = tensor.empty() : tensor<1x2xi64>
+    %positions = linalg.generic {
+      indexing_maps = [affine_map<(t, f) -> (t, f)>, affine_map<(t, f) -> (t, f)>],
+      iterator_types = ["parallel", "parallel"]
+    } ins(%seed : tensor<1x2xi64>) outs(%empty : tensor<1x2xi64>) {
+    ^bb0(%in: i64, %out: i64):
+      %negated = arith.subi %zero, %in : i64
+      linalg.yield %negated : i64
+    } -> tensor<1x2xi64>
     %a = linalg.generic {
       indexing_maps = [affine_map<(t, f) -> (t, f)>, affine_map<(t, f) -> (t, f)>],
       iterator_types = ["parallel", "parallel"]
@@ -336,16 +537,23 @@ module {
           returned.getOperand(1).getDefiningOp());
   auto fused = returned.getOperand(0).getDefiningOp<linalg::GenericOp>();
   REQUIRE(fused);
-  REQUIRE(evaluate(*module, fused) == SmallVector<int64_t>({30, 32, 11, 13}));
+  REQUIRE(evaluate(*module, fused, {-1, 1}) ==
+          SmallVector<int64_t>({30, 32, 11, 13}));
 }
 
 TEST_CASE("Dependent pointwise operations are not siblings",
           "[sibling-pointwise]") {
   const bool capture = GENERATE(false, true);
   const std::string source =
-      "module { func.func @main(%x: tensor<2x3xi64>) -> "
+      "module { func.func @main(%seed: tensor<2x3xi64>) -> "
       "(tensor<2x3xi64>, tensor<2x3xi64>) {\n"
       "%empty = tensor.empty() : tensor<2x3xi64>\n"
+      "%x = linalg.generic { indexing_maps = [affine_map<(t, f) -> (t, f)>, "
+      "affine_map<(t, f) -> (t, f)>], iterator_types = [\"parallel\", "
+      "\"parallel\"] } ins(%seed : tensor<2x3xi64>) outs(%empty : "
+      "tensor<2x3xi64>) {\n"
+      "^bb0(%v: i64, %o: i64): %square = arith.muli %v, %v : i64\n"
+      "linalg.yield %square : i64 } -> tensor<2x3xi64>\n"
       "%a = linalg.generic { indexing_maps = [affine_map<(t, f) -> (t, f)>, "
       "affine_map<(t, f) -> (t, f)>], iterator_types = [\"parallel\", "
       "\"parallel\"] } "
