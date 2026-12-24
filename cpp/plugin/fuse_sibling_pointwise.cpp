@@ -158,36 +158,26 @@ struct FuseSiblings final : OpRewritePattern<linalg::GenericOp> {
       : OpRewritePattern(context), dominance(dominance),
         applications(applications) {}
 
-  // Before (abridged Linalg IR; T = tokens, F = factors):
-  //   %positions = linalg.generic ... -> tensor<?xFxi64>
-  //   %cos = linalg.generic ins(%positions, %cos_columns) ... {
-  //     ... normalize negative row/column indices ...
-  //     %c = tensor.extract %cache[%row, %column]
-  //     linalg.yield %c
-  //   } -> tensor<?xFxbf16>
-  //   %sin_columns = linalg.generic ... { linalg.index; addi ... }
-  //   %sin = linalg.generic ins(%positions, %sin_columns) ... {
-  //     ... normalize negative row/column indices ...
-  //     %s = tensor.extract %cache[%row, %column]
-  //     linalg.yield %s
-  //   } -> tensor<?xFxbf16>
+  // Before
+  //   %positions = linalg.generic
+  //   %cos = linalg.generic ins(%positions, %cos_columns) 
+  //   %sin = linalg.generic ins(%positions, %sin_columns) 
   //
-  // After (coordinate-only producers have first been scalar-inlined):
+  // After
   //   %cos, %sin = linalg.generic ins(%positions) outs(%empty, %empty) {
   //     ... original cosine indexing and cache extraction ...
   //     ... original sine indexing and cache extraction ...
   //     linalg.yield %c, %s
   //   } -> (tensor<?xFxbf16>, tensor<?xFxbf16>)
   //
-  // IREE can now fuse the shared position selection into this one consumer.
-  // Ordinary producer/consumer fusion instead selects one sibling and can
-  // leave the shared positions as an exported intermediate for the other.
-  // The transformation is independent of RoPE: it combines pure pointwise
+  // Left alone, IREE will fuse positions and cos and sin will not fuse
+  // as it uses positions that are output of the previous fusion.
+  // This transformation combines pure pointwise
   // regions with equal proven loop extents and a common indexed tensor input.
-  // Scalar operations, signed index corrections, rounding flags, output order,
-  // and existing output barriers are preserved; no factor formula is rebuilt.
-  // Insert before the earlier sibling so its intervening users remain valid.
-  // If any later input/capture does not dominate that point, leave the pair.
+  // We apply this optimization non-aggresively, requiring three additional
+  // constraints: 1) there is a pointwise producer whose result is consumed
+  // exclusively by the two siblings, 2) both siblings are single-output,
+  // 3) the outputs are consumed by the same operation.
   /// Merge compatible siblings without invalidating either result's users.
   LogicalResult matchAndRewrite(linalg::GenericOp second,
                                 PatternRewriter &rewriter) const override {

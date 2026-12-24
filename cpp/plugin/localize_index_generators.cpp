@@ -128,31 +128,9 @@ private:
 ///   %local_indices = torch.aten.remainder.Scalar %local_lanes, %period
 ///   %b = torch.aten.index_select %y, %axis, %local_indices
 ///
-/// After subsequent IREE fusion (zero-based range and positive period shown):
-///   %b = linalg.generic ... ins(%y : tensor<?x?xf32>) outs(%dst : ...) {
-///     %row = linalg.index 0 : index
-///     %lane = linalg.index 1 : index
-///     %lane64 = arith.index_cast %lane : index to i64
-///     %index64 = arith.remsi %lane64, %period_i64 : i64
-///     %index = arith.index_cast %index64 : i64 to index
-///     %v = tensor.extract %y[%row, %index] : tensor<?x?xf32>
-///     linalg.yield %v : f32
-///   } -> tensor<?x?xf32>
-///
-/// There is no index tensor input or separately stored index array in this
-/// fused region. A local comparison/where chain similarly becomes scalar
-/// arith.cmpi/arith.select instructions, not a stored boolean mask. The exact
-/// scalar lowering is IREE's responsibility; this pass preserves the recipe.
-///
-/// Outlining no longer exports %indices from a's segment to b's. IREE can
-/// scalarize each local recipe from linalg.index instead of launching a kernel
-/// to materialize an index/mask array. This pass does not create dispatches or
-/// assume any rotary pairing formula, channel width, model or head count.
-///
-/// We deliberately clone rather than move shared producers: earlier consumers
-/// and returned tensors must remain valid. Only dead original generators are
-/// erased. Unknown extents, runtime inputs, random operations, and tensors seen
-/// through mutation/identity observers keep their original producer and uses.
+/// This transformation duplicates index generating operations across
+/// segment boundaries so that they no longer need to be exported from
+/// one segment to the next.  IREE can then scalarize these.
 void localize(Block &body, std::uint64_t *applications) {
   auto observed = findObservedAliases(body);
   Generators generators(body, observed);
