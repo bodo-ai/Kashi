@@ -209,7 +209,7 @@ struct LocalizeIndexGenerators final
 
   std::uint64_t *applications;
 
-  /// Name the pass selected before ROCm segment outlining.
+  /// Name the pass selected before segment outlining.
   StringRef getArgument() const override {
     return "kashi-localize-index-generators";
   }

@@ -69,7 +69,6 @@ namespace fs = std::filesystem;
 struct Optimization {
   StringLiteral name;
   std::unique_ptr<Pass> (*create)(std::uint64_t *);
-  bool rocmOnly = false;
 };
 
 constexpr Optimization prePartitionOptimizations[] = {
@@ -77,25 +76,21 @@ constexpr Optimization prePartitionOptimizations[] = {
     {"kashi-eliminate-redundant-resize", createRedundantResizePass},
     {"kashi-fold-identity-dtype-casts", createFoldIdentityDtypeCastsPass},
     {"kashi-sink-rotary-normalization", createSinkRotaryNormalizationPass},
-    {"kashi-localize-index-generators", createLocalizeIndexGeneratorsPass,
-     true},
+    {"kashi-localize-index-generators", createLocalizeIndexGeneratorsPass},
 };
 constexpr Optimization postPartitionOptimizations[] = {
     {"kashi-fuse-whole-head-rope", createFuseWholeHeadRopePass},
     {"kashi-fuse-sibling-epilogue", createFuseSiblingEpiloguePass},
-    {"kashi-fuse-sibling-pointwise", createFuseSiblingPointwisePass, true},
+    {"kashi-fuse-sibling-pointwise", createFuseSiblingPointwisePass},
 };
 // Keys refer to the static descriptors; counters belong to one compilation.
 using OptimizationCounts = std::map<std::string_view, std::uint64_t>;
 
 /// Include enabled but unmatched or unreached optimizations with zero totals.
-OptimizationCounts makeOptimizationCounts(IreeBackend backend) {
+OptimizationCounts makeOptimizationCounts() {
   OptimizationCounts counts;
   auto enable = [&](llvm::ArrayRef<Optimization> optimizations) {
     for (const auto &optimization : optimizations) {
-      if (optimization.rocmOnly && backend != IreeBackend::ROCM) {
-        continue;
-      }
       counts.emplace(
           std::string_view(optimization.name.data(), optimization.name.size()),
           0);
@@ -347,13 +342,10 @@ public:
   /// Run production passes with optional compilation-local application totals.
   void runOptimizations(llvm::StringRef checkpoint,
                         llvm::ArrayRef<Optimization> optimizations,
-                        IreeBackend backend, OptimizationCounts *counts) {
+                        OptimizationCounts *counts) {
     auto module = takeModule();
     PassManager manager(module->getContext());
     for (const auto &optimization : optimizations) {
-      if (optimization.rocmOnly && backend != IreeBackend::ROCM) {
-        continue;
-      }
       auto name =
           std::string_view(optimization.name.data(), optimization.name.size());
       manager.addPass(
@@ -606,8 +598,7 @@ void lowerWithCheckpoints(Invocation &invocation, const fs::path &dir,
           invocation.lowerTo(name);
         }
         if (optimize) {
-          invocation.runOptimizations(name, postPartitionOptimizations, backend,
-                                      counts);
+          invocation.runOptimizations(name, postPartitionOptimizations, counts);
         }
         if (pipeline) {
           invocation.runPasses(name, *pipeline);
@@ -650,11 +641,11 @@ compile(const std::string &assembly, const IreeCompileOptions &options,
   invocation.parse(source);
   std::optional<OptimizationCounts> optimizationCounts;
   if (options.collectOptimizationCounts) {
-    optimizationCounts.emplace(makeOptimizationCounts(backend.backend));
+    optimizationCounts.emplace(makeOptimizationCounts());
   }
   auto *counts = optimizationCounts ? &*optimizationCounts : nullptr;
   invocation.runOptimizations("imported Torch", prePartitionOptimizations,
-                              backend.backend, counts);
+                              counts);
   auto partition = partitionInput(invocation, dir, options, diagnostics);
   if (partition.empty) {
     writeOptimizationCounts(dir, counts, diagnostics);
