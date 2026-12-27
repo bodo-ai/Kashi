@@ -160,8 +160,8 @@ struct FuseSiblings final : OpRewritePattern<linalg::GenericOp> {
 
   // Before
   //   %positions = linalg.generic
-  //   %cos = linalg.generic ins(%positions, %cos_columns) 
-  //   %sin = linalg.generic ins(%positions, %sin_columns) 
+  //   %cos = linalg.generic ins(%positions, %cos_columns)
+  //   %sin = linalg.generic ins(%positions, %sin_columns)
   //
   // After
   //   %cos, %sin = linalg.generic ins(%positions) outs(%empty, %empty) {
