@@ -81,6 +81,7 @@ bool sharePrivateIntermediate(linalg::GenericOp a, linalg::GenericOp b) {
 
 /// Leave each sibling available for fusion into its own reduction or matmul.
 /// A reduction consuming both siblings does not compete with their fusion.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
 bool feedsSeparateReduction(Value result, Value sibling) {
   return llvm::any_of(result.getUsers(), [&](Operation *user) {
     auto op = dyn_cast<linalg::LinalgOp>(user);
