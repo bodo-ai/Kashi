@@ -153,4 +153,65 @@ TEST_CASE("Index generators stay local without changing observed values",
     }
   }
 }
+
+TEST_CASE("Advanced gather indices stay local without changing escaped lists",
+          "[index-generators]") {
+  const bool escaped = GENERATE(false, true);
+  const std::string listType = "!torch.list<optional<vtensor>>";
+  const std::string source =
+      "module { func.func @main(%x: !torch.vtensor<[2,8],f32>) -> "
+      "(!torch.vtensor<[2,4],f32>, !torch.vtensor<[4],si64>" +
+      (escaped ? ", " + listType : "") +
+      ") {\n"
+      "%start = torch.constant.int 1\n"
+      "%end = torch.constant.int 8\n"
+      "%step = torch.constant.int 2\n"
+      "%dtype = torch.constant.int 4\n"
+      "%none = torch.constant.none\n"
+      "%cpu = torch.constant.device \"cpu\"\n"
+      "%indices = torch.aten.arange.start_step %start, %end, %step, %dtype, "
+      "%none, %cpu, %none : !torch.int, !torch.int, !torch.int, !torch.int, "
+      "!torch.none, !torch.Device, !torch.none -> !torch.vtensor<[4],si64>\n"
+      "torch.operator \"torch.test.barrier\"(%x) : "
+      "(!torch.vtensor<[2,8],f32>) -> ()\n"
+      "%list = torch.prim.ListConstruct %none, %indices : "
+      "(!torch.none, !torch.vtensor<[4],si64>) -> " +
+      listType +
+      "\n"
+      "%out = torch.aten.index.Tensor %x, %list : "
+      "!torch.vtensor<[2,8],f32>, " +
+      listType +
+      " -> !torch.vtensor<[2,4],f32>\n"
+      "return %out, %indices" +
+      (escaped ? ", %list" : "") +
+      " : !torch.vtensor<[2,4],f32>, !torch.vtensor<[4],si64>" +
+      (escaped ? ", " + listType : "") + "\n} }";
+  MLIRContext context;
+  context.loadDialect<func::FuncDialect, TorchDialect>();
+  auto module = parseSourceString<ModuleOp>(source, &context);
+  REQUIRE(module);
+  PassManager manager(&context);
+  manager.addPass(kashi::createLocalizeIndexGeneratorsPass());
+  REQUIRE(succeeded(manager.run(*module)));
+  auto function = *module->getOps<func::FuncOp>().begin();
+  auto gather = *function.front().getOps<AtenIndexTensorOp>().begin();
+  auto list = gather->getOperand(1).getDefiningOp<PrimListConstructOp>();
+  REQUIRE(list);
+  auto returned = cast<func::ReturnOp>(function.front().getTerminator());
+  Value original = returned.getOperand(1);
+  Value local = list->getOperand(1);
+  REQUIRE((local == original) == escaped);
+  auto range = local.getDefiningOp<AtenArangeStartStepOp>();
+  REQUIRE(range);
+  REQUIRE(kashi::torch_ir::constantInt(range.getStart()) == 1);
+  REQUIRE(kashi::torch_ir::constantInt(range.getEnd()) == 8);
+  REQUIRE(kashi::torch_ir::constantInt(range.getStep()) == 2);
+  if (escaped) {
+    REQUIRE(returned.getOperand(2) == list.getResult());
+  } else {
+    auto barrier = *function.front().getOps<OperatorOp>().begin();
+    REQUIRE(barrier->isBeforeInBlock(range));
+    REQUIRE(range->isBeforeInBlock(list));
+  }
+}
 } // namespace

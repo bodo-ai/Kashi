@@ -128,6 +128,10 @@ private:
 ///   %local_indices = torch.aten.remainder.Scalar %local_lanes, %period
 ///   %b = torch.aten.index_select %y, %axis, %local_indices
 ///
+/// Advanced gathers carry indices in a single-use list instead:
+///   Before: %list = torch.prim.ListConstruct %positions, %indices
+///   After:  %list = torch.prim.ListConstruct %positions, %local_indices
+///
 /// This transformation duplicates index generating operations across
 /// segment boundaries so that they no longer need to be exported from
 /// one segment to the next.  IREE can then scalarize these.
@@ -147,7 +151,12 @@ void localize(Block &body, std::uint64_t *applications) {
     // cuts here only creates local duplicates that IREE can CSE after
     // outlining. Allocations/copies are driver cuts even when their result is a
     // value.
-    if (!op.hasTrait<mlir::torch::Torch::OpTrait::HasValueSemantics>() ||
+    // A single-use gather list cannot escape or have its elements mutated.
+    bool gatherIndices =
+        isa<PrimListConstructOp>(&op) && op.getResult(0).hasOneUse() &&
+        isa<AtenIndexTensorOp>(*op.getResult(0).getUsers().begin());
+    if ((!gatherIndices &&
+         !op.hasTrait<mlir::torch::Torch::OpTrait::HasValueSemantics>()) ||
         kashi::isExplicitBoundary(op.getName().getStringRef())) {
       generators.endRun();
       continue;
