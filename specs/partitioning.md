@@ -31,7 +31,7 @@ The native entry point accepts one module containing only a single-block `func.f
 `classifySourceOps` and the subsequent construction helpers proceed as follows:
 
 1. Walk the source block in order. Record tentative boundaries using the [boundary rules](#boundary-rules), and record constants separately. Recognize `torch.constant.*`, Torch value-tensor literals, and non-boundary `torch.prim.ListConstruct` operations whose operands are all already recorded constants. Constants with operands are rejected, except for these constant lists. Record and check source-device literals during this walk.
-2. Reconsider tentative boundaries for [internal dense views](#internal-dense-views). Walk backward so consumers are classified before their producers. This can remove a view boundary but does not erase the view operation.
+2. Reconsider tentative boundaries for [internal dense views](#internal-dense-views) and [internal slices of dense inputs](#internal-slices-of-dense-inputs). Walk backward so consumers are classified before their producers. This can remove a view boundary but does not erase the view operation.
 3. Walk forward again to form runs. Each retained boundary starts a new run; constants belong to the separate constant pool rather than to a run. Only now assign nonconstant operations to segments, so removed view boundaries do not leave obsolete cuts.
 4. Determine each nonempty run's [inputs, outputs, and required constants](#segment-inputs-outputs-and-constants). Outline it into the segment module and add a matching private declaration to the driver module.
 5. Rebuild `@main`, replacing runs with calls and cloning constants and retained boundary operations in source order. Map call results back to the original values and clone the original return with that mapping. Verify the resulting driver module.
@@ -211,6 +211,12 @@ Density is necessary but insufficient. [`isDenseView`, `hasConstantViewParameter
 The backward reader analysis accepts operations with `HasValueSemantics` and views whose boundaries it has already removed. At a retained boundary it clears its reader set. The function return is not an accepted reader. Therefore a returned view, a view consumed by a custom operation or mutation, or even one consumer beyond another retained boundary prevents the exception. Unused views are not admitted by this exception either.
 
 For example, `neg(x).view(...).relu()` can keep its view inside a segment because only the fresh `relu` result escapes. In contrast, `view(base); mutate(base); read(view)` must retain the shared storage and ordering: making the view an independently materialized result in an earlier segment could hide the mutation. Other view-like operations do not inherit this exception merely because they happen to be contiguous.
+
+### Internal slices of dense inputs
+
+The importer marks `aten.slice.Tensor` with `kashi.dense_slice_input` when the source has default-contiguous tensor metadata. The result need not be contiguous. The partitioner can outline such a slice with its readers when the step is one, the slice parameters are constant, and the same reader and alias checks apply.
+
+For example, the driver can pass a packed MLP projection instead of two strided gate/up views that each need a dense copy. The compiled epilogue reads both halves directly, whether the program used ordinary ATen slices or a decomposed SiLU-and-multiply op. The dispatch ABI is unchanged.
 
 ## Flatten/unflatten round-trip removal
 
