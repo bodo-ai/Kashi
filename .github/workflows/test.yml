@@ -294,9 +294,15 @@ jobs:
           g++ -std=c++17 -I"$dir" "$dir/rocminfo.cpp" -L"$VGPU_SHIM_DIR" -lhsa-runtime64 \
             -o "${VGPU_SHIM_DIR%/*}/vgpu-rocminfo"
       - name: Python ROCm tests with coverage
-        run: >-
-          pixi run --locked --no-install vgpu run
-          python -u .github/scripts/test-rocm-python.py
+        env:
+          VGPU_MEMORY_RAM_MB: '4096'
+        run: |
+          # Full-width Qwen weights exceed the simulator's in-memory budget.
+          export VGPU_MEMORY_DIR
+          VGPU_MEMORY_DIR=$(mktemp -d "$RUNNER_TEMP/pantheonsim-memory.XXXXXX")
+          trap 'rm -rf "$VGPU_MEMORY_DIR"' EXIT
+          pixi run --locked --no-install vgpu run \
+            python -u .github/scripts/test-rocm-python.py
       - name: Upload ROCm coverage data
         uses: actions/upload-artifact@v4
         with:
