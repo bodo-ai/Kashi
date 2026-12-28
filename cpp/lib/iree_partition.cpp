@@ -213,6 +213,22 @@ bool isDenseView(Operation &op) {
          isa<Torch::ValueTensorType>(op.getResult(0).getType());
 }
 
+/// A unit-step slice can index dense input directly even if its result is
+/// strided. Keep that stride internal instead of binding a dense copy.
+bool isInternalViewCandidate(Operation &op) {
+  if (isDenseView(op)) {
+    return true;
+  }
+  auto slice = dyn_cast<Torch::AtenSliceTensorOp>(op);
+  if (!slice || !op.hasAttrOfType<UnitAttr>("kashi.dense_slice_input") ||
+      !isa<Torch::ValueTensorType>(slice.getSelf().getType()) ||
+      !isa<Torch::ValueTensorType>(slice.getResult().getType())) {
+    return false;
+  }
+  auto step = slice.getStep().getDefiningOp<Torch::ConstantIntOp>();
+  return step && step.getValue() == 1;
+}
+
 /// Require every view parameter after the tensor input to be a known constant.
 /// These operands describe shapes, axes, or indices. A contiguous-layout marker
 /// does not make a runtime shape list or index constant, and IREE's view
@@ -241,9 +257,12 @@ bool hasConstantViewParameters(Operation &op, const PartitionPlan &plan) {
 /// Remove a view boundary only when ALL its users are safe within one run.
 /// `body` is the original block and `plan` contains its tentative boundaries
 /// and constants. Update those boundaries in place; do not rewrite the view
-/// itself. A layout proof alone is insufficient: a returned view, a mutating
-/// user, or even one reader beyond another boundary keeps the view in the
-/// driver so shared storage and later writes remain observable.
+/// itself. For the packed SiLU epilogue this changes
+///   %gate = slice %packed; %up = slice %packed; %out = call @segment(%gate,
+///   %up)
+/// to `%out = call @segment(%packed)` with both slices inside the segment.
+/// A returned view, a mutating user, or a reader beyond another boundary keeps
+/// the view in the driver so shared storage and later writes remain observable.
 void keepInternalViews(Block &body, PartitionPlan &plan) {
   llvm::DenseSet<Operation *> readers;
   // Track accepted readers later in the current run while walking backwards;
@@ -255,8 +274,8 @@ void keepInternalViews(Block &body, PartitionPlan &plan) {
   // shared-storage link.
   for (Operation &op : llvm::reverse(body.without_terminator())) {
     if (plan.boundaries.contains(&op)) {
-      if (!isDenseView(op) || !hasConstantViewParameters(op, plan) ||
-          op.getResult(0).use_empty() ||
+      if (!isInternalViewCandidate(op) ||
+          !hasConstantViewParameters(op, plan) || op.getResult(0).use_empty() ||
           !llvm::all_of(op.getResult(0).getUsers(), [&](Operation *user) {
             return readers.contains(user);
           })) {
@@ -296,14 +315,14 @@ SmallVector<Value> mapped(ValueRange values, const IRMapping &mapping) {
 ///
 /// Plan runs without changing `body`, rejecting unsupported source operations.
 /// Populate `plan` with constants and tentative driver boundaries first, then
-/// reconsider internal dense views once all constants and consumers are known.
+/// reconsider internal views once all constants and consumers are known.
 /// Only afterwards assign operations to segments: assigning them earlier would
 /// leave obsolete cuts where a safe view boundary has just been removed.
 LogicalResult classifySourceOps(
     Block &body, PartitionPlan &plan,
     const std::function<std::optional<bool>(std::string_view)> &schema) {
   llvm::StringMap<std::optional<bool>> schemaCache;
-  bool hasDenseView = false;
+  bool hasViewCandidate = false;
   for (Operation &op : body.without_terminator()) {
     StringRef name = op.getName().getStringRef();
     if (op.getNumRegions()) {
@@ -320,7 +339,7 @@ LogicalResult classifySourceOps(
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
     if (*boundary) {
       plan.boundaries.insert(&op);
-      hasDenseView |= isDenseView(op);
+      hasViewCandidate = hasViewCandidate || isInternalViewCandidate(op);
       continue;
     }
 
@@ -350,7 +369,7 @@ LogicalResult classifySourceOps(
     }
     plan.constants.insert(&op);
   }
-  if (hasDenseView) {
+  if (hasViewCandidate) {
     keepInternalViews(body, plan);
   }
   plan.segments.emplace_back();

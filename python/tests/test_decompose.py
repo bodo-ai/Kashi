@@ -3,11 +3,18 @@
 Graphs are plain Python functions traced with ``make_fx`` on fake tensors.
 """
 
+import os
+
 import pytest
 import torch
 import vllm._custom_ops  # registers torch.ops._C
 import vllm.model_executor.layers.rotary_embedding.mrope  # noqa: F401
-from gpu_test_utils import cuda_codegen_only, cuda_gpu_required
+from gpu_test_utils import (
+    cuda_codegen_only,
+    cuda_gpu_required,
+    skip_cuda_on_rocm,
+    skip_iree_gpu_on_macos,
+)
 from kashi.decompose import DECOMPOSED_FROM_KEY, decompose_custom_ops
 from kashi.importer import _normalize, import_fx
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -458,6 +465,82 @@ def test_import_without_flag_keeps_custom_ops():
     assert 'torch.operator "torch._C.rms_norm"' in asm
     assert 'torch.operator "torch.kashi.silu_and_mul"' in asm
     assert "kashi.decomposed" not in asm
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        pytest.param(None, id="cpu"),
+        pytest.param(
+            "sm_80",
+            id="cuda",
+            marks=[
+                pytest.mark.cuda,
+                pytest.mark.cuda_codegen_only,
+                skip_cuda_on_rocm,
+                skip_iree_gpu_on_macos,
+            ],
+        ),
+        pytest.param(
+            "gfx942",
+            id="rocm",
+            marks=pytest.mark.skipif(
+                not torch.version.hip
+                and os.environ.get("KASHI_TEST_ROCM_COMPILER") != "1",
+                reason="ROCm-enabled embedded compiler required",
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize("decompose", [True, False], ids=["custom-op", "aten"])
+def test_packed_silu_and_mul_uses_one_dispatch(tmp_path, target, decompose):
+    from kashi.iree_backend import compile_iree_fx
+    from kashi.iree_reassembly import IreeKernel
+
+    half = 17408  # Qwen's gate/up projection width per half.
+    width = 2 * half
+
+    class Epilogue(torch.nn.Module):
+        def forward(self, packed):
+            if decompose:
+                return _silu_and_mul(packed)
+            return torch.nn.functional.silu(packed[..., :half]) * packed[..., half:]
+
+    example = torch.empty(2, width, dtype=torch.bfloat16)
+    graph = torch.export.export(
+        Epilogue(), (example,), dynamic_shapes=({0: torch.export.Dim("tokens")},)
+    ).graph_module
+    compiled = compile_iree_fx(
+        graph,
+        output_dir=tmp_path,
+        cuda_target=target if target == "sm_80" else None,
+        rocm_target=target if target == "gfx942" else None,
+        decompose_custom_ops=decompose,
+    )
+    # Strided half-row views would be materialized before dense dispatch binding.
+    driver = (compiled.artifact_dir / "driver.mlir").read_text()
+    assert "torch.aten.slice.Tensor" not in driver
+    launches = [
+        n for n in compiled.graph.graph.nodes if isinstance(n.target, IreeKernel)
+    ]
+    assert len(launches) == 1
+    assert not any(
+        n.target == torch.ops.aten.contiguous.default
+        and isinstance(n.args[0], torch.fx.Node)
+        and n.args[0].op != "placeholder"
+        for n in compiled.graph.graph.nodes
+    )
+    if target is None:
+        for tokens in (1, 2, 5):
+            packed = (
+                torch.linspace(-2, 2, tokens * width).view(tokens, width).bfloat16()
+            )
+            torch.testing.assert_close(
+                compiled.graph(packed)[0],
+                _ref_silu_and_mul(packed),
+                rtol=2e-2,
+                atol=2e-2,
+            )
 
 
 @cuda_codegen_only

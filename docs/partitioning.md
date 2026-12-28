@@ -27,7 +27,7 @@ The native entry point accepts one module containing only a single-block `func.f
 [`classifySourceOps`](../cpp/lib/iree_partition.cpp) and the subsequent construction helpers proceed as follows:
 
 1. Walk the source block in order. Mark tentative boundaries using the [boundary rules](#boundary-rules). Separately record `torch.constant.*` operations, Torch value-tensor literals, and lists built entirely from previously recorded constants. Exclude any list that must stay in the driver.
-2. Walk the `@main` block backward to identify and remove tentative boundaries for [internal dense views](#internal-dense-views). This lets the partitioner examine each view’s consumers first and keep the view in the same segment as its consumers rather than in the driver.
+2. Walk the `@main` block backward to identify and remove tentative boundaries for [internal dense views](#internal-dense-views) and [internal slices of dense inputs](#internal-slices-of-dense-inputs). This lets the partitioner examine each view’s consumers first and keep the view in the same segment as its consumers rather than in the driver.
 3. Walk the same block in source order, from the first operation toward `func.return`. Group operations into runs separated by the remaining boundaries. Boundary operations stay in the driver, and constants remain in a separate pool.
 4. Determine each nonempty run's [inputs, outputs, and required constants](#segment-inputs-outputs-and-constants). Outline it into the segment module and add a matching private declaration to the driver module.
 5. Rebuild `@main`, replacing runs with calls and cloning constants and retained boundary operations in source order. Map call results back to the original values and clone the original return with that mapping. Verify the resulting driver module.
@@ -68,7 +68,7 @@ The partitioner can allow a numeric dtype change inside a segment despite the sc
 - The literal destination dtype matches the result element type.
 - Memory format is `None` or literal `Preserve`.
 
-A real dtype change requires new storage, so the conversion cannot alias its input. This exception does not apply to `aten._to_copy`, which remains an explicit driver boundary. Same-dtype, unknown-dtype, and nonnumeric conversions do not qualify. The partitioner also revisits [internal dense views](#internal-dense-views) boundaries to see whether each view can stay in the same segment as its consumers.
+A real dtype change requires new storage, so the conversion cannot alias its input. This exception does not apply to `aten._to_copy`, which remains an explicit driver boundary. Same-dtype, unknown-dtype, and nonnumeric conversions do not qualify. The partitioner also revisits tentative boundaries for [internal dense views](#internal-dense-views) and [internal slices of dense inputs](#internal-slices-of-dense-inputs) to see whether each view can stay in the same segment as its consumers.
 
 ### Lists and runtime shapes
 
@@ -85,7 +85,7 @@ A tensor can have dimensions that are unknown at compile time without creating a
 
 A tensor's **strides** specify the storage step for advancing one index along each dimension. For a contiguous `[3, 4]` tensor, strides are `[4, 1]`: move one element to advance a column and four to advance a row. A transpose or a slice can have the same logical shape as another tensor but a different storage traversal. Here, contiguous means that PyTorch’s default `is_contiguous()` check returns `True`.
 
-Torch IR does not preserve arbitrary PyTorch strides. Since compiled segments therefore can’t rely on a noncontiguous view’s original layout, the partitioner only moves supported views inside a segment when the importer has proved that both the input and result are contiguous. The importer uses [`_LayoutNodeImporter`](../python/src/kashi/importer.py) to add the `kashi.dense_view` attribute to supported view operations when FX metadata shows that both the input and result are contiguous, preserving layout evidence the partitioner would otherwise lose.
+Torch IR does not preserve arbitrary PyTorch strides. The importer uses [`_LayoutNodeImporter`](../python/src/kashi/importer.py) to preserve layout evidence from FX metadata. For `view`, `reshape`, `select`, and `unsqueeze`, it adds `kashi.dense_view` when both the input and result are contiguous. For `aten.slice.Tensor`, it adds `kashi.dense_slice_input` when the input is contiguous, even if the result is strided.
 
 ## Internal dense views
 
@@ -109,6 +109,12 @@ Passing the default contiguity check is necessary but not sufficient. [`isDenseV
 The backward reader analysis accepts operations with `HasValueSemantics` and views whose boundaries it has already removed. At a retained boundary it clears its reader set. The function return is not an accepted reader. Therefore a returned view, a view consumed by a custom operation or mutation, or even one consumer beyond another retained boundary prevents the exception. Unused views are not admitted by this exception either.
 
 For example, `neg(x).view(...).relu()` can keep its view inside a segment because only the fresh `relu` result escapes. In contrast, `view(base); mutate(base); read(view)` must retain the shared storage and ordering: making the view an independently materialized result in an earlier segment could hide the mutation.
+
+## Internal slices of dense inputs
+
+The partitioner can keep an `aten.slice.Tensor` marked with `kashi.dense_slice_input` inside a segment when the input and result are Torch value tensors, all slice parameters are constant, and the step is one. The same [reader and alias checks](#internal-dense-views) apply. Every use must stay within the run so the strided result never crosses the segment boundary.
+
+For example, splitting a contiguous packed MLP projection of shape `[T, 2H]` along its last axis gives gate and up views of shape `[T, H]`. Each row still starts `2H` elements after the previous row. The driver can pass the packed projection once, and the compiled segment can read both halves directly to compute `silu(gate) * up`. This avoids two dense copies for both ordinary ATen slices and a decomposed SiLU-and-multiply operation. The dispatch ABI stays the same.
 
 ## Segment inputs, outputs, and constants
 
