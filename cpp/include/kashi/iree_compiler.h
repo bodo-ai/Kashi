@@ -13,7 +13,7 @@ struct UnsupportedPartition : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
-enum class IreeBackend { CUDA, ROCM, VMVX, LLVMCPU };
+enum class IreeBackend { CUDA, ROCM, LLVMCPU };
 
 std::optional<IreeBackend> parseIreeBackend(std::string_view target);
 

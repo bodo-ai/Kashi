@@ -113,7 +113,7 @@ def test_native_prepartition_counts_are_exact_and_local(tmp_path):
     _native.compile_iree(
         _REWRITE_MODULE,
         str(first),
-        target="vmvx",
+        target="llvm-cpu",
         collect_optimization_counts=True,
     )
     assert (
@@ -122,7 +122,7 @@ def test_native_prepartition_counts_are_exact_and_local(tmp_path):
     _native.compile_iree(
         "module { func.func @main() { return } }",
         str(second),
-        target="vmvx",
+        target="llvm-cpu",
         collect_optimization_counts=True,
     )
     assert json.loads((second / "optimization-counts.json").read_text()) == _ZERO_COUNTS
@@ -134,7 +134,7 @@ def test_native_failure_does_not_publish_counts(tmp_path):
         _native.compile_iree(
             "module { invalid",
             str(tmp_path),
-            target="vmvx",
+            target="llvm-cpu",
             collect_optimization_counts=True,
         )
     assert not (tmp_path / "optimization-counts.json").exists()
@@ -285,7 +285,7 @@ def test_driver_only_success_reports_zero_applications(tmp_path, monkeypatch, va
     )
     x = torch.ones(2, 2)
     assert compilation.graph(x) is x
-    assert compilation.vmfb_path is None
+    assert not (compilation.artifact_dir / "module.vmfb").exists()
     (report,) = _reports(tmp_path)
     assert _report_rows(report) == list(_ZERO_COUNTS.items())
 
