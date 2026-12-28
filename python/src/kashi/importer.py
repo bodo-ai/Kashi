@@ -157,7 +157,7 @@ class _LayoutNodeImporter(GraphNodeImporter):
     Torch tensor types retain shapes and element types but not strides.
     The tensor interface between driver and partitioned segments is dense
     so needs an explicit layout marker so it can prove compliance.
-    See [partitioning](../../../specs/partitioning.md), sections "Tensor layout
+    See [partitioning](../../../docs/partitioning.md), sections "Tensor layout
     and storage semantics" and "Internal dense views".
     Mark only supported operations whose input AND output are contiguous.
     """
