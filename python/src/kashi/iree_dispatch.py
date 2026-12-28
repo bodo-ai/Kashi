@@ -62,10 +62,13 @@ class _Export:
     entry: str
     arguments: tuple[_Tensor | _Scalar, ...]
     binding_alignments: tuple[int, ...]
-    constant_count: int
     workgroup_size: _XYZ
     local_memory_bytes: int
     grid: _XYZ | _DynamicGrid
+
+    @property
+    def constant_count(self):
+        return _constant_words(self.arguments)
 
     @property
     def qualified(self):
@@ -75,108 +78,130 @@ class _Export:
     def label(self):
         return f"IREE {self.backend.upper()} export {self.qualified}"
 
+    @classmethod
+    def from_manifest(cls, raw, backend, executable, export):
+        """Validate and convert a kernel manifest into a typed Export"""
+        reader = _ManifestReader(
+            f"IREE {backend.upper()} export {executable}::{export}"
+        )
+        if not isinstance(raw, dict):
+            _invalid(reader.label, "record")
+        stable = reader.text(raw, "stable")
+        file = reader.text(raw, "file")
+        entry = reader.text(raw, "entry")
+        arguments, bindings = reader.arguments(raw.get("arguments"))
+        alignments = reader.binding_alignments(raw.get("binding_alignments"), bindings)
+        count = reader.integer(raw.get("constant_count"), "constant_count")
+        if count != _constant_words(arguments):
+            _invalid(reader.label, "constant_count for scalar arguments")
+        return cls(
+            backend=backend,
+            executable=executable,
+            export=export,
+            stable=stable,
+            file=file,
+            entry=entry,
+            arguments=arguments,
+            binding_alignments=alignments,
+            workgroup_size=reader.xyz(raw.get("workgroup_size"), "workgroup_size", 1),
+            local_memory_bytes=reader.local_memory(
+                raw.get("local_memory_bytes"), backend
+            ),
+            grid=reader.grid(raw.get("grid")),
+        )
+
+
+def _constant_words(arguments):
+    return sum(
+        _SCALAR_WORDS[arg.scalar] for arg in arguments if isinstance(arg, _Scalar)
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _ManifestReader:
+    label: str
+
+    def text(self, obj, field, prefix=""):
+        value = obj.get(field)
+        if not isinstance(value, str) or not value or "\0" in value:
+            _invalid(self.label, prefix + field)
+        if field == "file" and (Path(value).name != value or value == ".."):
+            _invalid(self.label, prefix + field)
+        return value
+
+    def integer(self, value, field, minimum=0, maximum=_UINT32_MAX):
+        if type(value) is not int or not minimum <= value <= maximum:
+            _invalid(self.label, field)
+        return value
+
+    def array(self, value, field):
+        if not isinstance(value, list):
+            _invalid(self.label, field)
+        return value
+
+    def xyz(self, value, field, minimum):
+        if len(self.array(value, field)) != 3:
+            _invalid(self.label, field)
+        return tuple(self.integer(dim, field, minimum) for dim in value)
+
+    def arguments(self, value):
+        arguments = []
+        bindings = 0
+        for i, arg in enumerate(self.array(value, "arguments")):
+            field = f"arguments[{i}]"
+            if not isinstance(arg, dict):
+                _invalid(self.label, field)
+            if "scalar" in arg:
+                kind = self.text(arg, "scalar", field + ".")
+                if len(arg) != 1 or kind not in _SCALAR_WORDS:
+                    _invalid(self.label, field + ".scalar")
+                arguments.append(_Scalar(kind))
+            else:
+                access = arg.get("access")
+                if access not in ("readonly", "writeonly", "readwrite"):
+                    _invalid(self.label, field + ".access")
+                element = self.text(arg, "element", field + ".")
+                if element not in _FLOW_DTYPES:
+                    _invalid(self.label, field + ".element")
+                shape = self.array(arg.get("shape"), field + ".shape")
+                for dim in shape:
+                    if dim is not None:
+                        self.integer(dim, field + ".shape", maximum=_INT64_MAX)
+                arguments.append(_Tensor(access, tuple(shape), element))
+                bindings += 1
+        return tuple(arguments), bindings
+
+    def binding_alignments(self, value, bindings):
+        aligns = self.array(value, "binding_alignments")
+        if len(aligns) != bindings:
+            _invalid(self.label, "binding_alignments")
+        for alignment in aligns:
+            self.integer(alignment, "binding_alignments", 1, (1 << 64) - 1)
+            if alignment & (alignment - 1):
+                _invalid(self.label, "binding_alignments")
+        return tuple(aligns)
+
+    def local_memory(self, value, backend):
+        return self.integer(
+            value,
+            "local_memory_bytes",
+            maximum=(1 << 31) - 1 if backend == "cuda" else _UINT32_MAX,
+        )
+
+    def grid(self, grid):
+        if isinstance(grid, dict):
+            if grid.get("file") != "grid.bc":
+                _invalid(self.label, "grid.file")
+            return _DynamicGrid(
+                grid["file"],
+                self.text(grid, "entry", "grid."),
+                self.integer(grid.get("workload_count"), "grid.workload_count"),
+            )
+        return self.xyz(grid, "grid", 0)
+
 
 def _invalid(label, field):
     raise RuntimeError(f"{label}: invalid {field} in kernel manifest; recompile")
-
-
-def _decode(raw, backend, executable, export):
-    label = f"IREE {backend.upper()} export {executable}::{export}"
-
-    def text(obj, field, prefix=""):
-        value = obj.get(field)
-        if not isinstance(value, str) or not value or "\0" in value:
-            _invalid(label, prefix + field)
-        if field == "file" and (Path(value).name != value or value == ".."):
-            _invalid(label, prefix + field)
-        return value
-
-    def integer(value, field, minimum=0, maximum=_UINT32_MAX):
-        if type(value) is not int or not minimum <= value <= maximum:
-            _invalid(label, field)
-        return value
-
-    def array(value, field):
-        if not isinstance(value, list):
-            _invalid(label, field)
-        return value
-
-    def xyz(value, field, minimum):
-        if len(array(value, field)) != 3:
-            _invalid(label, field)
-        return tuple(integer(dim, field, minimum) for dim in value)
-
-    if not isinstance(raw, dict):
-        _invalid(label, "record")
-    stable = text(raw, "stable")
-    file = text(raw, "file")
-    entry = text(raw, "entry")
-    arguments = []
-    words = bindings = 0
-    for i, arg in enumerate(array(raw.get("arguments"), "arguments")):
-        field = f"arguments[{i}]"
-        if not isinstance(arg, dict):
-            _invalid(label, field)
-        if "scalar" in arg:
-            kind = text(arg, "scalar", field + ".")
-            if len(arg) != 1 or kind not in _SCALAR_WORDS:
-                _invalid(label, field + ".scalar")
-            arguments.append(_Scalar(kind))
-            words += _SCALAR_WORDS[kind]
-        else:
-            access = arg.get("access")
-            if access not in ("readonly", "writeonly", "readwrite"):
-                _invalid(label, field + ".access")
-            element = text(arg, "element", field + ".")
-            if element not in _FLOW_DTYPES:
-                _invalid(label, field + ".element")
-            shape = array(arg.get("shape"), field + ".shape")
-            for dim in shape:
-                if dim is not None:
-                    integer(dim, field + ".shape", maximum=_INT64_MAX)
-            arguments.append(_Tensor(access, tuple(shape), element))
-            bindings += 1
-    aligns = array(raw.get("binding_alignments"), "binding_alignments")
-    if len(aligns) != bindings:
-        _invalid(label, "binding_alignments")
-    for alignment in aligns:
-        integer(alignment, "binding_alignments", 1, (1 << 64) - 1)
-        if alignment & (alignment - 1):
-            _invalid(label, "binding_alignments")
-    count = integer(raw.get("constant_count"), "constant_count")
-    if words != count:
-        _invalid(label, "constant_count for scalar arguments")
-    block = xyz(raw.get("workgroup_size"), "workgroup_size", 1)
-    shared = integer(
-        raw.get("local_memory_bytes"),
-        "local_memory_bytes",
-        maximum=(1 << 31) - 1 if backend == "cuda" else _UINT32_MAX,
-    )
-    grid = raw.get("grid")
-    if isinstance(grid, dict):
-        if grid.get("file") != "grid.bc":
-            _invalid(label, "grid.file")
-        grid = _DynamicGrid(
-            grid["file"],
-            text(grid, "entry", "grid."),
-            integer(grid.get("workload_count"), "grid.workload_count"),
-        )
-    else:
-        grid = xyz(grid, "grid", 0)
-    return _Export(
-        backend,
-        executable,
-        export,
-        stable,
-        file,
-        entry,
-        tuple(arguments),
-        tuple(aligns),
-        count,
-        block,
-        shared,
-        grid,
-    )
 
 
 class _KernelManifest:
@@ -205,7 +230,9 @@ class _KernelManifest:
         except (KeyError, TypeError):
             _invalid(label, "record")
         if not isinstance(record, _Export):
-            exports[export] = record = _decode(record, self.backend, executable, export)
+            exports[export] = record = _Export.from_manifest(
+                record, self.backend, executable, export
+            )
         return record
 
     def image(self, record):

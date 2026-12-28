@@ -15,14 +15,15 @@
 #include "llvm/Support/raw_ostream.h"
 
 namespace kashi {
+/// Use Stream MLIR to determine kernel arguments and their layouts
 mlir::LogicalResult
-collectStream(mlir::ModuleOp module,
-              llvm::MutableArrayRef<KernelIdentity> identities);
-
-mlir::LogicalResult
-collectTargets(mlir::ModuleOp module, const std::filesystem::path &directory,
-               IreeBackend backend,
-               llvm::MutableArrayRef<KernelIdentity> identities);
+collectStreamLayout(mlir::ModuleOp module,
+                    llvm::MutableArrayRef<KernelIdentity> identities);
+/// Use the IREE HAL backend to determine kernel launch information such as grid
+/// dimension
+mlir::LogicalResult collectTargetLaunchInfo(
+    mlir::ModuleOp module, const std::filesystem::path &directory,
+    IreeBackend backend, llvm::MutableArrayRef<KernelIdentity> identities);
 } // namespace kashi
 
 namespace kashi::detail {
@@ -46,13 +47,19 @@ struct KernelLocation {
   std::string file;
   // Actual entry symbol, kept alive by the HAL binary or the MLIR context.
   llvm::StringRef entry;
+  // Number of buffer binding arguments
   size_t bindingCount;
+  // Number of words for constant args, IREE packs them into 32 bit words.
   uint32_t constantWordCount = 0;
 };
 
+/// Read the kernel signature from the function and populate the identity.
 mlir::LogicalResult readSignature(mlir::Operation *function,
                                   KernelIdentity &identity);
 
+/// Prepare the kernel grid information for each kernel identity. This is done
+/// after the HAL backend has been run and the kernel launch information is
+/// available.
 mlir::LogicalResult prepareGrids(
     mlir::ModuleOp module, const std::filesystem::path &directory,
     llvm::ArrayRef<mlir::iree_compiler::IREE::HAL::ExecutableExportOp> exports,

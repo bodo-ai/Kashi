@@ -3,6 +3,7 @@
 #include "kernel_manifest_detail.h"
 
 #include <algorithm>
+#include <optional>
 
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #ifdef KASHI_ENABLE_ROCM_CODEGEN
@@ -100,9 +101,53 @@ FailureOr<std::vector<KernelIdentity>> identifyKernels(ModuleOp module) {
 }
 
 namespace {
-LogicalResult checkGpuTarget(IREE::HAL::ExecutableExportOp op,
-                             IreeBackend backend, KernelIdentity &identity) {
+FailureOr<uint64_t> validateGpuParameter(LLVM::LLVMFuncOp kernel,
+                                         IreeBackend backend, unsigned index,
+                                         bool isBinding) {
   using Dialect = LLVM::LLVMDialect;
+  constexpr unsigned globalAddressSpace = 1;
+  auto signature = cast<FunctionOpInterface>(kernel.getOperation());
+  auto param = kernel.getFunctionType().getParamType(index);
+  uint64_t requiredAlignment = 0;
+  auto ptr = dyn_cast<LLVM::LLVMPointerType>(param);
+  bool validType = isBinding
+                       ? ptr && ptr.getAddressSpace() == globalAddressSpace
+                       : param.isSignlessInteger(32);
+  if (!validType) {
+    return kernel.emitError("invalid GPU parameter type at index ") << index;
+  }
+  for (auto attr : signature.getArgAttrs(index)) {
+    auto name = attr.getName().getValue();
+    if (name == Dialect::getAlignAttrName()) {
+      auto alignment = dyn_cast<IntegerAttr>(attr.getValue());
+      if (!ptr || !alignment || !alignment.getValue().isStrictlyPositive() ||
+          !alignment.getValue().isPowerOf2() ||
+          alignment.getValue().getActiveBits() > 64) {
+        return kernel.emitError("invalid GPU parameter alignment at index ")
+               << index;
+      }
+      requiredAlignment = alignment.getValue().getZExtValue();
+      continue;
+    }
+    bool allowed =
+        name == Dialect::getNoUndefAttrName() ||
+        (backend == IreeBackend::ROCM && name == Dialect::getInRegAttrName()) ||
+        (ptr && (name == Dialect::getNoAliasAttrName() ||
+                 name == Dialect::getNonNullAttrName() ||
+                 name == Dialect::getReadnoneAttrName() ||
+                 name == Dialect::getReadonlyAttrName() ||
+                 name == Dialect::getWriteOnlyAttrName() ||
+                 name == Dialect::getNoCaptureAttrName()));
+    if (!allowed || !isa<UnitAttr>(attr.getValue())) {
+      return kernel.emitError("unsupported GPU parameter attribute ") << name;
+    }
+  }
+  return requiredAlignment;
+}
+
+LogicalResult collectGpuKernelAbi(IREE::HAL::ExecutableExportOp op,
+                                  IreeBackend backend,
+                                  KernelIdentity &identity) {
   auto inner =
       op->getParentOfType<IREE::HAL::ExecutableVariantOp>().getInnerModule();
   auto kernel = inner ? inner.lookupSymbol<LLVM::LLVMFuncOp>(op.getSymName())
@@ -122,56 +167,30 @@ LogicalResult checkGpuTarget(IREE::HAL::ExecutableExportOp op,
   auto type = kernel.getFunctionType();
   size_t bindings = identity.alignments.size();
   if (!isa<LLVM::LLVMVoidType>(type.getReturnType()) || type.isVarArg() ||
-      type.getNumParams() != bindings + identity.constantWordCount) {
+      type.getNumParams() != bindings + identity.constantWordCount()) {
     return kernel.emitError("invalid GPU kernel signature for ")
            << identity.stableName;
   }
-  constexpr unsigned globalAddressSpace = 1;
-  auto signature = cast<FunctionOpInterface>(kernel.getOperation());
-  for (auto [index, param] : llvm::enumerate(type.getParams())) {
-    auto ptr = dyn_cast<LLVM::LLVMPointerType>(param);
-    bool validType = index < bindings
-                         ? ptr && ptr.getAddressSpace() == globalAddressSpace
-                         : param.isSignlessInteger(32);
-    if (!validType) {
-      return kernel.emitError("invalid GPU parameter type at index ") << index;
+  for (unsigned index = 0; index < type.getNumParams(); ++index) {
+    bool isBinding = index < bindings;
+    std::optional<uint64_t> alignment =
+        validateGpuParameter(kernel, backend, index, isBinding);
+    if (!alignment) {
+      return failure();
     }
-    for (auto attr : signature.getArgAttrs(index)) {
-      auto name = attr.getName().getValue();
-      if (name == Dialect::getAlignAttrName()) {
-        auto alignment = dyn_cast<IntegerAttr>(attr.getValue());
-        if (!ptr || !alignment || !alignment.getValue().isStrictlyPositive() ||
-            !alignment.getValue().isPowerOf2() ||
-            alignment.getValue().getActiveBits() > 64) {
-          return kernel.emitError("invalid GPU parameter alignment at index ")
-                 << index;
-        }
-        identity.alignments[index] = std::max(
-            identity.alignments[index], alignment.getValue().getZExtValue());
-        continue;
-      }
-      bool allowed = name == Dialect::getNoUndefAttrName() ||
-                     (backend == IreeBackend::ROCM &&
-                      name == Dialect::getInRegAttrName()) ||
-                     (ptr && (name == Dialect::getNoAliasAttrName() ||
-                              name == Dialect::getNonNullAttrName() ||
-                              name == Dialect::getReadnoneAttrName() ||
-                              name == Dialect::getReadonlyAttrName() ||
-                              name == Dialect::getWriteOnlyAttrName() ||
-                              name == Dialect::getNoCaptureAttrName()));
-      if (!allowed || !isa<UnitAttr>(attr.getValue())) {
-        return kernel.emitError("unsupported GPU parameter attribute ") << name;
-      }
+    if (isBinding) {
+      identity.alignments[index] =
+          std::max(identity.alignments[index], *alignment);
     }
   }
   return success();
 }
 } // namespace
 
-LogicalResult collectTargets(ModuleOp module,
-                             const std::filesystem::path &directory,
-                             IreeBackend backend,
-                             llvm::MutableArrayRef<KernelIdentity> identities) {
+LogicalResult
+collectTargetLaunchInfo(ModuleOp module, const std::filesystem::path &directory,
+                        IreeBackend backend,
+                        llvm::MutableArrayRef<KernelIdentity> identities) {
   using Export = IREE::HAL::ExecutableExportOp;
   llvm::StringMap<Export> targets;
   for (auto executable : module.getOps<IREE::HAL::ExecutableOp>()) {
@@ -213,7 +232,7 @@ LogicalResult collectTargets(ModuleOp module,
       identity.workgroupLocalMemoryBytes = bytes->getSExtValue();
     }
     if ((backend == IreeBackend::CUDA || backend == IreeBackend::ROCM) &&
-        failed(checkGpuTarget(op, backend, identity))) {
+        failed(collectGpuKernelAbi(op, backend, identity))) {
       return failure();
     }
     exports.push_back(op);
@@ -295,7 +314,7 @@ llvm::json::Value gridValue(const KernelIdentity &identity) {
 LogicalResult addRecord(ModuleOp module, llvm::json::Object &manifest,
                         const KernelIdentity &identity,
                         const detail::KernelLocation &location) {
-  if (identity.constantWordCount != location.constantWordCount ||
+  if (identity.constantWordCount() != location.constantWordCount ||
       identity.alignments.size() != location.bindingCount) {
     return module.emitError(
                "linked binding or constant count disagrees with Stream for ")
@@ -339,7 +358,7 @@ LogicalResult addRecord(ModuleOp module, llvm::json::Object &manifest,
       {"stable", identity.stableName},
       {"arguments", std::move(arguments)},
       {"binding_alignments", llvm::json::Array(identity.alignments)},
-      {"constant_count", identity.constantWordCount},
+      {"constant_count", identity.constantWordCount()},
       {"workgroup_size", llvm::json::Array(identity.workgroupSize)},
       {"local_memory_bytes", identity.workgroupLocalMemoryBytes},
       {"grid", gridValue(identity)}};

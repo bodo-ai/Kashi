@@ -16,6 +16,7 @@ TEST_MODELS_DIR = Path(__file__).resolve().parent / "models"
 
 @pytest.fixture
 def isolated_dynamo():
+    """Dynamo doesn't cleanup until interpreter exit by default. This was keeping references to nanobind modules around longer than necessary"""
     torch._dynamo.reset()
     yield
     torch._dynamo.reset()

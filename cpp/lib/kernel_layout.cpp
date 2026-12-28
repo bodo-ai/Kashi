@@ -14,6 +14,25 @@ namespace kashi {
 using namespace mlir;
 using namespace mlir::iree_compiler;
 
+size_t KernelIdentity::constantWordCount() const {
+  size_t words = 0;
+  for (const auto &argument : arguments) {
+    if (auto *scalar = std::get_if<ScalarKind>(&argument)) {
+      switch (*scalar) {
+      case ScalarKind::I32:
+      case ScalarKind::F32:
+        ++words;
+        break;
+      case ScalarKind::I64:
+      case ScalarKind::Index:
+        words += 2;
+        break;
+      }
+    }
+  }
+  return words;
+}
+
 namespace {
 std::optional<ScalarKind> scalarKind(Type type) {
   if (type.isSignlessInteger(32)) {
@@ -111,18 +130,7 @@ LogicalResult readLayout(func::FuncOp function, KernelIdentity &identity) {
 
   size_t bindings = 0, words = 0;
   for (const auto &argument : identity.arguments) {
-    if (auto *scalar = std::get_if<ScalarKind>(&argument)) {
-      switch (*scalar) {
-      case ScalarKind::I32:
-      case ScalarKind::F32:
-        ++words;
-        break;
-      case ScalarKind::I64:
-      case ScalarKind::Index:
-        words += 2;
-        break;
-      }
-    } else {
+    if (std::holds_alternative<TensorArgument>(argument)) {
       ++bindings;
     }
   }
@@ -147,14 +155,14 @@ LogicalResult readLayout(func::FuncOp function, KernelIdentity &identity) {
       }
       identity.alignments.push_back(alignment);
     } else if (argument.getType().isSignlessInteger(32) && !attr) {
-      ++identity.constantWordCount;
+      ++words;
     } else {
       return function.emitError("unsupported Stream argument ")
              << argument.getArgNumber();
     }
   }
   if (bindings != identity.alignments.size() ||
-      words != identity.constantWordCount) {
+      words != identity.constantWordCount()) {
     return function.emitError(
                "Stream layout does not match Flow signature for ")
            << identity.executable << "::" << identity.exportName;
@@ -195,8 +203,9 @@ LogicalResult detail::readSignature(Operation *function,
   return success();
 }
 
-LogicalResult collectStream(ModuleOp module,
-                            llvm::MutableArrayRef<KernelIdentity> identities) {
+LogicalResult
+collectStreamLayout(ModuleOp module,
+                    llvm::MutableArrayRef<KernelIdentity> identities) {
   llvm::DenseMap<StringRef, func::FuncOp> functions;
   for (const auto &identity : identities) {
     functions.try_emplace(identity.stableName);

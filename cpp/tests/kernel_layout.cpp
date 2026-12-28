@@ -61,7 +61,7 @@ struct LayoutFixture {
       diagnostic.print(stream);
       return success();
     });
-    CHECK(failed(kashi::collectStream(*module, identity)));
+    CHECK(failed(kashi::collectStreamLayout(*module, identity)));
     CHECK_THAT(errors, ContainsSubstring(expected));
   }
 };
@@ -180,9 +180,9 @@ TEST_CASE_METHOD(LayoutFixture,
       }
     }
   )mlir");
-  REQUIRE(succeeded(kashi::collectStream(*module, kernel)));
+  REQUIRE(succeeded(kashi::collectStreamLayout(*module, kernel)));
   CHECK(kernel.alignments == std::vector<uint64_t>{16, 8});
-  CHECK(kernel.constantWordCount == 3);
+  CHECK(kernel.constantWordCount() == 3);
 }
 
 TEST_CASE_METHOD(LayoutFixture,
@@ -205,11 +205,11 @@ TEST_CASE_METHOD(LayoutFixture,
       }
     }
   )mlir");
-  REQUIRE(succeeded(kashi::collectStream(*module, kernels)));
+  REQUIRE(succeeded(kashi::collectStreamLayout(*module, kernels)));
   CHECK(kernels[0].alignments == std::vector<uint64_t>{1});
-  CHECK(kernels[0].constantWordCount == 0);
+  CHECK(kernels[0].constantWordCount() == 0);
   CHECK(kernels[1].alignments.empty());
-  CHECK(kernels[1].constantWordCount == 3);
+  CHECK(kernels[1].constantWordCount() == 3);
 }
 
 TEST_CASE_METHOD(LayoutFixture, "Stream preserves positive alignment limits",
@@ -230,7 +230,7 @@ TEST_CASE_METHOD(LayoutFixture, "Stream preserves positive alignment limits",
       }
     }
   )mlir");
-  REQUIRE(succeeded(kashi::collectStream(*module, kernel)));
+  REQUIRE(succeeded(kashi::collectStreamLayout(*module, kernel)));
   CHECK(kernel.alignments == std::vector<uint64_t>{1, UINT64_C(1) << 62});
 }
 

@@ -627,8 +627,7 @@ TEST_CASE("CPU manifest resolves both exports from a shared library") {
         "fixture_dispatch_second",
         {TensorArgument{ElementKind::F32, TensorAccess::ReadOnly, {-1, 8}},
          ScalarKind::Index},
-        {16},
-        2},
+        {16}},
        {"original", "first", "fixture_dispatch_first"}})));
   auto json = llvm::json::parse(artifacts.read("kernel_manifest.json"));
   REQUIRE(static_cast<bool>(json));
@@ -675,10 +674,11 @@ TEST_CASE("CPU manifest rejects inconsistent linked dispatch records") {
       "fixture_dispatch_second",
       {ScalarKind::I64,
        TensorArgument{ElementKind::F32, TensorAccess::WriteOnly, {8}}},
-      {16},
-      2};
+      {16}};
   SECTION("binding count") { record.alignments.clear(); }
-  SECTION("constant word count") { record.constantWordCount = 3; }
+  SECTION("constant word count") {
+    record.arguments.emplace_back(ScalarKind::I32);
+  }
   SECTION("bad stream alignment") { record.alignments[0] = 12; }
   SECTION("unmatched symbol") { record.stableName = "missing"; }
   REQUIRE(mlir::failed(

@@ -76,7 +76,7 @@ struct Grids {
 
   LogicalResult
   compile(kashi::IreeBackend backend = kashi::IreeBackend::LLVMCPU) {
-    return kashi::collectTargets(*module, dir, backend, records);
+    return kashi::collectTargetLaunchInfo(*module, dir, backend, records);
   }
 };
 
@@ -108,7 +108,7 @@ TEST_CASE("GPU exports validate the lowered LLVM definition before linking") {
   op.setWorkgroupSizeAttr(builder.getIndexArrayAttr({64, 1, 1}));
   auto &identity = grids.records.front();
   identity.alignments = {8, 32};
-  identity.constantWordCount = 1;
+  identity.arguments.emplace_back(kashi::ScalarKind::I32);
   auto backend = kashi::IreeBackend::CUDA;
   auto global = LLVM::LLVMPointerType::get(&context, 1);
   SmallVector<Type> params{global, global, builder.getI32Type()};
@@ -130,7 +130,9 @@ TEST_CASE("GPU exports validate the lowered LLVM definition before linking") {
   SECTION("declaration only") { declaration = true; }
   SECTION("variadic") { variadic = true; }
   SECTION("nonvoid") { result = builder.getI32Type(); }
-  SECTION("wrong count") { identity.constantWordCount = 2; }
+  SECTION("wrong count") {
+    identity.arguments.emplace_back(kashi::ScalarKind::I32);
+  }
   SECTION("wrong address space") {
     params[0] = LLVM::LLVMPointerType::get(&context, 3);
   }

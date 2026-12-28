@@ -62,8 +62,8 @@ struct KernelIdentity {
   // Arguments and their alignments, in order of appearance in the Flow export
   std::vector<KernelArgument> arguments;
   std::vector<uint64_t> alignments;
-  // How many words of constant data are required by the kernel
-  uint32_t constantWordCount = 0;
+  /// How many words of constant data are required by the kernel
+  size_t constantWordCount() const;
   std::array<int64_t, 3> workgroupSize{1, 1, 1};
   int64_t workgroupLocalMemoryBytes = 0;
   std::variant<std::array<int64_t, 3>, DynamicGrid> grid;

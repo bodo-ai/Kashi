@@ -118,7 +118,7 @@ def _unsupported(export, what):
 
 
 def _cpu_image(path, symbol, binding_count, constant_count, export):
-    """Resolve an export through the library query, checking the public ABI."""
+    """Resolve an export, checking the public ABI."""
     # Dispatch pointers and export attributes below point into the loaded
     # image, so the CDLL is returned with them. ctypes never dlcloses, so the
     # code stays mapped even after the artifact directory is deleted.

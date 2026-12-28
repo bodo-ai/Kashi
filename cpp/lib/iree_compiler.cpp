@@ -602,9 +602,10 @@ void lowerWithCheckpoints(Invocation &invocation, const fs::path &dir,
       capturePhase(*module, dir / "phases" / ("module." + name.str() + ".mlir"),
                    diagnostics);
       if (native) {
-        auto result = phase == Phase::Stream
-                          ? collectStream(*module, identities)
-                          : collectTargets(*module, dir, backend, identities);
+        auto result =
+            phase == Phase::Stream
+                ? collectStreamLayout(*module, identities)
+                : collectTargetLaunchInfo(*module, dir, backend, identities);
         if (failed(result)) {
           diagnostics.fail("extract dispatch metadata at " + name);
         }
