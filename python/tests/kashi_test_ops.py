@@ -69,7 +69,6 @@ class OpsModel(nn.Module):
 
 def capture(model, *inputs):
     """Compile ``model`` once with a recording backend; return ``(gm, example_inputs)``."""
-    torch._dynamo.reset()
     record = []
 
     def backend(gm, example_inputs):

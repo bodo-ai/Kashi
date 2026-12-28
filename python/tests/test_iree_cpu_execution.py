@@ -23,6 +23,7 @@ def _fake_write(out, value):
 
 
 @pytest.mark.parametrize("mode", [None, "native"], ids=["default", "native"])
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_cpu_dynamic_graph_executes_compiled_segments(tmp_path, monkeypatch, mode):
     """Dynamic CPU tensors must execute IREE code rather than the FX driver alone."""
     from kashi.iree_backend import compile_iree_fx
@@ -31,7 +32,6 @@ def test_cpu_dynamic_graph_executes_compiled_segments(tmp_path, monkeypatch, mod
         monkeypatch.delenv("KASHI_IREE_EXECUTION", raising=False)
     else:
         monkeypatch.setenv("KASHI_IREE_EXECUTION", mode)
-    torch._dynamo.reset()
     compilations = []
 
     def backend(gm, example_inputs):
@@ -50,11 +50,10 @@ def test_cpu_dynamic_graph_executes_compiled_segments(tmp_path, monkeypatch, mod
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_cpu_matmul_matches_torch(tmp_path, dtype):
     """A tiled CPU dispatch must compute all of a matrix product."""
     from kashi.iree_backend import compile_iree_fx
-
-    torch._dynamo.reset()
 
     def backend(gm, example_inputs):
         return compile_iree_fx(gm, output_dir=tmp_path).graph.forward
@@ -68,11 +67,10 @@ def test_cpu_matmul_matches_torch(tmp_path, dtype):
     torch.testing.assert_close(actual, model(a, b))
 
 
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_cpu_custom_op_boundary_preserves_mutation(tmp_path):
     """A custom CPU mutation observes the preceding compiled segment's output."""
     from kashi.iree_backend import compile_iree_fx
-
-    torch._dynamo.reset()
 
     def backend(gm, example_inputs):
         return compile_iree_fx(gm, output_dir=tmp_path).graph.forward
@@ -89,6 +87,7 @@ def test_cpu_custom_op_boundary_preserves_mutation(tmp_path):
     torch.testing.assert_close(actual, -torch.relu(x))
 
 
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_cpu_dense_internal_views_fuse_across_shape_changes(tmp_path):
     """Keep contiguous shape-only changes with arithmetic in one computation.
 
@@ -129,6 +128,7 @@ def test_cpu_dense_internal_views_fuse_across_shape_changes(tmp_path):
 
 
 @pytest.mark.parametrize("returns_view", [False, True], ids=["internal", "escaping"])
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_cpu_view_keeps_alias_across_driver_write(tmp_path, returns_view):
     """A view must observe a later write through another handle to its storage.
 
@@ -159,6 +159,7 @@ def test_cpu_view_keeps_alias_across_driver_write(tmp_path, returns_view):
     torch.testing.assert_close(actual, expected)
 
 
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_cpu_strided_select_stays_in_driver(tmp_path):
     """Selecting a matrix column leaves gaps; it is not a contiguous row.
 
@@ -188,6 +189,7 @@ def test_cpu_strided_select_stays_in_driver(tmp_path):
 
 
 @pytest.mark.parametrize("strided", [False, True], ids=["dense", "strided"])
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_cpu_dtype_changes_preserve_rounding(tmp_path, strided):
     """Preserve the intentional loss of precision in a float32 -> bfloat16 cast.
 
@@ -197,8 +199,6 @@ def test_cpu_dtype_changes_preserve_rounding(tmp_path, strided):
     other column also checks the driver path for noncontiguous source data.
     """
     from kashi.iree_backend import compile_iree_fx
-
-    torch._dynamo.reset()
 
     def backend(gm, example_inputs):
         return compile_iree_fx(gm, output_dir=tmp_path).graph.forward
@@ -213,6 +213,7 @@ def test_cpu_dtype_changes_preserve_rounding(tmp_path, strided):
     torch.testing.assert_close(compiled(x), model(x), rtol=0, atol=0)
 
 
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_cpu_accepts_noncontiguous_input(tmp_path):
     """Packing transposed CPU input must preserve its logical values and shape.
 
@@ -220,8 +221,6 @@ def test_cpu_accepts_noncontiguous_input(tmp_path):
     must repack that layout, not reinterpret the original storage as row-major.
     """
     from kashi.iree_backend import compile_iree_fx
-
-    torch._dynamo.reset()
 
     def backend(gm, example_inputs):
         return compile_iree_fx(gm, output_dir=tmp_path).graph.forward
@@ -234,6 +233,7 @@ def test_cpu_accepts_noncontiguous_input(tmp_path):
     torch.testing.assert_close(actual, model(x))
 
 
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_cpu_runs_aligned_slice(tmp_path):
     """A mid-allocation view can run when its logical start is byte-aligned.
 
@@ -241,8 +241,6 @@ def test_cpu_runs_aligned_slice(tmp_path):
     the offset here is 16 float32 elements, not 16 bytes.
     """
     from kashi.iree_backend import compile_iree_fx
-
-    torch._dynamo.reset()
 
     def backend(gm, example_inputs):
         return compile_iree_fx(gm, output_dir=tmp_path).graph.forward
@@ -257,11 +255,10 @@ def test_cpu_runs_aligned_slice(tmp_path):
     torch.testing.assert_close(actual, model(x))
 
 
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_cpu_output_survives_compilation_teardown(tmp_path):
     """Results remain usable after the compiled callable is released."""
     from kashi.iree_backend import compile_iree_fx
-
-    torch._dynamo.reset()
 
     def backend(gm, example_inputs):
         return compile_iree_fx(gm, output_dir=tmp_path).graph.forward
@@ -313,6 +310,7 @@ def test_cpu_segment_consumes_a_strided_slice(tmp_path):
     torch.testing.assert_close(compiled.graph(x), (model(x),))
 
 
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_cpu_fused_residual_rms_norm_is_one_dispatch(tmp_path):
     """A RMS norm and a rounded residual sum are merged into the same dispatch region."""
     from kashi.iree_backend import compile_iree_fx
