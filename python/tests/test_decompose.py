@@ -9,7 +9,12 @@ import pytest
 import torch
 import vllm._custom_ops  # registers torch.ops._C
 import vllm.model_executor.layers.rotary_embedding.mrope  # noqa: F401
-from gpu_test_utils import cuda_codegen_only, cuda_gpu_required
+from gpu_test_utils import (
+    cuda_codegen_only,
+    cuda_gpu_required,
+    skip_cuda_on_rocm,
+    skip_iree_gpu_on_macos,
+)
 from kashi.decompose import DECOMPOSED_FROM_KEY, decompose_custom_ops
 from kashi.importer import _normalize, import_fx
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -466,7 +471,16 @@ def test_import_without_flag_keeps_custom_ops():
     "target",
     [
         pytest.param(None, id="cpu"),
-        pytest.param("sm_80", id="cuda", marks=pytest.mark.cuda_codegen_only),
+        pytest.param(
+            "sm_80",
+            id="cuda",
+            marks=[
+                pytest.mark.cuda,
+                pytest.mark.cuda_codegen_only,
+                skip_cuda_on_rocm,
+                skip_iree_gpu_on_macos,
+            ],
+        ),
         pytest.param(
             "gfx942",
             id="rocm",
