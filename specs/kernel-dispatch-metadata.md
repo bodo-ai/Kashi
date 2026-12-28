@@ -32,7 +32,7 @@ Keep [FX reassembly](../python/src/kashi/iree_reassembly.py) responsible for **c
 3. **ExecutableTargets.** Resolve the matching HAL export and read its workgroup size, local memory and count region. Extract the count calculation once as described below. Give the selected backend access to its lowered function for target-only checks. Missing GPU block dimensions are an error; only CPU may default an omitted size to `[1, 1, 1]`. Absent local memory means zero bytes.
 4. **Linked HAL.** Let the selected backend decode its binaries and report linked entries keyed by stable identity. Join them to the collected records, check counts and alignments, then write the manifest once. Reject missing or ambiguous matches. Never join by traversal order, file order, identical signatures or an assumption that the stable name equals the final entry.
 
-Keep `capturePhase` dumps available for diagnostics, but independent of extraction. A driver-only graph still needs no manifest. VMVX does not enter the direct-launch path.
+Keep `capturePhase` dumps available for diagnostics, but independent of extraction. A driver-only graph still needs no manifest. Compilation stops at HAL.
 
 ## Export contract
 

@@ -24,7 +24,7 @@ def cpu_relu_artifacts(tmp_path_factory):
     manifest = json.loads((directory / "kernel_manifest.json").read_text())
     ((executable, exports),) = manifest.items()
     ((export, record),) = exports.items()
-    assert (directory / "module.vmfb").stat().st_size
+    assert not (directory / "module.vmfb").exists()
     assert isinstance(record["grid"], list)
     assert not list(directory.glob("grid.*"))
     launch_dir = tmp_path_factory.mktemp("cpu-relu-launch")

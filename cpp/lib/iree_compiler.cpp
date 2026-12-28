@@ -554,9 +554,18 @@ void lowerWithCheckpoints(Invocation &invocation, const fs::path &dir,
           identities = captureFlow(invocation, dir, diagnostics);
         }
         if (phaseSnapshot) {
-          capturePhase(invocation,
+          auto module = invocation.takeModule();
+          capturePhase(*module,
                        dir / "phases" / ("module." + name.str() + ".mlir"),
                        diagnostics);
+          auto result =
+              phase == Phase::Stream
+                  ? collectStreamLayout(*module, identities)
+                  : collectTargetLaunchInfo(*module, dir, backend, identities);
+          if (failed(result)) {
+            diagnostics.fail("extract dispatch metadata at " + name);
+          }
+          invocation.putModule(std::move(module), "verify phase checkpoint");
         }
         if (manifest) {
           emitNativeManifest(invocation, dir, backend, identities, diagnostics);

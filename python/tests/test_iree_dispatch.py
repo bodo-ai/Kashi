@@ -196,7 +196,7 @@ def _compile_mixed(tmp_path, **target):
     shapes = ({0: torch.export.Dim("x_size")}, {0: torch.export.Dim("y_size")}, None)
     graph = torch.export.export(Model(), args, dynamic_shapes=shapes).graph_module
     compiled = compile_iree_fx(graph, output_dir=tmp_path, **target)
-    assert compiled.vmfb_path.stat().st_size
+    assert not (compiled.artifact_dir / "module.vmfb").exists()
     return compiled
 
 

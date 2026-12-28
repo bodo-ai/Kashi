@@ -33,7 +33,6 @@ def test_cpu_dynamic_graph_executes_compiled_segments(tmp_path, monkeypatch, mod
         monkeypatch.delenv("KASHI_IREE_EXECUTION", raising=False)
     else:
         monkeypatch.setenv("KASHI_IREE_EXECUTION", mode)
-    torch._dynamo.reset()
     launch = iree_cpu._launch_cpu
     executions = 0
 

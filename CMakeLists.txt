@@ -47,6 +47,11 @@ else()
     iree::compiler::API::StaticImpl
     iree::compiler::Dialect::Flow::IR
     iree::compiler::Dialect::HAL::IR
+    iree::compiler::Dialect::Stream::IR
+    MLIRAffineToStandard MLIRArithTransforms MLIRArithToLLVM MLIRFuncToLLVM
+    MLIRReconcileUnrealizedCasts MLIRLLVMToLLVMIRTranslation MLIRTargetLLVMIRExport
+    MLIRBuiltinToLLVMIRTranslation
+    LLVMBitReader LLVMBitWriter LLVMOrcJIT LLVMJITLink
     iree::hal::utils::executable_header
     iree::schemas::cuda_executable_def_c_fbs
     iree::schemas::executable_debug_info_c_fbs
