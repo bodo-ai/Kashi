@@ -213,17 +213,20 @@ bool isDenseView(Operation &op) {
          isa<Torch::ValueTensorType>(op.getResult(0).getType());
 }
 
-/// The two SiLU input slices are strided across rows. Outlining them with
-/// their readers lets IREE index the packed input instead of rebinding two
-/// dense copies. The location limits profitability scope, not alias safety.
+/// A unit-step slice can index dense input directly even if its result is
+/// strided. Keep that stride internal instead of binding a dense copy.
 bool isInternalViewCandidate(Operation &op) {
   if (isDenseView(op)) {
     return true;
   }
-  auto origin = dyn_cast<NameLoc>(op.getLoc());
-  return isa<Torch::AtenSliceTensorOp>(op) && origin &&
-         origin.getName().getValue().starts_with(
-             "kashi.decomposed:_C.silu_and_mul#");
+  auto slice = dyn_cast<Torch::AtenSliceTensorOp>(op);
+  if (!slice || !op.hasAttrOfType<UnitAttr>("kashi.dense_slice_input") ||
+      !isa<Torch::ValueTensorType>(slice.getSelf().getType()) ||
+      !isa<Torch::ValueTensorType>(slice.getResult().getType())) {
+    return false;
+  }
+  auto step = slice.getStep().getDefiningOp<Torch::ConstantIntOp>();
+  return step && step.getValue() == 1;
 }
 
 /// Require every view parameter after the tensor input to be a known constant.

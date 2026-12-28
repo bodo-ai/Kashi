@@ -492,15 +492,20 @@ def test_import_without_flag_keeps_custom_ops():
         ),
     ],
 )
-def test_packed_silu_and_mul_uses_one_dispatch(tmp_path, target):
+@pytest.mark.parametrize("decompose", [True, False], ids=["custom-op", "aten"])
+def test_packed_silu_and_mul_uses_one_dispatch(tmp_path, target, decompose):
     from kashi.iree_backend import compile_iree_fx
     from kashi.iree_reassembly import IreeKernel
 
+    half = 17408  # Qwen's gate/up projection width per half.
+    width = 2 * half
+
     class Epilogue(torch.nn.Module):
         def forward(self, packed):
-            return _silu_and_mul(packed)
+            if decompose:
+                return _silu_and_mul(packed)
+            return torch.nn.functional.silu(packed[..., :half]) * packed[..., half:]
 
-    width = 2 * 17408  # Qwen's packed gate/up projection.
     example = torch.empty(2, width, dtype=torch.bfloat16)
     graph = torch.export.export(
         Epilogue(), (example,), dynamic_shapes=({0: torch.export.Dim("tokens")},)
@@ -510,7 +515,7 @@ def test_packed_silu_and_mul_uses_one_dispatch(tmp_path, target):
         output_dir=tmp_path,
         cuda_target=target if target == "sm_80" else None,
         rocm_target=target if target == "gfx942" else None,
-        decompose_custom_ops=True,
+        decompose_custom_ops=decompose,
     )
     # Strided half-row views would be materialized before dense dispatch binding.
     driver = (compiled.artifact_dir / "driver.mlir").read_text()
@@ -519,6 +524,12 @@ def test_packed_silu_and_mul_uses_one_dispatch(tmp_path, target):
         n for n in compiled.graph.graph.nodes if isinstance(n.target, IreeKernel)
     ]
     assert len(launches) == 1
+    assert not any(
+        n.target == torch.ops.aten.contiguous.default
+        and isinstance(n.args[0], torch.fx.Node)
+        and n.args[0].op != "placeholder"
+        for n in compiled.graph.graph.nodes
+    )
     if target is None:
         for tokens in (1, 2, 5):
             packed = (

@@ -159,7 +159,8 @@ class _LayoutNodeImporter(GraphNodeImporter):
     so needs an explicit layout marker so it can prove compliance.
     See [partitioning](../../../specs/partitioning.md), sections "Tensor layout
     and storage semantics" and "Internal dense views".
-    Mark only supported operations whose input AND output are contiguous.
+    Mark supported shape views with dense input and output, and slices with
+    dense input even when the sliced result is strided.
     """
 
     _VIEWS = frozenset(
@@ -209,7 +210,7 @@ class _LayoutNodeImporter(GraphNodeImporter):
         )
 
     def bind_node_value(self, node, value, result_index=0):
-        """Bind FX ``node`` to MLIR ``value``, then attach any dense-view proof.
+        """Bind FX ``node`` to MLIR ``value``, then attach any view layout proof.
 
         ``node`` supplies the input/result tensor metadata, while ``value`` is
         its already-imported MLIR result. ``result_index`` is forwarded to the
@@ -218,16 +219,24 @@ class _LayoutNodeImporter(GraphNodeImporter):
         the conservative partitioning behavior.
         """
         super().bind_node_value(node, value, result_index)
-        if node.op != "call_function" or node.target not in self._VIEWS:
+        if node.op != "call_function":
+            return
+        is_slice = node.target == torch.ops.aten.slice.Tensor
+        if not is_slice and node.target not in self._VIEWS:
             return
         source = node.args[0] if node.args else node.kwargs["self"]
+        tensors = (source.meta.get("val"),)
+        if not is_slice:
+            tensors += (node.meta.get("val"),)
         if all(
             isinstance(tensor, torch.Tensor)
             and tensor.layout == torch.strided
             and tensor.is_contiguous()
-            for tensor in (source.meta.get("val"), node.meta.get("val"))
+            for tensor in tensors
         ):
-            value.owner.attributes["kashi.dense_view"] = ir.UnitAttr.get(
+            # A local slice can index dense storage without exporting a dense result.
+            attribute = "kashi.dense_slice_input" if is_slice else "kashi.dense_view"
+            value.owner.attributes[attribute] = ir.UnitAttr.get(
                 context=value.type.context
             )
 

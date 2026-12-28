@@ -11,6 +11,7 @@
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchDialect.h"
+#include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -429,7 +430,7 @@ module {
 }
 
 TEST_CASE_METHOD(PartitionFixture,
-                 "Packed SiLU slice escapes with its storage intact",
+                 "An escaping dense-input slice stays in the driver",
                  "[partition]") {
   auto source = parse(R"mlir(
 module {
@@ -438,7 +439,7 @@ module {
     %zero = torch.constant.int 0
     %four = torch.constant.int 4
     %one = torch.constant.int 1
-    %gate = torch.aten.slice.Tensor %packed, %axis, %zero, %four, %one : !torch.vtensor<[2,8],f32>, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[2,4],f32> loc("kashi.decomposed:_C.silu_and_mul#0")
+    %gate = torch.aten.slice.Tensor %packed, %axis, %zero, %four, %one {kashi.dense_slice_input} : !torch.vtensor<[2,8],f32>, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[2,4],f32>
     %silu = torch.aten.silu %gate : !torch.vtensor<[2,4],f32> -> !torch.vtensor<[2,4],f32>
     return %silu, %gate : !torch.vtensor<[2,4],f32>, !torch.vtensor<[2,4],f32>
   }
@@ -448,6 +449,33 @@ module {
   REQUIRE(succeeded(verify(*result.driver)));
   CHECK_THAT(print(*result.driver),
              ContainsSubstring("torch.aten.slice.Tensor"));
+}
+
+TEST_CASE_METHOD(PartitionFixture,
+                 "Slices require a dense input proof and a unit step",
+                 "[partition]") {
+  auto source = parse(R"mlir(
+module {
+  func.func @main(%x: !torch.vtensor<[2,8],f32>) -> (!torch.vtensor<[2,4],f32>, !torch.vtensor<[2,4],f32>) {
+    %axis = torch.constant.int -1
+    %zero = torch.constant.int 0
+    %four = torch.constant.int 4
+    %eight = torch.constant.int 8
+    %one = torch.constant.int 1
+    %two = torch.constant.int 2
+    %unknown_layout = torch.aten.slice.Tensor %x, %axis, %zero, %four, %one : !torch.vtensor<[2,8],f32>, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[2,4],f32>
+    %a = torch.aten.silu %unknown_layout : !torch.vtensor<[2,4],f32> -> !torch.vtensor<[2,4],f32>
+    %strided = torch.aten.slice.Tensor %x, %axis, %zero, %eight, %two {kashi.dense_slice_input} : !torch.vtensor<[2,8],f32>, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[2,4],f32>
+    %b = torch.aten.silu %strided : !torch.vtensor<[2,4],f32> -> !torch.vtensor<[2,4],f32>
+    return %a, %b : !torch.vtensor<[2,4],f32>, !torch.vtensor<[2,4],f32>
+  }
+}
+)mlir");
+  auto result = partition(*source);
+  auto main = result.driver->lookupSymbol<func::FuncOp>("main");
+  REQUIRE(main);
+  CHECK(llvm::range_size(
+            main.front().getOps<torch::Torch::AtenSliceTensorOp>()) == 2);
 }
 
 TEST_CASE_METHOD(PartitionFixture,
