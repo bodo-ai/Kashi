@@ -55,7 +55,7 @@ Opaque custom calls represented by `torch.operator` also remain in the driver, i
 
 For ATen operations (`torch.aten.*`), the partitioner uses one of two checks to decide whether an operation should stay in the driver:
 
-- When called through Kashi’s Python bindings, the partitioner uses `schemaBoundary`[cpp/bindings/module.cpp] to look up the operation’s PyTorch schema. The schema describes the types of its arguments and results and whether they may share storage or be modified. Any alias annotation on an argument or result makes the operation a tentative boundary. The partitioner caches the lookup result by operation name. If it can’t find the schema, compilation fails even for an explicit boundary.
+- When called through Kashi’s Python bindings, the partitioner uses [`schemaBoundary`](cpp/bindings/module.cpp) to look up the operation’s PyTorch schema. The schema describes the types of its arguments and results and whether they may share storage or be modified. Any alias annotation on an argument or result makes the operation a tentative boundary. The partitioner caches the lookup result by operation name. If it can’t find the schema, compilation fails even for an explicit boundary.
 - When a C++ caller supplies no schema callback, the partitioner uses Torch-MLIR’s `HasValueSemantics` trait instead. If the operation lacks the trait, the partitioner marks it as a tentative boundary. If the operation isn’t registered in Torch-MLIR, compilation fails.
 
 For other Torch operations, the partitioner skips this check for operations already marked as boundaries, constants, value-tensor literals, and list construction or unpacking. All remaining operations must be registered in Torch-MLIR. The partitioner keeps them in the driver unless they have the `HasValueSemantics` trait.
@@ -108,7 +108,7 @@ Passing the default contiguity check is necessary but not sufficient. [`isDenseV
 
 The backward reader analysis accepts operations with `HasValueSemantics` and views whose boundaries it has already removed. At a retained boundary it clears its reader set. The function return is not an accepted reader. Therefore a returned view, a view consumed by a custom operation or mutation, or even one consumer beyond another retained boundary prevents the exception. Unused views are not admitted by this exception either.
 
-For example, `neg(x).view(...).relu()` can keep its view inside a segment because only the fresh `relu` result escapes. In contrast, `view(base); mutate(base); read(view)` must retain the shared storage and ordering: making the view an independently materialized result in an earlier segment could hide the mutation. This exception applies only to `view`, `reshape`, `select`, and `unsqueeze`.
+For example, `neg(x).view(...).relu()` can keep its view inside a segment because only the fresh `relu` result escapes. In contrast, `view(base); mutate(base); read(view)` must retain the shared storage and ordering: making the view an independently materialized result in an earlier segment could hide the mutation.
 
 ## Segment inputs, outputs, and constants
 
@@ -124,9 +124,9 @@ Device literals must agree within the native source module; conflicting literals
 
 ## Rejection versus partitioning
 
-A boundary means “keep this supported operation in the PyTorch driver.” It is not a catch-all recovery mechanism.
+The following table gives examples where compilation currently fails at different stages in the pipeline rather than adding a new partition boundary/segment:
 
-| Stage | Examples that reject compilation rather than add another segment |
+| Stage | Example |
 |---|---|
 | Native input structure | Extra top-level operations/functions, missing or multi-block `@main`, no `func.return`, nested regions, or non-Torch source operations. |
 | Native classification | Missing ATen schema when a callback is supplied; unregistered ATen operations without a callback; other unrecognized/unregistered operations outside the recognized cases; constants with operands; conflicting device literals. |
