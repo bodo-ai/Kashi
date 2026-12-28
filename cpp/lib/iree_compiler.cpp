@@ -534,21 +534,21 @@ void lowerWithCheckpoints(Invocation &invocation, const fs::path &dir,
   std::vector<KernelIdentity> identities;
   mlir::iree_compiler::enumerateIREEVMPipelinePhases(
       [&](Phase phase, llvm::StringRef name, llvm::StringRef) {
+        if (phase == Phase::GlobalOptimization) {
+          invocation.lowerTo(name);
+          invocation.runOptimizations(name, postPartitionOptimizations, counts);
+          return;
+        }
         const auto pipeline = checkpointPasses(phase, backend, testPipeline);
-        const bool optimize = phase == Phase::GlobalOptimization;
         const bool flowSnapshot = phase == Phase::Flow;
         const bool phaseSnapshot =
             phase == Phase::Stream || phase == Phase::ExecutableTargets;
         const bool manifest = phase == Phase::HAL;
-        if (!pipeline && !optimize && !flowSnapshot && !phaseSnapshot &&
-            !manifest) {
+        if (!pipeline && !flowSnapshot && !phaseSnapshot && !manifest) {
           return;
         }
         if (phase != Phase::Start) {
           invocation.lowerTo(name);
-        }
-        if (optimize) {
-          invocation.runOptimizations(name, postPartitionOptimizations, counts);
         }
         if (pipeline) {
           invocation.runPasses(name, *pipeline);
