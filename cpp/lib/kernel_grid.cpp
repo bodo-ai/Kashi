@@ -121,6 +121,10 @@ void exposeGridABI(func::FuncOp fn) {
   fn.setType(b.getFunctionType({ptr, ptr}, {}));
 }
 
+/// Grids can be static or dynamic. If the grid is static, we can remove the
+/// grid function and replace it with the static counts. If the grid is dynamic,
+/// we leave the function in place and expose the ABI so that it can be called
+/// from the host.
 LogicalResult classifyGrid(SymbolTable &symbols, KernelIdentity &identity) {
   auto &grid = std::get<DynamicGrid>(identity.grid);
   auto fn = symbols.lookup<func::FuncOp>(grid.entry);
@@ -143,7 +147,7 @@ LogicalResult classifyGrid(SymbolTable &symbols, KernelIdentity &identity) {
   return success();
 }
 
-LogicalResult emitBitcode(ModuleOp host, const fs::path &directory) {
+LogicalResult emitGridBitcode(ModuleOp host, const fs::path &directory) {
   auto *context = host.getContext();
   registerBuiltinDialectTranslation(*context);
   registerLLVMDialectTranslation(*context);
@@ -165,7 +169,7 @@ LogicalResult emitBitcode(ModuleOp host, const fs::path &directory) {
 
 } // namespace
 
-LogicalResult compileGrids(ModuleOp module, const fs::path &directory,
+LogicalResult prepareGrids(ModuleOp module, const fs::path &directory,
                            llvm::ArrayRef<HAL::ExecutableExportOp> exports,
                            llvm::MutableArrayRef<KernelIdentity> identities) {
   auto *context = module.getContext();
@@ -189,7 +193,8 @@ LogicalResult compileGrids(ModuleOp module, const fs::path &directory,
       return failure();
     }
   }
-  return host->getBody()->empty() ? success() : emitBitcode(*host, directory);
+  return host->getBody()->empty() ? success()
+                                  : emitGridBitcode(*host, directory);
 }
 
 } // namespace kashi::detail

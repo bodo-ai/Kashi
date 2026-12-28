@@ -575,32 +575,29 @@ void lowerWithCheckpoints(Invocation &invocation, const fs::path &dir,
   // The Flow identities and the HAL manifest are one contract: their backend
   // selection must agree or the manifest cannot resolve the original exports.
   const bool native = backend != IreeBackend::VMVX;
-  mlir::iree_compiler::enumerateIREEVMPipelinePhases([&](Phase phase,
-                                                         llvm::StringRef name,
-                                                         llvm::StringRef) {
+  auto visitPhase = [&](Phase phase, llvm::StringRef name, llvm::StringRef) {
     const auto pipeline = checkpointPasses(phase, backend, testPipeline);
-    const bool optimize = phase == Phase::GlobalOptimization;
-    const bool flowSnapshot = phase == Phase::Flow;
-    const bool phaseSnapshot =
-        phase == Phase::Stream || phase == Phase::ExecutableTargets;
-    const bool manifest = native && phase == Phase::HAL;
-    if (!pipeline && !optimize && !flowSnapshot && !phaseSnapshot &&
-        !manifest) {
-      return;
-    }
-    if (phase != Phase::Start) {
+    auto runCheckpoint = [&] {
+      if (phase != Phase::Start) {
+        invocation.lowerTo(name);
+      }
+      if (pipeline) {
+        invocation.runPasses(name, *pipeline);
+      }
+    };
+
+    switch (phase) {
+    case Phase::GlobalOptimization:
       invocation.lowerTo(name);
-    }
-    if (optimize) {
       invocation.runOptimizations(name, postPartitionOptimizations, counts);
-    }
-    if (pipeline) {
-      invocation.runPasses(name, *pipeline);
-    }
-    if (flowSnapshot) {
+      break;
+    case Phase::Flow:
+      runCheckpoint();
       identities = captureFlow(invocation, dir, native, diagnostics);
-    }
-    if (phaseSnapshot) {
+      break;
+    case Phase::Stream:
+    case Phase::ExecutableTargets: {
+      runCheckpoint();
       auto module = invocation.takeModule();
       capturePhase(*module, dir / "phases" / ("module." + name.str() + ".mlir"),
                    diagnostics);
@@ -613,11 +610,22 @@ void lowerWithCheckpoints(Invocation &invocation, const fs::path &dir,
         }
       }
       invocation.putModule(std::move(module), "verify phase checkpoint");
+      break;
     }
-    if (manifest) {
-      emitNativeManifest(invocation, dir, backend, identities, diagnostics);
+    case Phase::HAL:
+      if (native) {
+        runCheckpoint();
+        emitNativeManifest(invocation, dir, backend, identities, diagnostics);
+      }
+      break;
+    default:
+      if (pipeline) {
+        runCheckpoint();
+      }
+      break;
     }
-  });
+  };
+  mlir::iree_compiler::enumerateIREEVMPipelinePhases(visitPhase);
   invocation.lowerTo("end");
   emitVmBytecode(invocation, dir, diagnostics);
 }

@@ -53,7 +53,7 @@ struct KernelLocation {
 mlir::LogicalResult readSignature(mlir::Operation *function,
                                   KernelIdentity &identity);
 
-mlir::LogicalResult compileGrids(
+mlir::LogicalResult prepareGrids(
     mlir::ModuleOp module, const std::filesystem::path &directory,
     llvm::ArrayRef<mlir::iree_compiler::IREE::HAL::ExecutableExportOp> exports,
     llvm::MutableArrayRef<KernelIdentity> identities);

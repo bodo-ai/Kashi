@@ -10,16 +10,16 @@ class LLJIT;
 }
 
 namespace kashi {
-/// JIT host grid functions on demand without a platform-specific linker step.
+/// JIT grid functions on demand.
 class GridModule {
 public:
   using Function = void (*)(const int64_t *, int64_t *);
 
-  /// Load bitcode from path or throw on module or JIT setup failure.
+  /// Load bitcode from path
   explicit GridModule(const std::filesystem::path &path);
-  /// Release generated code, invalidating all previously returned functions.
+  /// Release generated code
   ~GridModule();
-  /// Resolve an exported grid function by name or throw if lookup fails.
+  /// Resolve an exported grid function by name
   Function lookup(const std::string &entry) const;
 
 private:
