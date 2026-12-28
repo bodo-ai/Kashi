@@ -7,4 +7,4 @@
 
 ### Comment Conventions
 
-AI assistants must not write code comments. Flag missing comments for a human author, including required docstrings comments on public APIs and before-and-after examples for compiler passes and FX graph transformations.
+AI assistants must not write code comments. Flag missing comments and documentation for a human author, including required docstrings for public APIs and non-trivial helper functions, as well as before-and-after examples for compiler passes and FX graph transformations.

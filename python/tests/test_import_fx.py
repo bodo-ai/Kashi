@@ -306,6 +306,49 @@ def test_import_fx_custom_ops_and_opaque_inputs():
     assert write.rstrip().endswith("-> ()")
 
 
+def test_dropped_assertion_preserves_custom_op_mutation_contract():
+    """A removed assertion must not make the preceding buffer write read-only."""
+    import packed_effects_test_utils  # noqa: F401
+    from iree.compiler import ir
+
+    x = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    weight = torch.tensor([1.0, 2.0, 3.0, 4.0])
+    out = torch.full((4,), -1.0)
+    inputs = (x, weight, out, torch.tensor(True))
+    graph = torch.fx.Graph()
+    nodes = []
+    with FakeTensorMode() as mode:
+        for name, value in zip(("source", "weight", "out", "condition"), inputs):
+            node = graph.placeholder(name)
+            node.meta["val"] = mode.from_tensor(value)
+            nodes.append(node)
+    source, scale, buffer, condition = nodes
+    write = graph.call_function(
+        torch.ops.kashi_packed_effects.write.default, (source, scale, buffer)
+    )
+    write.meta["val"] = None
+    assertion = graph.call_function(
+        torch.ops.aten._assert_async.msg, (condition, "write completed")
+    )
+    assertion.meta["val"] = None
+    graph.output(buffer)
+    result = import_fx(torch.fx.GraphModule(torch.nn.Module(), graph))
+
+    (main,) = result.module.body.operations
+    (operation,) = (
+        op
+        for op in main.regions[0].blocks[0].operations
+        if op.operation.name == "torch.operator"
+    )
+    assert list(
+        ir.DenseI64ArrayAttr(operation.attributes["kashi.schema_mutable_operands"])
+    ) == [2]
+    rebuilt = rebuild_fx(result.module, result.out_spec)
+    expected = torch.tensor([5.0, 8.0, 11.0, 14.0])
+    torch.testing.assert_close(rebuilt(*inputs), expected)
+    torch.testing.assert_close(out, expected)
+
+
 def test_import_fx_rejects_multi_overload_packet():
     graph = torch.fx.Graph()
     a, b = graph.placeholder("a"), graph.placeholder("b")
@@ -382,7 +425,7 @@ def _attention_lines(text):
 
 
 def _ssa_operands(line):
-    return re.search(r"\((.*?)\)\s*:", line).group(1).split(", ")
+    return re.search(r"\((.*?)\)", line).group(1).split(", ")
 
 
 def _result(line):

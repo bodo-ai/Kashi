@@ -267,6 +267,8 @@ def test_alias_only_graph_executes_without_iree_segments(
     assert not (compiled.artifact_dir / "module.vmfb").exists()
     assert not any(compiled.artifact_dir.glob("kernel_*"))
     assert compiled.flow_ir is None and compiled.kernel_manifest is None
+    torch_ir = (compiled.artifact_dir / "torch_ir.mlir").read_text()
+    assert "torch.aten." in torch_ir and "loc(" in torch_ir
 
 
 def test_alias_only_driver_accepts_distinct_input_devices(tmp_path):

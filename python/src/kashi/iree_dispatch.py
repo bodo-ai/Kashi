@@ -82,7 +82,13 @@ def _split(text):
 
 
 def _alignment(attributes, name, export):
-    """Read an optional power-of-two alignment without ignoring malformed values."""
+    """Read optional byte alignment; default to one byte when the attribute is absent.
+
+    ``name`` selects the Stream/HAL attribute in ``attributes``. Require one
+    positive power-of-two value and reject malformed or duplicate declarations
+    with ``export`` in the diagnostic. This is an address constraint, not an
+    element count or a guarantee supplied by merely reading the metadata.
+    """
     matches = [attr for attr in _split(attributes) if re.match(rf"{name}\b", attr)]
     if not matches:
         return 1
@@ -156,7 +162,10 @@ def _offset_constants(body, binding_args, constant_indices, export):
     Stream may coalesce independent results in one allocation and pass their
     byte offsets as extra push constants. Our separate tensor allocations use
     offset zero. Trace SSA definitions, including multi-result util.assume.int,
-    and reject an offset which also contributes to kernel computation.
+    and reject an offset which also contributes to kernel computation. An
+    assumption forwards each operand to the same result ordinal unchanged;
+    byte-offset divisibility facts must not conflate it with another result
+    such as a tensor extent, measured in elements rather than bytes.
     """
     definitions = {}
     expressions = {}
@@ -397,7 +406,16 @@ def _affine_expr(expression, values, export):
 
 
 def _grid(count_args, body, maps, workload, export):
-    """Interpret the executable's host-side workgroup-count region."""
+    """Return (x,y,z) counts of workgroups from the export's host-side IR.
+
+    ``workload`` supplies the region's integer inputs, often element counts;
+    ``maps`` supplies referenced affine expressions. On GPUs, a workgroup is
+    a group of threads: these results count groups, not threads or bytes. The
+    separate workgroup_size metadata gives threads per group; CPU dispatch
+    uses the same grid convention. Reject unsupported IR, invalid divisors,
+    and returned counts outside the unsigned 32-bit launch range rather than
+    guessing a launch size. The caller skips execution if any count is zero.
+    """
     if len(count_args) != len(workload) + 1 or "!hal.device" not in count_args[0]:
         _unsupported(export, "workgroup count arguments")
     values = {}
@@ -652,7 +670,15 @@ def _pack_scalar(value, kind, export):
 
 
 def _empty_aligned(shape, dtype, device, alignment):
-    """Allocate a dense result with room for extra alignment if needed."""
+    """Allocate a dense result whose starting address can meet byte alignment.
+
+    ``shape`` counts elements along each axis; ``alignment`` is a positive
+    power of two in BYTES from validated binding metadata. For requests above
+    64 bytes, reserve padding in elements (converting with ``dtype.itemsize``)
+    and select an aligned subview without copying data. Smaller requests use
+    the ordinary allocator; the caller checks every actual pointer before a
+    nonempty launch. Empty results need no usable launch address.
+    """
     if alignment <= 64 or not (count := prod(shape)):
         return torch.empty(shape, dtype=dtype, device=device)
     # PyTorch's normal allocator need not match alignment inferred from an
@@ -689,7 +715,14 @@ def _create_kernel(executable, export, metadata, launch, backend, module):
         tied_operands,
         result_device=None,
     ):
-        """Dispatch on the input device, or result_device for input-free kernels."""
+        """Allocate outputs and dispatch on the input or explicit result device.
+
+        Result shapes and argument_dims count tensor elements, whereas binding
+        alignments and shared-memory size count bytes. ``workload`` feeds the
+        group-count region; it is not itself the final launch grid. A tied
+        result reuses args[tied] instead of allocating independent storage.
+        ``result_device`` supplies the device when no input tensor exists.
+        """
         device_label = "CPU" if backend == "cpu" else "GPU"
         # Dynamic shape operands are metadata, not extra kernel constants.
         if len(result_shapes) != len(result_dtypes) or len(result_shapes) != len(
@@ -790,6 +823,9 @@ def _create_kernel(executable, export, metadata, launch, backend, module):
                 _unsupported(export, "unmapped flow scalar constants")
             grid = _grid(count_args, count_body, maps, workload, export)
             if all(grid):
+                # data_ptr() names the logical first element, including any
+                # view offset. Check this address, not the allocation's base:
+                # contiguous storage need not start on the required byte boundary.
                 for tensor, alignment in zip(bindings, aligns):
                     if not tensor.data_ptr():
                         _unsupported(export, "null tensor binding in nonempty launch")

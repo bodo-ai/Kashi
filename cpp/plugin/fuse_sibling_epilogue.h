@@ -1,6 +1,7 @@
 #ifndef KASHI_FUSE_SIBLING_EPILOGUE_H
 #define KASHI_FUSE_SIBLING_EPILOGUE_H
 
+#include <cstdint>
 #include <memory>
 
 namespace mlir {
@@ -26,7 +27,8 @@ namespace kashi {
 /// chain. By forming a multi-result linalg.generic at the tail, the
 /// pass enables subsequent IREE passes to fuse the sibling and root
 /// into the same dispatch (see `mergeIntoTail` for an example).
-std::unique_ptr<mlir::Pass> createFuseSiblingEpiloguePass();
+std::unique_ptr<mlir::Pass>
+createFuseSiblingEpiloguePass(std::uint64_t *applications = nullptr);
 } // namespace kashi
 
 #endif // KASHI_FUSE_SIBLING_EPILOGUE_H

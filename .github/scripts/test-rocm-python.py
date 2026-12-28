@@ -15,7 +15,8 @@ def run_with_overlay(shim_dir, pytest_args):
     with TemporaryDirectory() as tmp:
         overlay = Path(tmp)
         library_paths = [str(shim_dir)]
-        for name in ("torch", "_rocm_sdk_core"):
+        # Split SDK wheels discover core libraries through either package name.
+        for name in ("torch", "_rocm_sdk_core", "_rocm_sdk_libraries"):
             package = Path(importlib.util.find_spec(name).origin).parent
             target = overlay / name
             lib = target / "lib"

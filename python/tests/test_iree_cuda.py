@@ -164,8 +164,10 @@ def test_direct_ptx_uses_independent_output_offset_and_current_stream(tmp_path):
 
     The Stream IR below wraps both offset and element count in util.assume.int,
     which adds compiler promises without changing those values. Multiple
-    alignment promises on the offset must not make it interchangeable with
-    the count, which still determines the output shape and GPU launch size.
+    byte-divisibility promises (multiples of 16 and 32) on the offset must not
+    make it interchangeable with the element count, which still determines
+    the output shape and GPU launch size. These are byte constraints because
+    stream.binding.subspan addresses storage bytes, not float32 elements.
     """
     phases = tmp_path / "phases"
     phases.mkdir()

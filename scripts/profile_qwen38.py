@@ -3,6 +3,8 @@ Profile vLLM in offline mode on a single batch of prompts using settings compara
 
 Profiles are written to:
     profiles/<PLATFORM>_<BACKEND>_<MODEL>_cudagraphs-<CUDA_GRAPH_MODE>_bs-<BATCH_SIZE>_in-<INPUT_LEN>_out-<OUTPUT_LEN>
+An un-profiled benchmark is run after warmup, before profiling; results are written to:
+    profiles/timings.csv
 
 Example usage:
     python profile_qwen38.py --platform MI350x --use-kashi
@@ -11,13 +13,29 @@ Example usage:
 import argparse
 import os
 import random
+import subprocess
+import sys
 import time
 from pathlib import Path
 
 MODEL = "Qwen/Qwen3.8-27B-FP8"
+PROFILE_DIR = "profiles"
+
+
+def _default_fp8_gemm_backend():
+    # Torch reads TORCH_TRACE at import, but its path depends on this choice.
+    probe = (
+        "import torch\n"
+        "if torch.version.hip and torch.cuda.is_available():\n"
+        "    print(torch.cuda.get_device_properties(0).gcnArchName)"
+    )
+    arch = subprocess.check_output([sys.executable, "-c", probe], text=True).strip()
+    # MI325X reports gfx942 with feature suffixes, even with a generic device name.
+    return "aiter" if arch.partition(":")[0] == "gfx942" else "auto"
 
 
 def parse_args():
+    """Return profiling options with the FP8 GEMM backend resolved for this GPU."""
     parser = argparse.ArgumentParser(description=__doc__)
 
     parser.add_argument(
@@ -50,12 +68,28 @@ def parse_args():
         action="store_true",
         help="Decompose custom vLLM ops (e.g. mrope) during FX import.",
     )
+    parser.add_argument(
+        "--fp8-gemm-backend",
+        choices=["auto", "triton", "aiter"],
+        help="Default: AITER on ROCm gfx942, vLLM selection elsewhere. "
+        "Use auto for vLLM selection on any GPU, or force triton or aiter.",
+    )
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--input-len", type=int, default=128)
     parser.add_argument("--output-len", type=int, default=32)
     parser.add_argument("--warmup-iters", type=int, default=5)
+    parser.add_argument("--benchmark-iters", type=int, default=3)
+    parser.add_argument(
+        "--timings-file",
+        type=str,
+        default=f"{PROFILE_DIR}/timings.csv",
+        help="File to save timing results.",
+    )
 
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.fp8_gemm_backend is None:
+        args.fp8_gemm_backend = _default_fp8_gemm_backend()
+    return args
 
 
 def main():
@@ -63,14 +97,16 @@ def main():
 
     prefix = f"{args.platform}_" if args.platform else ""
     if args.use_kashi:
-        backend_prefix = f"kashi-decompose-custom-ops-{args.decompose_custom_ops}_"
+        backend_name = f"kashi-decompose-custom-ops-{int(args.decompose_custom_ops)}"
     elif args.use_eager_vllm:
-        backend_prefix = "vllm-eager_"
+        backend_name = "vllm-eager"
     else:
-        backend_prefix = "vllm-inductor_"
+        backend_name = "vllm-inductor"
+    if args.fp8_gemm_backend != "auto":
+        backend_name += f"_fp8-gemm-{args.fp8_gemm_backend}"
 
     out = Path(
-        f"profiles/{prefix}{backend_prefix}{MODEL.split('/')[-1]}"
+        f"{PROFILE_DIR}/{prefix}{backend_name}_{MODEL.split('/')[-1]}"
         f"_cudagraphs-{args.cuda_graph_mode}"
         f"_bs-{args.batch_size}"
         f"_in-{args.input_len}"
@@ -92,6 +128,10 @@ def main():
     os.environ["INDUCTOR_PROVENANCE"] = "1"
     os.environ["TORCHINDUCTOR_UNIQUE_KERNEL_NAMES"] = "1"
     os.environ["TORCHINDUCTOR_PROVENANCE_PROFILER_MARKERS"] = "1"
+
+    from kashi.vllm_config import configure_fp8_gemm
+
+    kernel_options = configure_fp8_gemm(args.fp8_gemm_backend)
 
     from vllm import LLM, SamplingParams
     from vllm.config.compilation import (
@@ -148,6 +188,7 @@ def main():
         tensor_parallel_size=1,
         enable_prefix_caching=False,
         compilation_config=compilation_config,
+        **kernel_options,
         model_class_overrides=model_class_overrides,
         profiler_config={
             "profiler": "torch",
@@ -184,16 +225,38 @@ def main():
     for _ in range(args.warmup_iters):
         generate()
 
+    # Benchmark
+    times = []
+    for i in range(args.benchmark_iters):
+        t0 = time.perf_counter()
+        generate()
+        t1 = time.perf_counter()
+        times.append(t1 - t0)
+        print(f"generate() execution time (benchmark iter {i}): {t1 - t0:.4f} seconds")
+
+    avg_time = sum(times) / args.benchmark_iters
+
+    if args.timings_file:
+        if not os.path.exists(args.timings_file):
+            with open(args.timings_file, "w") as f:
+                f.write(
+                    "platform,backend_name,average_execution_time (s),n_iters,bs,input_len,output_len\n"
+                )
+        with open(args.timings_file, "a") as f:
+            f.write(
+                f"{args.platform},{backend_name},{avg_time:.4f},{args.benchmark_iters},{args.batch_size},{args.input_len},{args.output_len}\n"
+            )
+
     # Profile single batch
-    t0 = time.time()
+    t0 = time.perf_counter()
     llm.start_profile()
     try:
-        v0 = time.time()
+        v0 = time.perf_counter()
         generate()
-        v1 = time.time()
+        v1 = time.perf_counter()
     finally:
         llm.stop_profile()
-    t1 = time.time()
+    t1 = time.perf_counter()
     print(f"generate() execution time (with profiling): {t1 - t0:.4f} seconds")
     print(f"generate() execution time (without profiling): {v1 - v0:.4f} seconds")
 

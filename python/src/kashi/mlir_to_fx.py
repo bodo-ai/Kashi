@@ -141,7 +141,7 @@ def rebuild_fx(
             elif qualified == "torch.kashi.mrope":
                 results = _build_mrope(graph, op, operands)
             else:
-                results = _call(graph, op, qualified, operands, max_results=1)
+                results = _call(graph, op, qualified, operands, max_results=None)
         elif name == "func.call" and segment_handlers is not None:
             callee = ir.FlatSymbolRefAttr(op.attributes["callee"]).value
             if callee not in segment_handlers:
@@ -211,8 +211,15 @@ def _call(graph, op, name, operands, *, max_results, min_results=0):
 
     Becomes:
         z = torch.ops.aten.add.Tensor(x, y, alpha=alpha)
+
+    Opaque multi-result calls execute once and expose their tuple components:
+        %values, %indices = torch.operator "torch.aten.topk"(...)
+        -> pair = torch.ops.aten.topk.default(...)
+           values, indices = operator.getitem(pair, 0), operator.getitem(pair, 1)
     """
     target = _resolve(op, name)
+    if max_results is None:
+        max_results = len(target._schema.returns)
     num_results = len(op.results)
     if not min_results <= num_results <= max_results:
         expected = (
@@ -230,6 +237,11 @@ def _call(graph, op, name, operands, *, max_results, min_results=0):
         else:
             args.append(value)
     node = graph.call_function(target, tuple(args), kwargs)
+    if num_results > 1:
+        return [
+            graph.call_function(operator.getitem, (node, index))
+            for index in range(num_results)
+        ]
     return [node] if num_results else []
 
 
