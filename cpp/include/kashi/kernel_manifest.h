@@ -64,9 +64,6 @@ struct KernelIdentity {
   std::vector<uint64_t> alignments;
   // How many words of constant data are required by the kernel
   uint32_t constantWordCount = 0;
-  // What indices in the constant words contain buffer offsets for tensor
-  // arguments.
-  std::vector<uint32_t> bufferOffsetWordIndices;
   std::array<int64_t, 3> workgroupSize{1, 1, 1};
   int64_t workgroupLocalMemoryBytes = 0;
   std::variant<std::array<int64_t, 3>, DynamicGrid> grid;

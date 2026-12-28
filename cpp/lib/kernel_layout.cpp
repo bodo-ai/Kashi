@@ -6,8 +6,6 @@
 
 #include "iree/compiler/Dialect/Stream/IR/StreamOps.h"
 #include "iree/compiler/Dialect/TensorExt/IR/TensorExtTypes.h"
-#include "iree/compiler/Dialect/Util/IR/UtilOps.h"
-#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Matchers.h"
 #include "llvm/ADT/DenseMap.h"
@@ -89,108 +87,10 @@ TensorAccess tensorAccess(IREE::TensorExt::TensorAccess access) {
   llvm_unreachable("unknown tensor access");
 }
 
-class OffsetProof {
-public:
-  explicit OffsetProof(Block &entry) : entry(entry) {}
-
-  bool proveZero(Value value) {
-    if (dependsOnWord.contains(value)) {
-      return true;
-    }
-    if (auto argument = dyn_cast<BlockArgument>(value)) {
-      if (argument.getOwner() != &entry ||
-          !value.getType().isSignlessInteger(32)) {
-        return false;
-      }
-      dependsOnWord[value] = true;
-      return true;
-    }
-    if (matchPattern(value, m_Zero())) {
-      dependsOnWord[value] = false;
-      return true;
-    }
-    auto result = cast<OpResult>(value);
-    Operation *op = result.getOwner();
-    if (isa<IREE::Util::AssumeIntOp>(op)) {
-      return forward(value, op->getOperand(result.getResultNumber()));
-    }
-    if (isa<arith::IndexCastOp, arith::IndexCastUIOp, arith::ExtUIOp,
-            arith::ExtSIOp, arith::TruncIOp>(op)) {
-      return forward(value, op->getOperand(0));
-    }
-    if (!isa<arith::ShLIOp, arith::OrIOp, arith::AddIOp, arith::SubIOp,
-             arith::MulIOp>(op)) {
-      return false;
-    }
-    Value lhs = op->getOperand(0), rhs = op->getOperand(1);
-    if (isa<arith::ShLIOp>(op)) {
-      llvm::APInt shift;
-      unsigned width = value.getType().isIndex()
-                           ? 64
-                           : value.getType().getIntOrFloatBitWidth();
-      return matchPattern(rhs, m_ConstantInt(&shift)) && shift.ult(width) &&
-             forward(value, lhs);
-    }
-    if (isa<arith::MulIOp>(op)) {
-      if (isa_and_nonnull<arith::ConstantOp>(rhs.getDefiningOp())) {
-        return forward(value, lhs);
-      }
-      if (isa_and_nonnull<arith::ConstantOp>(lhs.getDefiningOp())) {
-        return forward(value, rhs);
-      }
-    }
-    if (!proveZero(lhs) || !proveZero(rhs)) {
-      return false;
-    }
-    dependsOnWord[value] =
-        dependsOnWord.lookup(lhs) || dependsOnWord.lookup(rhs);
-    return true;
+LogicalResult readLayout(func::FuncOp function, KernelIdentity &identity) {
+  if (function.isExternal() || function.getNumResults() != 0) {
+    return function.emitError("expected a defined, void Stream function");
   }
-
-  bool isOffsetWord(BlockArgument word) const {
-    return dependsOnWord.lookup(word);
-  }
-
-  LogicalResult checkUses() const {
-    for (auto [value, dependent] : dependsOnWord) {
-      if (!dependent) {
-        continue;
-      }
-      for (OpOperand &use : value.getUses()) {
-        Operation *owner = use.getOwner();
-        if (auto span = dyn_cast<IREE::Stream::BindingSubspanOp>(owner)) {
-          if (&use == &span.getByteOffsetMutable()) {
-            continue;
-          }
-        } else if (auto assume = dyn_cast<IREE::Util::AssumeIntOp>(owner)) {
-          if (dependsOnWord.lookup(assume->getResult(use.getOperandNumber()))) {
-            continue;
-          }
-        } else if (owner->getNumResults() == 1 &&
-                   dependsOnWord.lookup(owner->getResult(0))) {
-          continue;
-        }
-        return owner->emitError(
-            "Stream offset also used outside a binding offset");
-      }
-    }
-    return success();
-  }
-
-private:
-  bool forward(Value result, Value operand) {
-    if (!proveZero(operand)) {
-      return false;
-    }
-    dependsOnWord[result] = dependsOnWord.lookup(operand);
-    return true;
-  }
-
-  Block &entry;
-  llvm::DenseMap<Value, bool> dependsOnWord;
-};
-
-LogicalResult proveOffsets(func::FuncOp function, OffsetProof &proof) {
   Block &entry = function.getBody().front();
   auto walk = function.walk([&](IREE::Stream::BindingSubspanOp span) {
     auto binding = dyn_cast<BlockArgument>(span.getBinding());
@@ -199,22 +99,13 @@ LogicalResult proveOffsets(func::FuncOp function, OffsetProof &proof) {
       span.emitError("expected a Stream binding argument");
       return WalkResult::interrupt();
     }
-    if (!proof.proveZero(span.getByteOffset())) {
-      span.emitError("cannot prove a zero Stream binding offset");
+    if (!matchPattern(span.getByteOffset(), m_Zero())) {
+      span.emitError("expected a zero Stream binding offset");
       return WalkResult::interrupt();
     }
     return WalkResult::advance();
   });
-  return walk.wasInterrupted() ? failure() : proof.checkUses();
-}
-
-LogicalResult readLayout(func::FuncOp function, KernelIdentity &identity) {
-  if (function.isExternal() || function.getNumResults() != 0) {
-    return function.emitError("expected a defined, void Stream function");
-  }
-  Block &entry = function.getBody().front();
-  OffsetProof proof(entry);
-  if (failed(proveOffsets(function, proof))) {
+  if (walk.wasInterrupted()) {
     return failure();
   }
 
@@ -256,9 +147,6 @@ LogicalResult readLayout(func::FuncOp function, KernelIdentity &identity) {
       }
       identity.alignments.push_back(alignment);
     } else if (argument.getType().isSignlessInteger(32) && !attr) {
-      if (proof.isOffsetWord(argument)) {
-        identity.bufferOffsetWordIndices.push_back(identity.constantWordCount);
-      }
       ++identity.constantWordCount;
     } else {
       return function.emitError("unsupported Stream argument ")
@@ -266,8 +154,7 @@ LogicalResult readLayout(func::FuncOp function, KernelIdentity &identity) {
     }
   }
   if (bindings != identity.alignments.size() ||
-      words + identity.bufferOffsetWordIndices.size() !=
-          identity.constantWordCount) {
+      words != identity.constantWordCount) {
     return function.emitError(
                "Stream layout does not match Flow signature for ")
            << identity.executable << "::" << identity.exportName;

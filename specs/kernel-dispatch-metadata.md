@@ -16,8 +16,8 @@ This replaces the earlier binding-only proposal. Moving alignments into the mani
 
 | Owner | Produces or consumes | Does not own |
 | --- | --- | --- |
-| Shared native extraction | Original and stable identities, logical signature, physical layout, offset slots, launch geometry, host grid module, final manifest | Kernel image formats, driver calls |
-| Native backend | Target ABI checks, stronger alignment requirements, linked file and entry | Flow argument mapping, offset analysis, grid evaluation, JSON layout |
+| Shared native extraction | Original and stable identities, logical signature, physical layout, launch geometry, host grid module, final manifest | Kernel image formats, driver calls |
+| Native backend | Target ABI checks, stronger alignment requirements, linked file and entry | Flow argument mapping, binding validation, grid evaluation, JSON layout |
 | Shared Python dispatch | Validated export record, tensor checks, result allocation, scalar packing, host grid calls and result checks | Compiler IR, image inspection, driver symbol lookup |
 | Python backend | Loaded code and launch state, runtime compatibility checks, execution | Discovering or returning dispatch metadata |
 
@@ -28,19 +28,15 @@ Keep [FX reassembly](../python/src/kashi/iree_reassembly.py) responsible for **c
  Extend the [embedded pipeline](embedded-iree-compiler.md) in `cpp/lib/iree_compiler.cpp` and the join in `cpp/lib/kernel_manifest.cpp`. Keep one collection of export records local to the invocation. Copy facts that must survive lowering; never retain operations, values or blocks across checkpoints. Compile the grid module at the ExecutableTargets checkpoint without rerunning the IREE pipeline, reparsing a dump or passing compiler handles to the stock Python bindings.
 
 1. **Flow.** Save the snapshot before renaming. In `identifyKernels`, resolve each export's function reference in its own executable, including aliases. Record the ordered function signature and original `(executable, export)` key alongside the collision-free stable name. Read dispatch tensor access, ranked shape and element type from the type, and scalar kind from scalar types. Reject unsupported types here.
-2. **Stream.** Resolve the function by stable identity. Number `!stream.binding` and `i32` arguments independently, in encounter order. Read `stream.alignment` by binding ordinal. Trace each `stream.binding.subspan` byte offset through SSA to its constant word ordinals. Verify the layout against the Flow signature.
+2. **Stream.** Resolve the function by stable identity. Number `!stream.binding` and `i32` arguments independently, in encounter order. Read `stream.alignment` by binding ordinal. Require a constant-zero byte offset on every `stream.binding.subspan` because direct launches pass individual tensor pointers. Verify the layout against the Flow signature.
 3. **ExecutableTargets.** Resolve the matching HAL export and read its workgroup size, local memory and count region. Extract the count calculation once as described below. Give the selected backend access to its lowered function for target-only checks. Missing GPU block dimensions are an error; only CPU may default an omitted size to `[1, 1, 1]`. Absent local memory means zero bytes.
 4. **Linked HAL.** Let the selected backend decode its binaries and report linked entries keyed by stable identity. Join them to the collected records, check counts and alignments, then write the manifest once. Reject missing or ambiguous matches. Never join by traversal order, file order, identical signatures or an assumption that the stable name equals the final entry.
 
 Keep `capturePhase` dumps available for diagnostics, but independent of extraction. A driver-only graph still needs no manifest. VMVX does not enter the direct-launch path.
 
-### Offset words
-
-For separate tensor allocations the byte offset is zero. Mark a word as zero-fill only if the compiler proves that it serves exclusively as an allocation offset and that zeroing the contributing words reconstructs zero. Follow casts, integer reconstruction and the corresponding operand **per result** of `util.assume.int`. Follow uses through intermediate operations; a subspan's offset operand is an allowed endpoint, not its dynamic dimensions or the kernel payload. Reject a nonzero fixed offset, an unproven expression or a word also used in computation. Never infer offset positions by subtracting argument counts.
-
 ## Export contract
 
-Keep the nested `manifest[executable][export]` lookup and `stable`, `file`, `entry` fields. The following record describes a kernel with one dynamic input, an `i32` scalar and an untied output. Its workload supplies the element count. The second constant word is an allocation offset, not another scalar.
+Keep the nested `manifest[executable][export]` lookup and `stable`, `file`, `entry` fields. The following record describes a kernel with one dynamic input, an `i32` scalar and an untied output. Its workload supplies the element count.
 
 ```json
 {
@@ -53,8 +49,7 @@ Keep the nested `manifest[executable][export]` lookup and `stable`, `file`, `ent
     {"access": "writeonly", "shape": [null], "element": "f32"}
   ],
   "binding_alignments": [16, 8],
-  "constant_count": 2,
-  "offset_words": [1],
+  "constant_count": 1,
   "workgroup_size": [64, 1, 1],
   "local_memory_bytes": 0,
   "grid": {
@@ -67,8 +62,8 @@ Keep the nested `manifest[executable][export]` lookup and `stable`, `file`, `ent
 
 - `arguments` follows the Flow function, including trailing output bindings. A tensor has access `readonly`, `writeonly` or `readwrite`, nonnegative static extents or `null` for dynamic extents, and a supported element kind. Preserve the existing signless integer dtype rules. Scalars are `i32`, `f32`, `i64` or `index`.
 - `binding_alignments` has one positive power-of-two byte value per physical binding. Its length is the binding count; do not store a second count. Check it against both the tensor signature and the backend ABI. Use `[]` for no bindings. Merge valid Stream and target requirements by taking the stronger alignment at each ordinal. Use `1` only when neither imposes a stronger requirement.
-- `constant_count` counts packed 32-bit words. `offset_words` contains sorted, distinct, zero-based word indices in range. Fill the other slots in Flow scalar order: one word for `i32` or `f32`, two low-word-first for `i64` or `index`. The number of available slots must match exactly. Dynamic dimension metadata does not add scalar words.
-- For Stream arguments `(binding, i32, binding, i32)` in this example, binding 1 requires eight-byte alignment and word 1 is zero. Neither uses Stream argument index 1 as its source. Requirements belong to an export, never to the shared file.
+- `constant_count` counts packed 32-bit words. Pack them in Flow scalar order: one word for `i32` or `f32`, two low-word-first for `i64` or `index`. The number of available slots must match exactly. Dynamic dimension metadata does not add scalar words.
+- For Stream arguments `(binding, i32, binding)`, binding 1 is the third argument and requires eight-byte alignment. The scalar occupies word 0.
 
 ### Static and dynamic grids
 
@@ -122,7 +117,7 @@ Delete the textual MLIR helpers, regex-based tensor and scalar checks, affine pa
 ## Acceptance criteria
 
 1. Compile aliased and colliding Flow symbols, renamed linked entries and multiple exports sharing one image with different layouts. Check each original key. Reject missing or ambiguous entries and mismatched backend counts before publishing a manifest.
-2. Exercise interleaved bindings and constants, no bindings, no constants, multiword scalars, mixed alignments and multi-result assumptions. Reject malformed alignments, fixed nonzero offsets and offset words also used in computation. Verify aligned output allocation, tied identity and rejection of misaligned inputs before launch.
+2. Exercise interleaved bindings and constants, no bindings, no constants, multiword scalars, and mixed alignments. Reject malformed alignments, nonzero offsets and dynamic offsets. Verify aligned output allocation, tied identity and rejection of misaligned inputs before launch.
 3. Construct direct kernels without Flow or phase dumps. Verify static-only compilations emit no bitcode module and mixed compilations share exactly one across dynamic exports. Invoke real generated grid functions with different workloads, including zero and tile boundaries. Compare kernel results with PyTorch. Verify the original IREE invocation still completes.
 4. Exercise 64-bit workloads, signed division, unsigned comparisons, affine symbols and rounding, and grid bounds. Reject device-dependent regions, side effects, external captures, wrong workload arity, missing libraries and unresolved symbols. Reject malformed records before loading code. Verify host compilation, linking and loading on macOS ARM64 and Linux x86-64 with each supported SDK variant.
 5. Cover missing GPU definitions, wrong parameter order, malformed LLVM signatures and attributes, invalid serialized exports, binary HSACO preservation and invalid module ordinals, and CPU library compatibility errors. Run CUDA codegen without `ptxas` and verify the PTX listing and entry signatures. Run CPU execution and separate CUDA and HIP current-stream hardware tests. Codegen alone is not GPU execution evidence.

@@ -24,8 +24,7 @@ def _record():
             {"access": "writeonly", "shape": [None], "element": "f32"},
         ],
         "binding_alignments": [64, 16],
-        "constant_count": 4,
-        "offset_words": [1, 2],
+        "constant_count": 2,
         "workgroup_size": [1, 1, 1],
         "local_memory_bytes": 0,
         "grid": [1, 1, 1],
@@ -71,13 +70,9 @@ def test_missing_metadata_requires_recompilation(tmp_path, field):
         ("binding_alignments", [True, 16]),
         ("binding_alignments", [1 << 64, 16]),
         ("constant_count", 3),
-        ("constant_count", 5),
+        ("constant_count", 1),
         ("constant_count", -1),
         ("constant_count", 1 << 32),
-        ("offset_words", [0, 0]),
-        ("offset_words", [2, 1]),
-        ("offset_words", [-1, 1]),
-        ("offset_words", [0, 4]),
         ("workgroup_size", [1, 2]),
         ("workgroup_size", [0, 1, 1]),
         ("workgroup_size", [1, 1 << 32, 1]),
@@ -132,9 +127,9 @@ def _bind(tmp_path, launch, **fields):
     return _create_kernel(record, manifest.grid(record), None, launch)
 
 
-def test_offsets_do_not_shift_scalars_tied_bindings_or_output_alignment(tmp_path):
+def test_sequential_scalars_tied_bindings_and_output_alignment(tmp_path):
     def launch(image, entry, shared, grid, block, bindings, constants, export):
-        assert constants == [0xFFFFFFFF, 0, 0x89ABCDEF, 0x12345678, 0, 0x3FC00000, 7, 1]
+        assert constants == [0xFFFFFFFF, 0x89ABCDEF, 0x12345678, 0x3FC00000, 7, 1]
         source, target = bindings
         assert target.data_ptr() % 4096 == 0
         target.copy_(source)
@@ -152,8 +147,7 @@ def test_offsets_do_not_shift_scalars_tied_bindings_or_output_alignment(tmp_path
             {"access": "writeonly", "shape": [None], "element": "i8"},
         ],
         binding_alignments=[64, 4096],
-        constant_count=8,
-        offset_words=[1, 4],
+        constant_count=6,
     )
     options = {
         "workload": [],
@@ -186,7 +180,6 @@ def test_scalar_only_dispatch_and_empty_grid(tmp_path):
         "arguments": [{"scalar": "i32"}],
         "binding_alignments": [],
         "constant_count": 1,
-        "offset_words": [],
     }
     options = {
         "workload": [],

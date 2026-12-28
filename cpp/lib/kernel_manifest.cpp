@@ -218,7 +218,7 @@ LogicalResult collectTargets(ModuleOp module,
     }
     exports.push_back(op);
   }
-  return detail::compileGrids(module, directory, exports, identities);
+  return detail::prepareGrids(module, directory, exports, identities);
 }
 
 namespace {
@@ -340,7 +340,6 @@ LogicalResult addRecord(ModuleOp module, llvm::json::Object &manifest,
       {"arguments", std::move(arguments)},
       {"binding_alignments", llvm::json::Array(identity.alignments)},
       {"constant_count", identity.constantWordCount},
-      {"offset_words", llvm::json::Array(identity.bufferOffsetWordIndices)},
       {"workgroup_size", llvm::json::Array(identity.workgroupSize)},
       {"local_memory_bytes", identity.workgroupLocalMemoryBytes},
       {"grid", gridValue(identity)}};

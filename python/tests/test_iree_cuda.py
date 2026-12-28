@@ -7,7 +7,7 @@ from gpu_test_utils import cuda_gpu_required
 from kashi.iree_cuda import create_cuda_kernel
 
 
-def _write_manifest(directory, arguments, alignments, block, constants=0, offsets=()):
+def _write_manifest(directory, arguments, alignments, block, constants=0):
     record = {
         "file": "kernel_0.ptx",
         "entry": "linked_entry",
@@ -15,7 +15,6 @@ def _write_manifest(directory, arguments, alignments, block, constants=0, offset
         "arguments": arguments,
         "binding_alignments": alignments,
         "constant_count": constants,
-        "offset_words": offsets,
         "workgroup_size": [block, 1, 1],
         "local_memory_bytes": 0,
         "grid": [1, 1, 1],
@@ -26,8 +25,7 @@ def _write_manifest(directory, arguments, alignments, block, constants=0, offset
 
 
 @cuda_gpu_required
-def test_direct_ptx_uses_independent_output_offset_and_current_stream(tmp_path):
-    """Zero the separate output's byte offset, not its element count."""
+def test_direct_ptx_uses_scalar_size_and_current_stream(tmp_path):
     _write_manifest(
         tmp_path,
         [
@@ -37,8 +35,7 @@ def test_direct_ptx_uses_independent_output_offset_and_current_stream(tmp_path):
         ],
         [64, 64],
         block=128,
-        constants=4,
-        offsets=[0, 1],
+        constants=2,
     )
     (tmp_path / "kernel_0.ptx").write_text("""
 .version 7.0
@@ -47,34 +44,25 @@ def test_direct_ptx_uses_independent_output_offset_and_current_stream(tmp_path):
 .visible .entry linked_entry(
   .param .u64 .ptr .global .align 16 input,
   .param .u64 .ptr .global .align 16 output,
-  .param .b32 offset_lo,
-  .param .b32 offset_hi,
   .param .b32 size_lo,
   .param .b32 size_hi
 ) .maxntid 128, 1, 1 {
   .reg .pred %p;
-  .reg .b32 %r<4>;
-  .reg .b64 %rd<8>;
+  .reg .b32 %r<2>;
+  .reg .b64 %rd<6>;
   .reg .f32 %f<2>;
   ld.param.u64 %rd1, [input];
   ld.param.u64 %rd2, [output];
-  ld.param.u32 %r1, [offset_lo];
-  ld.param.u32 %r2, [offset_hi];
-  ld.param.u32 %r3, [size_lo];
+  ld.param.u32 %r1, [size_lo];
   mov.u32 %r0, %tid.x;
-  setp.ge.u32 %p, %r0, %r3;
+  setp.ge.u32 %p, %r0, %r1;
   @%p bra DONE;
-  cvt.u64.u32 %rd3, %r1;
-  cvt.u64.u32 %rd4, %r2;
-  shl.b64 %rd4, %rd4, 32;
-  or.b64 %rd3, %rd3, %rd4;
-  mul.wide.u32 %rd5, %r0, 4;
-  add.u64 %rd6, %rd1, %rd5;
-  add.u64 %rd7, %rd2, %rd3;
-  add.u64 %rd7, %rd7, %rd5;
-  ld.global.f32 %f0, [%rd6];
+  mul.wide.u32 %rd3, %r0, 4;
+  add.u64 %rd4, %rd1, %rd3;
+  add.u64 %rd5, %rd2, %rd3;
+  ld.global.f32 %f0, [%rd4];
   add.f32 %f1, %f0, %f0;
-  st.global.f32 [%rd7], %f1;
+  st.global.f32 [%rd5], %f1;
 DONE:
   ret;
 }

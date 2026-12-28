@@ -63,7 +63,6 @@ class _Export:
     arguments: tuple[_Tensor | _Scalar, ...]
     binding_alignments: tuple[int, ...]
     constant_count: int
-    offset_words: tuple[int, ...]
     workgroup_size: _XYZ
     local_memory_bytes: int
     grid: _XYZ | _DynamicGrid
@@ -145,12 +144,8 @@ def _decode(raw, backend, executable, export):
         if alignment & (alignment - 1):
             _invalid(label, "binding_alignments")
     count = integer(raw.get("constant_count"), "constant_count")
-    offsets = array(raw.get("offset_words"), "offset_words")
-    previous = -1
-    for offset in offsets:
-        previous = integer(offset, "offset_words", previous + 1, count - 1)
-    if words + len(offsets) != count:
-        _invalid(label, "constant_count or offset_words for scalar arguments")
+    if words != count:
+        _invalid(label, "constant_count for scalar arguments")
     block = xyz(raw.get("workgroup_size"), "workgroup_size", 1)
     shared = integer(
         raw.get("local_memory_bytes"),
@@ -178,7 +173,6 @@ def _decode(raw, backend, executable, export):
         tuple(arguments),
         tuple(aligns),
         count,
-        tuple(offsets),
         block,
         shared,
         grid,
@@ -350,10 +344,6 @@ def _create_kernel(record, evaluate_grid, image, launch):
     qualified = record.qualified
     arguments = record.arguments
     aligns = record.binding_alignments
-    offset_words = set(record.offset_words)
-    scalar_slots = tuple(
-        i for i in range(record.constant_count) if i not in offset_words
-    )
 
     def kernel(
         *args,
@@ -380,15 +370,13 @@ def _create_kernel(record, evaluate_grid, image, launch):
         if len(arguments) < len(args):
             _unsupported(label, "flow argument count")
         bindings, dynamic_dims = [], []
-        constants = [0] * record.constant_count
-        slots = iter(scalar_slots)
+        constants = []
         device = None
         for arg, specification in zip(args, arguments):
             if isinstance(specification, _Scalar):
                 if isinstance(arg, torch.Tensor):
                     _unsupported(label, f"{specification.scalar} scalar tensor")
-                for word in _pack_scalar(arg, specification.scalar, label):
-                    constants[next(slots)] = word
+                constants.extend(_pack_scalar(arg, specification.scalar, label))
                 continue
             if not isinstance(arg, torch.Tensor):
                 _unsupported(label, f"non-tensor binding {specification}")

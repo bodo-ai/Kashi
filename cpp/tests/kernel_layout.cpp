@@ -170,18 +170,11 @@ TEST_CASE_METHOD(LayoutFixture,
       builtin.module {
         func.func @stable(%n: i32, %a: !stream.binding {stream.alignment = 16 : index},
                           %lo: i32, %b: !stream.binding {stream.alignment = 8 : i64},
-                          %hi: i32, %x: i32, %y: i32) {
+                          %hi: i32) {
           %zero = arith.constant 0 : index
-          %bits = arith.constant 32 : i64
-          %low = arith.extui %lo : i32 to i64
-          %high = arith.extui %hi : i32 to i64
-          %shift = arith.shli %high, %bits : i64
-          %pair = arith.ori %low, %shift : i64
-          %offset = arith.index_castui %pair : i64 to index
           %size = arith.index_cast %n : i32 to index
-          %v:2 = util.assume.int %size<umin = 0>, %offset[<udiv = 8>, <udiv = 16>] : index, index
-          %input = stream.binding.subspan %a[%zero] : !stream.binding -> !iree_tensor_ext.dispatch.tensor<readonly:tensor<?xf32>>{%v#0}
-          %output = stream.binding.subspan %b[%v#1] : !stream.binding -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<?xf32>>{%v#0}
+          %input = stream.binding.subspan %a[%zero] : !stream.binding -> !iree_tensor_ext.dispatch.tensor<readonly:tensor<?xf32>>{%size}
+          %output = stream.binding.subspan %b[%zero] : !stream.binding -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<?xf32>>{%size}
           return
         }
       }
@@ -189,8 +182,7 @@ TEST_CASE_METHOD(LayoutFixture,
   )mlir");
   REQUIRE(succeeded(kashi::collectStream(*module, kernel)));
   CHECK(kernel.alignments == std::vector<uint64_t>{16, 8});
-  CHECK(kernel.constantWordCount == 5);
-  CHECK(kernel.bufferOffsetWordIndices == std::vector<uint32_t>{1, 2});
+  CHECK(kernel.constantWordCount == 3);
 }
 
 TEST_CASE_METHOD(LayoutFixture,
@@ -218,7 +210,6 @@ TEST_CASE_METHOD(LayoutFixture,
   CHECK(kernels[0].constantWordCount == 0);
   CHECK(kernels[1].alignments.empty());
   CHECK(kernels[1].constantWordCount == 3);
-  CHECK(kernels[1].bufferOffsetWordIndices.empty());
 }
 
 TEST_CASE_METHOD(LayoutFixture, "Stream preserves positive alignment limits",
@@ -300,44 +291,18 @@ TEST_CASE_METHOD(LayoutFixture,
                tensor, "ambiguous Stream function");
 }
 
-TEST_CASE_METHOD(LayoutFixture, "Repeated offset uses share one zero-fill word",
-                 "[iree][layout]") {
-  KernelIdentity kernel{
-      "example",
-      "entry",
-      "stable",
-      {TensorArgument{ElementKind::I32, TensorAccess::ReadOnly, {4}},
-       TensorArgument{ElementKind::I32, TensorAccess::WriteOnly, {4}}}};
-  auto module = parse(R"mlir(
-    stream.executable private @example {
-      builtin.module {
-        func.func @stable(%a: !stream.binding, %n: i32, %b: !stream.binding) {
-          %four = arith.constant 4 : i32
-          %scaled = arith.muli %n, %four : i32
-          %base = arith.index_castui %scaled : i32 to index
-          %other = arith.addi %base, %base : index
-          %input = stream.binding.subspan %a[%base] : !stream.binding -> !iree_tensor_ext.dispatch.tensor<readonly:tensor<4xi32>>
-          %output = stream.binding.subspan %b[%other] : !stream.binding -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<4xi32>>
-          return
-        }
-      }
-    }
-  )mlir");
-  REQUIRE(succeeded(kashi::collectStream(*module, kernel)));
-  CHECK(kernel.constantWordCount == 1);
-  CHECK(kernel.bufferOffsetWordIndices == std::vector<uint32_t>{0});
-}
-
-TEST_CASE_METHOD(LayoutFixture, "Stream rejects nonzero and unproven offsets",
+TEST_CASE_METHOD(LayoutFixture, "Stream rejects nonzero and dynamic offsets",
                  "[iree][layout]") {
   KernelIdentity tensor{
       "example",
       "entry",
       "stable",
-      {TensorArgument{ElementKind::F32, TensorAccess::ReadOnly, {4}}}};
+      {TensorArgument{ElementKind::F32, TensorAccess::ReadOnly, {4}},
+       ScalarKind::I32}};
   for (const char *expression :
-       {"arith.constant 4 : index", "arith.addi %word, %four : index",
-        "arith.divui %word, %four : index", "arith.shli %word, %width : index",
+       {"arith.constant 4 : index", "arith.index_castui %n : i32 to index",
+        "arith.addi %word, %four : index", "arith.divui %word, %four : index",
+        "arith.shli %word, %width : index",
         "arith.shli %four, %four : index"}) {
     CAPTURE(expression);
     rejectStream(std::string(R"mlir(
@@ -354,39 +319,7 @@ TEST_CASE_METHOD(LayoutFixture, "Stream rejects nonzero and unproven offsets",
             }
           }
         })mlir",
-                 tensor, "cannot prove a zero Stream binding offset");
-  }
-}
-
-TEST_CASE_METHOD(LayoutFixture,
-                 "Stream offset words cannot affect payload or shape",
-                 "[iree][layout]") {
-  KernelIdentity tensor{
-      "example",
-      "entry",
-      "stable",
-      {TensorArgument{ElementKind::F32, TensorAccess::ReadOnly, {-1}}}};
-  for (const char *extra :
-       {"%v = arith.addi %n, %n : i32", "%v = arith.addi %index, %one : index",
-        "%v = arith.addi %pair#0, %one : index",
-        "%v = stream.binding.subspan %a[%pair#0] : !stream.binding -> "
-        "!iree_tensor_ext.dispatch.tensor<readonly:tensor<?xf32>>{%pair#0}"}) {
-    CAPTURE(extra);
-    rejectStream(std::string(R"mlir(
-        stream.executable private @example {
-          builtin.module {
-            func.func @stable(%a: !stream.binding, %n: i32) {
-              %one = arith.constant 1 : index
-              %index = arith.index_cast %n : i32 to index
-              %pair:2 = util.assume.int %index<udiv = 4>, %one<umin = 1> : index, index
-              %input = stream.binding.subspan %a[%pair#0] : !stream.binding -> !iree_tensor_ext.dispatch.tensor<readonly:tensor<?xf32>>{%pair#1}
-              )mlir") +
-                     extra + R"mlir(
-              return
-            }
-          }
-        })mlir",
-                 tensor, "Stream offset also used");
+                 tensor, "expected a zero Stream binding offset");
   }
 }
 } // namespace

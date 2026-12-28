@@ -628,8 +628,7 @@ TEST_CASE("CPU manifest resolves both exports from a shared library") {
         {TensorArgument{ElementKind::F32, TensorAccess::ReadOnly, {-1, 8}},
          ScalarKind::Index},
         {16},
-        3,
-        {1}},
+        2},
        {"original", "first", "fixture_dispatch_first"}})));
   auto json = llvm::json::parse(artifacts.read("kernel_manifest.json"));
   REQUIRE(static_cast<bool>(json));
@@ -650,8 +649,7 @@ TEST_CASE("CPU manifest resolves both exports from a shared library") {
   CHECK(first->getArray("binding_alignments")->empty());
   CHECK(first->getInteger("constant_count") == 0);
   CHECK(second->getArray("binding_alignments")->front().getAsInteger() == 16);
-  CHECK(second->getInteger("constant_count") == 3);
-  CHECK(second->getArray("offset_words")->front().getAsInteger() == 1);
+  CHECK(second->getInteger("constant_count") == 2);
   auto *arguments = second->getArray("arguments");
   REQUIRE(arguments);
   REQUIRE(arguments->size() == 2);
@@ -678,10 +676,9 @@ TEST_CASE("CPU manifest rejects inconsistent linked dispatch records") {
       {ScalarKind::I64,
        TensorArgument{ElementKind::F32, TensorAccess::WriteOnly, {8}}},
       {16},
-      3,
-      {1}};
+      2};
   SECTION("binding count") { record.alignments.clear(); }
-  SECTION("constant word count") { record.constantWordCount = 2; }
+  SECTION("constant word count") { record.constantWordCount = 3; }
   SECTION("bad stream alignment") { record.alignments[0] = 12; }
   SECTION("unmatched symbol") { record.stableName = "missing"; }
   REQUIRE(mlir::failed(
