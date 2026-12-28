@@ -1,6 +1,6 @@
 // Shared matching, scalar construction, and cleanup helpers for compiler
 // passes. Alias and escape proofs also track observable tensor storage and
-// metadata; see [partitioning](../../specs/partitioning.md) for the surrounding
+// metadata; see [partitioning](../../docs/partitioning.md) for the surrounding
 // policy.
 
 #pragma once

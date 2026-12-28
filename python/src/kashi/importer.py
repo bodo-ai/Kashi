@@ -319,7 +319,7 @@ def _keep_strided_dtype_changes_in_driver(graph: torch.fx.Graph) -> None:
     A transpose or a slice can leave noncontiguous data.
     Passing noncontiguous storage as ordinary dense storage would
     give a kernel the wrong element addresses unless it were explicitly repacked.
-    See [partitioning](../../../specs/partitioning.md), sections "Tensor layout
+    See [partitioning](../../../docs/partitioning.md), sections "Tensor layout
     and storage semantics" and "Noncontiguous dtype changes".
 
     Rewrite the conversion itself as ``_to_copy``, an operation the partitioner
