@@ -20,7 +20,6 @@ namespace {
 using namespace mlir;
 using namespace mlir::iree_compiler;
 using Catch::Matchers::ContainsSubstring;
-using kashi::ElementKind;
 using kashi::KernelIdentity;
 using kashi::ScalarKind;
 using kashi::TensorAccess;
@@ -95,7 +94,7 @@ TEST_CASE_METHOD(LayoutFixture, "Flow aliases retain ordered typed arguments",
     REQUIRE(args.size() == 7);
     const auto &input = std::get<TensorArgument>(args[0]);
     CHECK(input.access == TensorAccess::ReadOnly);
-    CHECK(input.element == ElementKind::BF16);
+    CHECK(input.element == "bf16");
     CHECK(input.shape == std::vector<int64_t>{2, -1, 0});
     CHECK(std::get<ScalarKind>(args[1]) == ScalarKind::I32);
     CHECK(std::get<ScalarKind>(args[2]) == ScalarKind::F32);
@@ -103,27 +102,19 @@ TEST_CASE_METHOD(LayoutFixture, "Flow aliases retain ordered typed arguments",
     CHECK(std::get<ScalarKind>(args[4]) == ScalarKind::Index);
     const auto &inout = std::get<TensorArgument>(args[5]);
     CHECK(inout.access == TensorAccess::ReadWrite);
-    CHECK(inout.element == ElementKind::UI16);
+    CHECK(inout.element == "ui16");
     CHECK(inout.shape.empty());
     const auto &output = std::get<TensorArgument>(args[6]);
     CHECK(output.access == TensorAccess::WriteOnly);
-    CHECK(output.element == ElementKind::I8);
+    CHECK(output.element == "i8");
   }
 }
 
 TEST_CASE_METHOD(LayoutFixture,
                  "Flow preserves tensor integer signedness and precision",
                  "[iree][layout]") {
-  constexpr std::pair<const char *, ElementKind> kinds[] = {
-      {"i1", ElementKind::I1},     {"i8", ElementKind::I8},
-      {"i16", ElementKind::I16},   {"i32", ElementKind::I32},
-      {"i64", ElementKind::I64},   {"ui8", ElementKind::UI8},
-      {"ui16", ElementKind::UI16}, {"ui32", ElementKind::UI32},
-      {"ui64", ElementKind::UI64}, {"f16", ElementKind::F16},
-      {"bf16", ElementKind::BF16}, {"f32", ElementKind::F32},
-      {"f64", ElementKind::F64},
-  };
-  for (auto [kind, expected] : kinds) {
+  for (const char *kind : {"i1", "i8", "i16", "i32", "i64", "ui8", "ui16",
+                           "ui32", "ui64", "f16", "bf16", "f32", "f64"}) {
     CAPTURE(kind);
     auto kernels = identify(std::string(R"mlir(
         flow.executable private @example {
@@ -134,7 +125,7 @@ TEST_CASE_METHOD(LayoutFixture,
     REQUIRE(kernels.size() == 1);
     REQUIRE(kernels.front().arguments.size() == 1);
     const auto &arg = kernels.front().arguments.front();
-    CHECK(std::get<TensorArgument>(arg).element == expected);
+    CHECK(std::get<TensorArgument>(arg).element == kind);
   }
 }
 
@@ -161,10 +152,8 @@ TEST_CASE_METHOD(LayoutFixture,
       "example",
       "entry",
       "stable",
-      {TensorArgument{ElementKind::F32, TensorAccess::ReadOnly, {-1}},
-       ScalarKind::I32,
-       TensorArgument{ElementKind::F32, TensorAccess::WriteOnly, {-1}},
-       ScalarKind::I64}};
+      {TensorArgument{"f32", TensorAccess::ReadOnly, {-1}}, ScalarKind::I32,
+       TensorArgument{"f32", TensorAccess::WriteOnly, {-1}}, ScalarKind::I64}};
   auto module = parse(R"mlir(
     stream.executable private @example {
       builtin.module {
@@ -192,7 +181,7 @@ TEST_CASE_METHOD(LayoutFixture,
       {"a",
        "entry",
        "tensor",
-       {TensorArgument{ElementKind::I1, TensorAccess::ReadWrite, {4}}}},
+       {TensorArgument{"i1", TensorAccess::ReadWrite, {4}}}},
       {"b", "entry", "scalar", {ScalarKind::Index, ScalarKind::F32}}};
   auto module = parse(R"mlir(
     stream.executable private @b {
@@ -214,12 +203,11 @@ TEST_CASE_METHOD(LayoutFixture,
 
 TEST_CASE_METHOD(LayoutFixture, "Stream preserves positive alignment limits",
                  "[iree][layout]") {
-  KernelIdentity kernel{
-      "example",
-      "entry",
-      "stable",
-      {TensorArgument{ElementKind::F32, TensorAccess::ReadOnly, {4}},
-       TensorArgument{ElementKind::F32, TensorAccess::WriteOnly, {4}}}};
+  KernelIdentity kernel{"example",
+                        "entry",
+                        "stable",
+                        {TensorArgument{"f32", TensorAccess::ReadOnly, {4}},
+                         TensorArgument{"f32", TensorAccess::WriteOnly, {4}}}};
   auto module = parse(R"mlir(
     stream.executable private @example {
       builtin.module {
@@ -237,11 +225,10 @@ TEST_CASE_METHOD(LayoutFixture, "Stream preserves positive alignment limits",
 TEST_CASE_METHOD(LayoutFixture,
                  "Stream rejects malformed alignments and signatures",
                  "[iree][layout]") {
-  KernelIdentity tensor{
-      "example",
-      "entry",
-      "stable",
-      {TensorArgument{ElementKind::F32, TensorAccess::ReadOnly, {4}}}};
+  KernelIdentity tensor{"example",
+                        "entry",
+                        "stable",
+                        {TensorArgument{"f32", TensorAccess::ReadOnly, {4}}}};
   for (const char *alignment :
        {"3 : index", "0 : i32", "-8 : i64", "-2147483648 : i32",
         "-9223372036854775808 : i64", "8 : i16", "\"16\""}) {
@@ -297,8 +284,7 @@ TEST_CASE_METHOD(LayoutFixture, "Stream rejects nonzero and dynamic offsets",
       "example",
       "entry",
       "stable",
-      {TensorArgument{ElementKind::F32, TensorAccess::ReadOnly, {4}},
-       ScalarKind::I32}};
+      {TensorArgument{"f32", TensorAccess::ReadOnly, {4}}, ScalarKind::I32}};
   for (const char *expression :
        {"arith.constant 4 : index", "arith.index_castui %n : i32 to index",
         "arith.addi %word, %four : index", "arith.divui %word, %four : index",

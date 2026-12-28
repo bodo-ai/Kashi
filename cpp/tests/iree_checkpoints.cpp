@@ -29,7 +29,6 @@
 
 namespace {
 namespace fs = std::filesystem;
-using kashi::ElementKind;
 using kashi::IreeBackend;
 using kashi::ScalarKind;
 using kashi::TensorAccess;
@@ -625,7 +624,7 @@ TEST_CASE("CPU manifest resolves both exports from a shared library") {
       {{"original",
         "second",
         "fixture_dispatch_second",
-        {TensorArgument{ElementKind::F32, TensorAccess::ReadOnly, {-1, 8}},
+        {TensorArgument{"f32", TensorAccess::ReadOnly, {-1, 8}},
          ScalarKind::Index},
         {16}},
        {"original", "first", "fixture_dispatch_first"}})));
@@ -646,9 +645,7 @@ TEST_CASE("CPU manifest resolves both exports from a shared library") {
   CHECK(first->getString("file") == cpuImageName);
   CHECK(second->getString("file") == cpuImageName);
   CHECK(first->getArray("binding_alignments")->empty());
-  CHECK(first->getInteger("constant_count") == 0);
   CHECK(second->getArray("binding_alignments")->front().getAsInteger() == 16);
-  CHECK(second->getInteger("constant_count") == 2);
   auto *arguments = second->getArray("arguments");
   REQUIRE(arguments);
   REQUIRE(arguments->size() == 2);
@@ -672,8 +669,7 @@ TEST_CASE("CPU manifest rejects inconsistent linked dispatch records") {
       "original",
       "second",
       "fixture_dispatch_second",
-      {ScalarKind::I64,
-       TensorArgument{ElementKind::F32, TensorAccess::WriteOnly, {8}}},
+      {ScalarKind::I64, TensorArgument{"f32", TensorAccess::WriteOnly, {8}}},
       {16}};
   SECTION("binding count") { record.alignments.clear(); }
   SECTION("constant word count") {

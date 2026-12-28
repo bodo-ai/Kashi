@@ -9,6 +9,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Matchers.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLExtras.h"
 
 namespace kashi {
 using namespace mlir;
@@ -50,45 +51,45 @@ std::optional<ScalarKind> scalarKind(Type type) {
   return std::nullopt;
 }
 
-std::optional<ElementKind> elementKind(Type type) {
+std::optional<StringRef> elementKind(Type type) {
   if (type.isSignlessInteger(1)) {
-    return ElementKind::I1;
+    return "i1";
   }
   if (type.isSignlessInteger(8)) {
-    return ElementKind::I8;
+    return "i8";
   }
   if (type.isSignlessInteger(16)) {
-    return ElementKind::I16;
+    return "i16";
   }
   if (type.isSignlessInteger(32)) {
-    return ElementKind::I32;
+    return "i32";
   }
   if (type.isSignlessInteger(64)) {
-    return ElementKind::I64;
+    return "i64";
   }
   if (type.isUnsignedInteger(8)) {
-    return ElementKind::UI8;
+    return "ui8";
   }
   if (type.isUnsignedInteger(16)) {
-    return ElementKind::UI16;
+    return "ui16";
   }
   if (type.isUnsignedInteger(32)) {
-    return ElementKind::UI32;
+    return "ui32";
   }
   if (type.isUnsignedInteger(64)) {
-    return ElementKind::UI64;
+    return "ui64";
   }
   if (type.isF16()) {
-    return ElementKind::F16;
+    return "f16";
   }
   if (type.isBF16()) {
-    return ElementKind::BF16;
+    return "bf16";
   }
   if (type.isF32()) {
-    return ElementKind::F32;
+    return "f32";
   }
   if (type.isF64()) {
-    return ElementKind::F64;
+    return "f64";
   }
   return std::nullopt;
 }
@@ -128,12 +129,11 @@ LogicalResult readLayout(func::FuncOp function, KernelIdentity &identity) {
     return failure();
   }
 
-  size_t bindings = 0, words = 0;
-  for (const auto &argument : identity.arguments) {
-    if (std::holds_alternative<TensorArgument>(argument)) {
-      ++bindings;
-    }
-  }
+  size_t words = 0;
+  size_t bindings =
+      llvm::count_if(identity.arguments, [](const KernelArgument &arg) {
+        return std::holds_alternative<TensorArgument>(arg);
+      });
   identity.alignments.reserve(bindings);
   for (BlockArgument argument : entry.getArguments()) {
     auto attr =

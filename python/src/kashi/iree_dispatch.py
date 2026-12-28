@@ -47,7 +47,6 @@ class _Scalar:
 
 @dataclass(frozen=True, slots=True)
 class _DynamicGrid:
-    file: str
     entry: str
     workload_count: int
 
@@ -68,7 +67,11 @@ class _Export:
 
     @property
     def constant_count(self):
-        return _constant_words(self.arguments)
+        return sum(
+            _SCALAR_WORDS[arg.scalar]
+            for arg in self.arguments
+            if isinstance(arg, _Scalar)
+        )
 
     @property
     def qualified(self):
@@ -89,11 +92,8 @@ class _Export:
         stable = reader.text(raw, "stable")
         file = reader.text(raw, "file")
         entry = reader.text(raw, "entry")
-        arguments, bindings = reader.arguments(raw.get("arguments"))
-        alignments = reader.binding_alignments(raw.get("binding_alignments"), bindings)
-        count = reader.integer(raw.get("constant_count"), "constant_count")
-        if count != _constant_words(arguments):
-            _invalid(reader.label, "constant_count for scalar arguments")
+        arguments = reader.arguments(raw.get("arguments"))
+        bindings = sum(isinstance(arg, _Tensor) for arg in arguments)
         return cls(
             backend=backend,
             executable=executable,
@@ -102,19 +102,17 @@ class _Export:
             file=file,
             entry=entry,
             arguments=arguments,
-            binding_alignments=alignments,
+            binding_alignments=reader.binding_alignments(
+                raw.get("binding_alignments"), bindings
+            ),
             workgroup_size=reader.xyz(raw.get("workgroup_size"), "workgroup_size", 1),
-            local_memory_bytes=reader.local_memory(
-                raw.get("local_memory_bytes"), backend
+            local_memory_bytes=reader.integer(
+                raw.get("local_memory_bytes"),
+                "local_memory_bytes",
+                maximum=(1 << 31) - 1 if backend == "cuda" else _UINT32_MAX,
             ),
             grid=reader.grid(raw.get("grid")),
         )
-
-
-def _constant_words(arguments):
-    return sum(
-        _SCALAR_WORDS[arg.scalar] for arg in arguments if isinstance(arg, _Scalar)
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,7 +144,6 @@ class _ManifestReader:
 
     def arguments(self, value):
         arguments = []
-        bindings = 0
         for i, arg in enumerate(self.array(value, "arguments")):
             field = f"arguments[{i}]"
             if not isinstance(arg, dict):
@@ -168,8 +165,7 @@ class _ManifestReader:
                     if dim is not None:
                         self.integer(dim, field + ".shape", maximum=_INT64_MAX)
                 arguments.append(_Tensor(access, tuple(shape), element))
-                bindings += 1
-        return tuple(arguments), bindings
+        return tuple(arguments)
 
     def binding_alignments(self, value, bindings):
         aligns = self.array(value, "binding_alignments")
@@ -181,19 +177,9 @@ class _ManifestReader:
                 _invalid(self.label, "binding_alignments")
         return tuple(aligns)
 
-    def local_memory(self, value, backend):
-        return self.integer(
-            value,
-            "local_memory_bytes",
-            maximum=(1 << 31) - 1 if backend == "cuda" else _UINT32_MAX,
-        )
-
     def grid(self, grid):
         if isinstance(grid, dict):
-            if grid.get("file") != "grid.bc":
-                _invalid(self.label, "grid.file")
             return _DynamicGrid(
-                grid["file"],
                 self.text(grid, "entry", "grid."),
                 self.integer(grid.get("workload_count"), "grid.workload_count"),
             )
@@ -252,11 +238,11 @@ class _KernelManifest:
         if grid.entry not in self._functions:
             try:
                 if self._grid_module is None:
-                    self._grid_module = _native._GridModule(self.directory / grid.file)
+                    self._grid_module = _native._GridModule(self.directory / "grid.bc")
                 address = self._grid_module.lookup(grid.entry)
             except RuntimeError as error:
                 raise RuntimeError(
-                    f"{record.label}: cannot load grid {grid.file} entry {grid.entry}: {error}"
+                    f"{record.label}: cannot load grid grid.bc entry {grid.entry}: {error}"
                 ) from error
             self._functions[grid.entry] = _GridABI(address)
         return _GridFunction(

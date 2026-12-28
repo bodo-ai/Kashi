@@ -232,13 +232,10 @@ TEST_CASE("HAL host grids preserve IREE arithmetic for valid workloads") {
   REQUIRE(succeeded(grids.compile()));
   CHECK(isa<HAL::ReturnOp>(original.getWorkgroupCountBody()->getTerminator()));
   CHECK(std::get<Counts>(grids.records.front().grid) == Counts{4, 2, 2});
-  const auto &file = std::get<kashi::DynamicGrid>(grids.records[1].grid).file;
-  REQUIRE(file == "grid.bc");
-  kashi::GridModule module(grids.dir / file);
+  kashi::GridModule module(grids.dir / "grid.bc");
   REQUIRE_THROWS_AS(module.lookup("missing_grid"), std::runtime_error);
   auto run = [&](size_t i, std::array<int64_t, 2> input) {
     const auto &grid = std::get<kashi::DynamicGrid>(grids.records[i].grid);
-    REQUIRE(grid.file == file);
     REQUIRE(grid.workloadArgCount == 2);
     auto fn = module.lookup(grid.entry);
     Counts result{};

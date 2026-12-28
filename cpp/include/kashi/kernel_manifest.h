@@ -14,26 +14,10 @@ namespace kashi {
 
 enum class ScalarKind { I32, F32, I64, Index };
 
-enum class ElementKind {
-  F64,
-  F32,
-  F16,
-  BF16,
-  I1,
-  I8,
-  UI8,
-  I16,
-  UI16,
-  I32,
-  UI32,
-  I64,
-  UI64
-};
-
 enum class TensorAccess { ReadOnly, WriteOnly, ReadWrite };
 
 struct TensorArgument {
-  ElementKind element;
+  llvm::StringRef element;
   TensorAccess access;
   std::vector<int64_t> shape;
 };
@@ -41,8 +25,6 @@ struct TensorArgument {
 using KernelArgument = std::variant<ScalarKind, TensorArgument>;
 
 struct DynamicGrid {
-  // File containing the function to compute the grid size
-  std::string file;
   // Symbol to compute the grid size
   std::string entry;
   // How many args to pass to the grid size function

@@ -86,7 +86,7 @@ LogicalResult extractGridFunction(ModuleOp host,
       b.clone(op, mapping);
     }
   }
-  identity.grid = DynamicGrid{gridBitcode, std::move(entry), workloads.size()};
+  identity.grid = DynamicGrid{std::move(entry), workloads.size()};
   return success();
 }
 

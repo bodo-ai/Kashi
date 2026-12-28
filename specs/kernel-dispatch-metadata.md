@@ -49,11 +49,9 @@ Keep the nested `manifest[executable][export]` lookup and `stable`, `file`, `ent
     {"access": "writeonly", "shape": [null], "element": "f32"}
   ],
   "binding_alignments": [16, 8],
-  "constant_count": 1,
   "workgroup_size": [64, 1, 1],
   "local_memory_bytes": 0,
   "grid": {
-    "file": "grid.bc",
     "entry": "kashi_grid_0",
     "workload_count": 1
   }
@@ -62,7 +60,7 @@ Keep the nested `manifest[executable][export]` lookup and `stable`, `file`, `ent
 
 - `arguments` follows the Flow function, including trailing output bindings. A tensor has access `readonly`, `writeonly` or `readwrite`, nonnegative static extents or `null` for dynamic extents, and a supported element kind. Preserve the existing signless integer dtype rules. Scalars are `i32`, `f32`, `i64` or `index`.
 - `binding_alignments` has one positive power-of-two byte value per physical binding. Its length is the binding count; do not store a second count. Check it against both the tensor signature and the backend ABI. Use `[]` for no bindings. Merge valid Stream and target requirements by taking the stronger alignment at each ordinal. Use `1` only when neither imposes a stronger requirement.
-- `constant_count` counts packed 32-bit words. Pack them in Flow scalar order: one word for `i32` or `f32`, two low-word-first for `i64` or `index`. The number of available slots must match exactly. Dynamic dimension metadata does not add scalar words.
+- Derive the number of packed 32-bit words from `arguments`. Pack them in Flow scalar order: one word for `i32` or `f32`, two low-word-first for `i64` or `index`. The number of available slots must match exactly. Dynamic dimension metadata does not add scalar words.
 - For Stream arguments `(binding, i32, binding)`, binding 1 is the third argument and requires eight-byte alignment. The scalar occupies word 0.
 
 ### Static and dynamic grids
@@ -72,7 +70,7 @@ Keep the nested `manifest[executable][export]` lookup and `stable`, `file`, `ent
 At ExecutableTargets, use the HAL export's `getWorkgroupCountBody()` and inspect the typed block arguments and `hal.return`. Require a leading `!hal.device`, followed by index workloads, and exactly three index results. Reject a missing region, a used device argument, external captures or side effects. Never substitute a dummy device or guess a grid.
 
 - **Static:** If MLIR proves all three results constant, validate and store them directly. Do not emit a function for that export. If all grids are static, skip bitcode emission and JIT creation entirely.
-- **Dynamic:** Clone the calculation into a `func.func` in a separate host module using SSA mapping. Omit the unused device argument, preserve workload order and replace `hal.return` with `func.return`. Derive a unique C entry name from the stable export identity, not the linked kernel symbol. `workload_count` is the number of index arguments, excluding the device.
+- **Dynamic:** All dynamic entries share `grid.bc` in the artifact directory. Clone the calculation into a `func.func` in a separate host module using SSA mapping. Omit the unused device argument, preserve workload order and replace `hal.return` with `func.return`. Derive a unique C entry name from the stable export identity, not the linked kernel symbol. `workload_count` is the number of index arguments, excluding the device.
 
 Lower the host module through MLIR's affine and arithmetic conversions to LLVM IR. Serialize the module as `grid.bc` without generating native code. Resume the original IREE invocation with its HAL regions unchanged. Fail compilation before manifest publication if lowering or emission fails; never fall back to interpreting the region.
 

@@ -3,7 +3,6 @@
 #include "kernel_manifest_detail.h"
 
 #include <algorithm>
-#include <optional>
 
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #ifdef KASHI_ENABLE_ROCM_CODEGEN
@@ -101,14 +100,13 @@ FailureOr<std::vector<KernelIdentity>> identifyKernels(ModuleOp module) {
 }
 
 namespace {
-FailureOr<uint64_t> validateGpuParameter(LLVM::LLVMFuncOp kernel,
-                                         IreeBackend backend, unsigned index,
-                                         bool isBinding) {
+LogicalResult validateGpuParameter(LLVM::LLVMFuncOp kernel, IreeBackend backend,
+                                   unsigned index, bool isBinding,
+                                   uint64_t &requiredAlignment) {
   using Dialect = LLVM::LLVMDialect;
   constexpr unsigned globalAddressSpace = 1;
   auto signature = cast<FunctionOpInterface>(kernel.getOperation());
   auto param = kernel.getFunctionType().getParamType(index);
-  uint64_t requiredAlignment = 0;
   auto ptr = dyn_cast<LLVM::LLVMPointerType>(param);
   bool validType = isBinding
                        ? ptr && ptr.getAddressSpace() == globalAddressSpace
@@ -142,7 +140,7 @@ FailureOr<uint64_t> validateGpuParameter(LLVM::LLVMFuncOp kernel,
       return kernel.emitError("unsupported GPU parameter attribute ") << name;
     }
   }
-  return requiredAlignment;
+  return success();
 }
 
 LogicalResult collectGpuKernelAbi(IREE::HAL::ExecutableExportOp op,
@@ -173,14 +171,14 @@ LogicalResult collectGpuKernelAbi(IREE::HAL::ExecutableExportOp op,
   }
   for (unsigned index = 0; index < type.getNumParams(); ++index) {
     bool isBinding = index < bindings;
-    std::optional<uint64_t> alignment =
-        validateGpuParameter(kernel, backend, index, isBinding);
-    if (!alignment) {
+    uint64_t alignment = 0;
+    if (failed(validateGpuParameter(kernel, backend, index, isBinding,
+                                    alignment))) {
       return failure();
     }
     if (isBinding) {
       identity.alignments[index] =
-          std::max(identity.alignments[index], *alignment);
+          std::max(identity.alignments[index], alignment);
     }
   }
   return success();
@@ -257,38 +255,6 @@ StringRef manifestName(ScalarKind value) {
   llvm_unreachable("unknown ScalarKind");
 }
 
-StringRef manifestName(ElementKind value) {
-  switch (value) {
-  case ElementKind::I1:
-    return "i1";
-  case ElementKind::I8:
-    return "i8";
-  case ElementKind::I16:
-    return "i16";
-  case ElementKind::I32:
-    return "i32";
-  case ElementKind::I64:
-    return "i64";
-  case ElementKind::UI8:
-    return "ui8";
-  case ElementKind::UI16:
-    return "ui16";
-  case ElementKind::UI32:
-    return "ui32";
-  case ElementKind::UI64:
-    return "ui64";
-  case ElementKind::F16:
-    return "f16";
-  case ElementKind::BF16:
-    return "bf16";
-  case ElementKind::F32:
-    return "f32";
-  case ElementKind::F64:
-    return "f64";
-  }
-  llvm_unreachable("unknown ElementKind");
-}
-
 StringRef manifestName(TensorAccess value) {
   switch (value) {
   case TensorAccess::ReadOnly:
@@ -303,8 +269,7 @@ StringRef manifestName(TensorAccess value) {
 
 llvm::json::Value gridValue(const KernelIdentity &identity) {
   if (auto *dynamic = std::get_if<DynamicGrid>(&identity.grid)) {
-    return llvm::json::Object{{"file", StringRef(dynamic->file)},
-                              {"entry", StringRef(dynamic->entry)},
+    return llvm::json::Object{{"entry", StringRef(dynamic->entry)},
                               {"workload_count", dynamic->workloadArgCount}};
   }
   auto &counts = std::get<std::array<int64_t, 3>>(identity.grid);
@@ -340,7 +305,7 @@ LogicalResult addRecord(ModuleOp module, llvm::json::Object &manifest,
       }
       arguments.push_back(
           llvm::json::Object{{"access", manifestName(tensor.access)},
-                             {"element", manifestName(tensor.element)},
+                             {"element", tensor.element},
                              {"shape", std::move(shape)}});
     }
   }
@@ -358,7 +323,6 @@ LogicalResult addRecord(ModuleOp module, llvm::json::Object &manifest,
       {"stable", identity.stableName},
       {"arguments", std::move(arguments)},
       {"binding_alignments", llvm::json::Array(identity.alignments)},
-      {"constant_count", identity.constantWordCount()},
       {"workgroup_size", llvm::json::Array(identity.workgroupSize)},
       {"local_memory_bytes", identity.workgroupLocalMemoryBytes},
       {"grid", gridValue(identity)}};

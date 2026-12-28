@@ -7,14 +7,13 @@ from gpu_test_utils import cuda_gpu_required
 from kashi.iree_cuda import create_cuda_kernel
 
 
-def _write_manifest(directory, arguments, alignments, block, constants=0):
+def _write_manifest(directory, arguments, alignments, block):
     record = {
         "file": "kernel_0.ptx",
         "entry": "linked_entry",
         "stable": "kashi_kernel_0",
         "arguments": arguments,
         "binding_alignments": alignments,
-        "constant_count": constants,
         "workgroup_size": [block, 1, 1],
         "local_memory_bytes": 0,
         "grid": [1, 1, 1],
@@ -35,7 +34,6 @@ def test_direct_ptx_uses_scalar_size_and_current_stream(tmp_path):
         ],
         [64, 64],
         block=128,
-        constants=2,
     )
     (tmp_path / "kernel_0.ptx").write_text("""
 .version 7.0

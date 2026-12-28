@@ -24,7 +24,6 @@ def _record():
             {"access": "writeonly", "shape": [None], "element": "f32"},
         ],
         "binding_alignments": [64, 16],
-        "constant_count": 2,
         "workgroup_size": [1, 1, 1],
         "local_memory_bytes": 0,
         "grid": [1, 1, 1],
@@ -69,10 +68,6 @@ def test_missing_metadata_requires_recompilation(tmp_path, field):
         ("binding_alignments", [3, 16]),
         ("binding_alignments", [True, 16]),
         ("binding_alignments", [1 << 64, 16]),
-        ("constant_count", 3),
-        ("constant_count", 1),
-        ("constant_count", -1),
-        ("constant_count", 1 << 32),
         ("workgroup_size", [1, 2]),
         ("workgroup_size", [0, 1, 1]),
         ("workgroup_size", [1, 1 << 32, 1]),
@@ -81,12 +76,9 @@ def test_missing_metadata_requires_recompilation(tmp_path, field):
         ("grid", [-1, 0, 0]),
         ("grid", [0, 1 << 32, 1]),
         ("grid", [1, 1, 1.5]),
-        ("grid", {"file": "grid.so", "entry": "grid", "workload_count": 1}),
-        ("grid", {"file": "grid.o", "entry": "grid", "workload_count": 1}),
-        ("grid", {"file": "grid.bc", "entry": "grid"}),
-        ("grid", {"file": "grid.bc", "entry": "grid", "workload_count": -1}),
-        ("grid", {"file": "", "entry": "grid", "workload_count": 1}),
-        ("grid", {"file": "grid.bc", "entry": "", "workload_count": 1}),
+        ("grid", {"entry": "grid"}),
+        ("grid", {"entry": "grid", "workload_count": -1}),
+        ("grid", {"entry": "", "workload_count": 1}),
     ],
 )
 def test_invalid_layout_rejected_before_loading_images(tmp_path, field, value):
@@ -147,7 +139,6 @@ def test_sequential_scalars_tied_bindings_and_output_alignment(tmp_path):
             {"access": "writeonly", "shape": [None], "element": "i8"},
         ],
         binding_alignments=[64, 4096],
-        constant_count=6,
     )
     options = {
         "workload": [],
@@ -179,7 +170,6 @@ def test_scalar_only_dispatch_and_empty_grid(tmp_path):
     fields = {
         "arguments": [{"scalar": "i32"}],
         "binding_alignments": [],
-        "constant_count": 1,
     }
     options = {
         "workload": [],
@@ -216,7 +206,6 @@ def _launch_files(compiled, directory, backend):
     records = [record for group in exports.values() for record in group.values()]
     grids = [record["grid"] for record in records if isinstance(record["grid"], dict)]
     assert len(grids) >= 2 and len(grids) < len(records)
-    assert {grid["file"] for grid in grids} == {"grid.bc"}
     assert len({grid["entry"] for grid in grids}) == len(grids)
     shutil.copy(manifest_path, directory)
     for file in {record["file"] for record in records} | {"grid.bc"}:
@@ -239,7 +228,7 @@ def _launch_files(compiled, directory, backend):
 
 
 def test_grid_bitcode_errors_and_callable_lifetime(tmp_path):
-    grid = {"file": "grid.bc", "entry": "missing_grid", "workload_count": 1}
+    grid = {"entry": "missing_grid", "workload_count": 1}
     _write_manifest(tmp_path, _record() | {"grid": grid})
     manifest = _KernelManifest(tmp_path, "cpu")
     record = manifest.record("original", "alias")

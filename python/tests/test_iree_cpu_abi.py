@@ -131,7 +131,6 @@ def test_missing_grid_bitcode_identifies_export(cpu_relu_artifacts, tmp_path):
     image = record["file"]
     (tmp_path / image).symlink_to(directory / image)
     grid = {
-        "file": "grid.bc",
         "entry": "absent_grid_entry",
         "workload_count": 1,
     }
@@ -141,7 +140,7 @@ def test_missing_grid_bitcode_identifies_export(cpu_relu_artifacts, tmp_path):
     with pytest.raises(RuntimeError, match="cannot load grid") as error:
         iree_cpu.create_cpu_kernel(executable, export, artifact_dir=tmp_path)
     assert f"CPU export {executable}::{export}" in str(error.value)
-    assert grid["file"] in str(error.value)
+    assert "grid.bc" in str(error.value)
     assert grid["entry"] in str(error.value)
 
 
@@ -161,7 +160,7 @@ def test_cpu_image_diagnoses_incompatible_link(
     path = directory / ("absent-image" if fault == "library" else record["file"])
     symbol = "absent_dispatch" if fault == "symbol" else record["entry"]
     bindings = len(record["binding_alignments"]) + (fault == "bindings")
-    constants = record["constant_count"] + (fault == "constants")
+    constants = int(fault == "constants")
     with pytest.raises(error, match=message):
         iree_cpu._cpu_image(path, symbol, bindings, constants, export)
 
