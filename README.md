@@ -39,3 +39,7 @@ See the [Getting Started guide](docs/getting-started.md) for platform requiremen
 |---|---|
 | [Getting Started](docs/getting-started.md) | Installation, configuration, and running Kashi. |
 | [Development](docs/development.md) | Building, testing, profiling, and contributing to Kashi. |
+
+## License
+
+Kashi is licensed under the [Apache License 2.0](LICENSE).

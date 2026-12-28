@@ -598,7 +598,8 @@ def test_qwen38_fp8_gpu_matches_uncompiled(
             )
             assert result.execution_mode == mode
             assert result.hsaco_files if mode == "hip" else result.ptx_files
-            assert result.vmfb_path is not None and result.vmfb_path.is_file()
+            assert result.kernel_manifest.is_file()
+            assert not (result.artifact_dir / "module.vmfb").exists()
             _assert_silu_decomposition(result, decompose=decompose)
             if fp8_gemm_backend == "aiter":
                 assert len(_native_aiter_calls(result.graph)) == len(native_calls)
@@ -755,7 +756,8 @@ def test_qwen38_iree_cpu_matches_uncompiled(qwen38_model_dir, monkeypatch, tmp_p
     def compile_iree(gm, _inputs):
         compilation = compile_iree_fx(gm, output_dir=tmp_path)
         assert compilation.execution_mode == "native"
-        assert compilation.vmfb_path is not None and compilation.vmfb_path.is_file()
+        assert compilation.kernel_manifest.is_file()
+        assert not (compilation.artifact_dir / "module.vmfb").exists()
 
         def run(*args):
             # Require a compiled CPU call during generation, not just warmup.

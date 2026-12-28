@@ -19,7 +19,7 @@ def _partition(source, directory, *, partition_only=False):
     """Compile a fixture and load the native partition and driver artifacts."""
     device = None
     try:
-        device = _native.compile_iree(str(source), str(directory), target="vmvx")
+        device = _native.compile_iree(str(source), str(directory), target="llvm-cpu")
     except RuntimeError as error:
         # These fixtures exercise Torch interfaces that the backend may not lower.
         if not partition_only or "compile through" not in str(error):
