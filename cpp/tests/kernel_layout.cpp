@@ -77,7 +77,8 @@ TEST_CASE_METHOD(LayoutFixture, "Flow aliases retain ordered typed arguments",
             %a: !iree_tensor_ext.dispatch.tensor<readonly:tensor<2x?x0xbf16>>,
             %b: i32, %c: f32, %d: i64, %e: index,
             %f: !iree_tensor_ext.dispatch.tensor<readwrite:tensor<ui16>>,
-            %g: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<8xi8>>) {
+            %g: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<8xi8>>,
+            %h: i1, %i: i8, %j: i16, %k: f16, %l: bf16, %m: f64) {
           return
         }
       }
@@ -91,7 +92,14 @@ TEST_CASE_METHOD(LayoutFixture, "Flow aliases retain ordered typed arguments",
     CHECK(kernel.executable == "example");
     CHECK(kernel.stableName != "kashi_kernel_0");
     const auto &args = kernel.arguments;
-    REQUIRE(args.size() == 7);
+    REQUIRE(args.size() == 13);
+    CHECK(kernel.constantWordCount() == 13);
+    CHECK(std::get<ScalarKind>(args[7]) == ScalarKind::I1);
+    CHECK(std::get<ScalarKind>(args[8]) == ScalarKind::I8);
+    CHECK(std::get<ScalarKind>(args[9]) == ScalarKind::I16);
+    CHECK(std::get<ScalarKind>(args[10]) == ScalarKind::F16);
+    CHECK(std::get<ScalarKind>(args[11]) == ScalarKind::BF16);
+    CHECK(std::get<ScalarKind>(args[12]) == ScalarKind::F64);
     const auto &input = std::get<TensorArgument>(args[0]);
     CHECK(input.access == TensorAccess::ReadOnly);
     CHECK(input.element == "bf16");
@@ -132,7 +140,7 @@ TEST_CASE_METHOD(LayoutFixture,
 TEST_CASE_METHOD(LayoutFixture, "Unsupported Flow argument types fail early",
                  "[iree][layout]") {
   for (const char *type :
-       {"i16", "f64", "tensor<4xf32>",
+       {"i4", "f80", "tensor<4xf32>",
         "!iree_tensor_ext.dispatch.tensor<readonly:tensor<4xi4>>",
         "!iree_tensor_ext.dispatch.tensor<readonly:tensor<si8>>"}) {
     CAPTURE(type);

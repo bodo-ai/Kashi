@@ -27,7 +27,19 @@ _FLOW_DTYPES = {
     "i64": (torch.int64, torch.uint64),
     "ui64": (torch.uint64,),
 }
-_SCALAR_WORDS = {"i32": 1, "f32": 1, "i64": 2, "index": 2}
+_SCALAR_BITS = {
+    "i1": 1,
+    "i8": 8,
+    "i16": 16,
+    "i32": 32,
+    "i64": 64,
+    "f16": 16,
+    "bf16": 16,
+    "f32": 32,
+    "f64": 64,
+    "index": 64,
+}
+_SCALAR_WORDS = {kind: (bits + 31) // 32 for kind, bits in _SCALAR_BITS.items()}
 _UINT32_MAX = (1 << 32) - 1
 _INT64_MAX = (1 << 63) - 1
 _XYZ = tuple[int, int, int]
@@ -316,16 +328,21 @@ def _validate_tensor(shape, dtype, specification, label, dynamic=None):
 
 
 def _pack_scalar(value, kind, label):
-    if kind == "f32":
-        try:
-            return (ctypes.c_uint32.from_buffer_copy(ctypes.c_float(value)).value,)
-        except (TypeError, OverflowError):
-            _unsupported(label, f"{kind} scalar {type(value).__name__}")
+    bits = _SCALAR_BITS[kind]
     try:
-        number = operator.index(value)
-    except TypeError:
+        if kind in ("f16", "bf16"):
+            scalar = torch.tensor(
+                float(value), dtype=_FLOW_DTYPES[kind][0], device="cpu"
+            )
+            return (scalar.view(torch.uint16).item(),)
+        if kind == "f32":
+            return (ctypes.c_uint32.from_buffer_copy(ctypes.c_float(value)).value,)
+        if kind == "f64":
+            number = ctypes.c_uint64.from_buffer_copy(ctypes.c_double(value)).value
+        else:
+            number = operator.index(value)
+    except (TypeError, ValueError, OverflowError):
         _unsupported(label, f"{kind} scalar {type(value).__name__}")
-    bits = 32 * _SCALAR_WORDS[kind]
     if number < -(1 << (bits - 1)) or number >= (1 << bits):
         _unsupported(label, f"{kind} scalar outside {bits}-bit range")
     number &= (1 << bits) - 1

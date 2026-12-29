@@ -20,11 +20,17 @@ size_t KernelIdentity::constantWordCount() const {
   for (const auto &argument : arguments) {
     if (auto *scalar = std::get_if<ScalarKind>(&argument)) {
       switch (*scalar) {
+      case ScalarKind::I1:
+      case ScalarKind::I8:
+      case ScalarKind::I16:
+      case ScalarKind::F16:
+      case ScalarKind::BF16:
       case ScalarKind::I32:
       case ScalarKind::F32:
         ++words;
         break;
       case ScalarKind::I64:
+      case ScalarKind::F64:
       case ScalarKind::Index:
         words += 2;
         break;
@@ -36,6 +42,24 @@ size_t KernelIdentity::constantWordCount() const {
 
 namespace {
 std::optional<ScalarKind> scalarKind(Type type) {
+  if (type.isSignlessInteger(1)) {
+    return ScalarKind::I1;
+  }
+  if (type.isSignlessInteger(8)) {
+    return ScalarKind::I8;
+  }
+  if (type.isSignlessInteger(16)) {
+    return ScalarKind::I16;
+  }
+  if (type.isF16()) {
+    return ScalarKind::F16;
+  }
+  if (type.isBF16()) {
+    return ScalarKind::BF16;
+  }
+  if (type.isF64()) {
+    return ScalarKind::F64;
+  }
   if (type.isSignlessInteger(32)) {
     return ScalarKind::I32;
   }

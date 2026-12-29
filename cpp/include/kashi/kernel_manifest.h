@@ -12,7 +12,7 @@
 
 namespace kashi {
 
-enum class ScalarKind { I32, F32, I64, Index };
+enum class ScalarKind { I1, I8, I16, I32, I64, F16, BF16, F32, F64, Index };
 
 enum class TensorAccess { ReadOnly, WriteOnly, ReadWrite };
 

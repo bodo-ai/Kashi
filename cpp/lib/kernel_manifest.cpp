@@ -243,6 +243,18 @@ using detail::ManifestBackend;
 
 StringRef manifestName(ScalarKind value) {
   switch (value) {
+  case ScalarKind::I1:
+    return "i1";
+  case ScalarKind::I8:
+    return "i8";
+  case ScalarKind::I16:
+    return "i16";
+  case ScalarKind::F16:
+    return "f16";
+  case ScalarKind::BF16:
+    return "bf16";
+  case ScalarKind::F64:
+    return "f64";
   case ScalarKind::I32:
     return "i32";
   case ScalarKind::F32:

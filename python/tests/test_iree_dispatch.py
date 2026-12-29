@@ -57,7 +57,7 @@ def test_missing_metadata_requires_recompilation(tmp_path, field):
         ("stable", 42),
         ("arguments", {}),
         ("arguments", [None]),
-        ("arguments", [{"scalar": "f64"}]),
+        ("arguments", [{"scalar": "f80"}]),
         ("arguments", [{"scalar": "i32", "access": "readonly"}]),
         ("arguments", [{"access": "read", "shape": [], "element": "f32"}]),
         ("arguments", [{"access": "readonly", "shape": [-1], "element": "f32"}]),
@@ -121,7 +121,21 @@ def _bind(tmp_path, launch, **fields):
 
 def test_sequential_scalars_tied_bindings_and_output_alignment(tmp_path):
     def launch(image, entry, shared, grid, block, bindings, constants, export):
-        assert constants == [0xFFFFFFFF, 0x89ABCDEF, 0x12345678, 0x3FC00000, 7, 1]
+        assert constants == [
+            0xFFFFFFFF,
+            0x89ABCDEF,
+            0x12345678,
+            0x3FC00000,
+            7,
+            1,
+            1,
+            0xFF,
+            0x8000,
+            0xBE00,
+            0x3FC0,
+            1,
+            0x3FF00000,
+        ]
         source, target = bindings
         assert target.data_ptr() % 4096 == 0
         target.copy_(source)
@@ -136,6 +150,12 @@ def test_sequential_scalars_tied_bindings_and_output_alignment(tmp_path):
             {"scalar": "i64"},
             {"scalar": "f32"},
             {"scalar": "index"},
+            {"scalar": "i1"},
+            {"scalar": "i8"},
+            {"scalar": "i16"},
+            {"scalar": "f16"},
+            {"scalar": "bf16"},
+            {"scalar": "f64"},
             {"access": "writeonly", "shape": [None], "element": "i8"},
         ],
         binding_alignments=[64, 4096],
@@ -149,6 +169,7 @@ def test_sequential_scalars_tied_bindings_and_output_alignment(tmp_path):
     }
     storage = torch.arange(5, dtype=torch.uint8)
     scalars = (0x1234567889ABCDEF, 1.5, (1 << 32) + 7)
+    scalars += (True, -1, -32768, -1.5, 1.5, 1 + 2**-52)
     with pytest.raises(
         NotImplementedError, match="CPU export original::alias:.*alignment 64"
     ):

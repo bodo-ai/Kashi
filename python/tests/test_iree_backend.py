@@ -210,7 +210,7 @@ def test_compile_iree_fx_reassembles_real_ptx_and_custom_boundary(
         params = [p.split() for p in entry[1].split(",") if p.strip()]
         alignments = kernel["binding_alignments"]
         assert len(params) == len(alignments) + sum(
-            2 if arg["scalar"] in ("i64", "index") else 1
+            2 if arg["scalar"] in ("i64", "f64", "index") else 1
             for arg in kernel["arguments"]
             if "scalar" in arg
         )

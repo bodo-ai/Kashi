@@ -13,7 +13,6 @@
 #include "mlir/Dialect/Arith/Transforms/Passes.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
-#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -22,7 +21,7 @@
 #include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Export.h"
 #include "mlir/Transforms/Passes.h"
-#include "llvm/ADT/SmallVectorExtras.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
@@ -35,8 +34,8 @@ namespace fs = std::filesystem;
 
 constexpr char gridBitcode[] = "grid.bc";
 
-/// Extract IREE's workgroup size calculation into a standalone function we can
-/// call
+/// Extract IREE's workgroup count calculation into a standalone function
+/// callable from the host before kernel launch.
 LogicalResult extractGridFunction(ModuleOp host,
                                   HAL::ExecutableExportOp exportOp,
                                   KernelIdentity &identity) {
@@ -59,6 +58,19 @@ LogicalResult extractGridFunction(ModuleOp host,
     return exportOp.emitError(
         "expected index workloads and three index grid results");
   }
+  llvm::DenseSet<Value> available(workloads.begin(), workloads.end());
+  for (Operation &op : *body) {
+    if (!llvm::all_of(op.getOperands(),
+                      [&](Value v) { return available.contains(v); })) {
+      return op.emitError("external capture in workgroup count");
+    }
+    if (&op != ret.getOperation() &&
+        (op.getNumRegions() || !isMemoryEffectFree(&op))) {
+      return op.emitOpError(
+          "expected a side-effect-free grid operation without regions");
+    }
+    available.insert(op.result_begin(), op.result_end());
+  }
   llvm::StringRef suffix = identity.stableName;
   suffix.consume_front("kashi_kernel_");
   auto entry = ("kashi_grid_" + suffix).str();
@@ -66,26 +78,10 @@ LogicalResult extractGridFunction(ModuleOp host,
   auto type = b.getFunctionType(TypeRange(workloads), ret.getOperandTypes());
   auto fn = func::FuncOp::create(b, exportOp.getLoc(), entry, type);
   auto *block = fn.addEntryBlock();
-  IRMapping mapping;
-  mapping.map(workloads, block->getArguments());
   b.setInsertionPointToEnd(block);
-  for (Operation &op : *body) {
-    if (!llvm::all_of(op.getOperands(),
-                      [&](Value v) { return mapping.contains(v); })) {
-      return op.emitError("external capture in workgroup count");
-    }
-    if (&op == ret.getOperation()) {
-      auto results = llvm::map_to_vector(
-          ret.getOperands(), [&](Value v) { return mapping.lookup(v); });
-      func::ReturnOp::create(b, op.getLoc(), results);
-    } else {
-      if (op.getNumRegions() || !isMemoryEffectFree(&op)) {
-        return op.emitOpError(
-            "expected a side-effect-free grid operation without regions");
-      }
-      b.clone(op, mapping);
-    }
-  }
+  auto counts = exportOp.calculateWorkgroupCount(
+      exportOp.getLoc(), body->getArgument(0), block->getArguments(), b);
+  func::ReturnOp::create(b, ret.getLoc(), counts);
   identity.grid = DynamicGrid{std::move(entry), workloads.size()};
   return success();
 }
