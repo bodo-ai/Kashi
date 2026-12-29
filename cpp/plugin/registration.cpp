@@ -5,7 +5,9 @@
 #include "fold_inverse_views.h"
 #include "fuse_residual_fp8_quant.h"
 #include "fuse_sibling_epilogue.h"
+#include "fuse_sibling_pointwise.h"
 #include "fuse_whole_head_rope.h"
+#include "localize_index_generators.h"
 #include "redundant_resize.h"
 #include "sink_rotary_normalization.h"
 
@@ -199,6 +201,8 @@ struct KashiSession : PluginSession<KashiSession> {
     registerPass([] { return kashi::createFoldInverseViewsPass(); });
     registerPass([] { return kashi::createFuseResidualFp8QuantPass(); });
     registerPass([] { return kashi::createFuseSiblingEpiloguePass(); });
+    registerPass([] { return kashi::createFuseSiblingPointwisePass(); });
+    registerPass([] { return kashi::createLocalizeIndexGeneratorsPass(); });
     registerPass([] { return kashi::createRedundantResizePass(); });
     registerPass([] { return kashi::createFoldIdentityDtypeCastsPass(); });
     registerPass([] { return kashi::createSinkRotaryNormalizationPass(); });

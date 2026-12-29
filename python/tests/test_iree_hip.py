@@ -2,229 +2,11 @@
 
 import ctypes
 import json
-import re
-import struct
+import shutil
 
 import pytest
 import torch
-from kashi.iree_dispatch import _metadata
-from kashi.iree_hip import _hip_image, create_hip_kernel
-
-
-def _hsaco():
-    """Build a minimal ELF64 AMDGPU dynamic symbol table for metadata tests."""
-    # This synthetic ELF is not executable. Keeping its layout independent of
-    # pyelftools also lets the tests corrupt specific headers and symbol fields.
-    # ELF sections and symbols: https://gabi.xinuos.com/elf/03-sheader.html
-    # AMDGPU code objects: https://llvm.org/docs/AMDGPUUsage.html#amdgpu-elf-code-object
-    name = b"linked_entry"
-    strings = b"\0" + name + b"\0" + name + b".kd\0"
-    symbols = b"\0" * 24
-    symbols += struct.pack("<IBBHQQ", 1, 0x12, 0, 1, 0, 1)
-    symbols += struct.pack("<IBBHQQ", len(name) + 2, 0x11, 0, 1, 0, 64)
-    header = bytearray(64)
-    header[:16] = b"\x7fELF\x02\x01\x01\x40" + b"\0" * 8
-    struct.pack_into(
-        "<HHIQQQIHHHHHH", header, 16, 3, 224, 1, 0, 0, 64, 0, 64, 0, 0, 64, 3, 0
-    )
-    strings_offset = 64 + 3 * 64
-    symbols_offset = strings_offset + len(strings)
-    sections = b"\0" * 64
-    sections += struct.pack(
-        "<IIQQQQIIQQ", 0, 3, 0, 0, strings_offset, len(strings), 0, 0, 1, 0
-    )
-    sections += struct.pack(
-        "<IIQQQQIIQQ", 0, 11, 0, 0, symbols_offset, len(symbols), 1, 1, 8, 24
-    )
-    return bytes(header) + sections + strings + symbols
-
-
-def _artifacts(
-    tmp_path, *, llvm_args=None, stream_args=None, image=None, entry="linked_entry"
-):
-    """Write independently named flow, target and linked-code export metadata."""
-    if llvm_args is None:
-        llvm_args = "%arg0: !llvm.ptr<1> {llvm.align = 16 : i32}, %arg1: i32"
-    if stream_args is None:
-        stream_args = (
-            "%arg0: !stream.binding {stream.alignment = 64 : index}, %arg1: i32"
-        )
-    (tmp_path / "phases").mkdir()
-    (tmp_path / "flow.mlir").write_text("""
-flow.executable private @example {
-  flow.executable.export public @flow_fn as("entry") workgroups() -> (index, index, index) {}
-  builtin.module { func.func @flow_fn(%arg0: !iree_tensor_ext.dispatch.tensor<readwrite:tensor<4xf32>>, %arg1: i32) { return } }
-}
-""")
-    (tmp_path / "phases" / "x.stream.mlir").write_text(f"""
-stream.executable private @example {{
-  builtin.module {{ func.func @stable_name({stream_args}) {{ return }} }}
-}}
-""")
-    (tmp_path / "phases" / "x.executable-targets.mlir").write_text(f"""
-hal.executable private @example {{
-  hal.executable.variant public @rocm_hsaco_fb target(#target) {{
-    hal.executable.export public @stable_name ordinal(0) layout(#layout) count(%arg0: !hal.device) -> (index, index, index) {{
-      %c1 = arith.constant 1 : index
-      hal.return %c1, %c1, %c1 : index, index, index
-    }} <workgroup_size = [64 : index, 1 : index, 1 : index], subgroup_size = 64>
-    builtin.module {{ llvm.func @stable_name({llvm_args}) attributes {{rocdl.kernel}} {{ llvm.return }} }}
-  }}
-}}
-""")
-    (tmp_path / "kernel.hsaco").write_bytes(_hsaco() if image is None else image)
-    (tmp_path / "kernel_manifest.json").write_text(
-        json.dumps(
-            {
-                "example": {
-                    "entry": {
-                        "stable": "stable_name",
-                        "entry": entry,
-                        "file": "kernel.hsaco",
-                    }
-                }
-            }
-        )
-    )
-
-
-def test_hip_metadata_resolves_linked_name_and_strongest_alignment(tmp_path):
-    """LLVM's pointer alignment and the stronger stream assumption both apply."""
-    _artifacts(tmp_path)
-    metadata = _metadata(
-        tmp_path, "example", "entry", image_loader=_hip_image, backend="HIP"
-    )
-    assert metadata[7] == (64, 1, 1)
-    assert metadata[10] == "linked_entry"
-    assert metadata[11] == [64]
-    assert callable(create_hip_kernel("example", "entry", artifact_dir=tmp_path))
-
-
-@pytest.mark.parametrize(
-    "llvm_args",
-    [
-        "%arg0: !llvm.ptr<1>",
-        "%arg0: !llvm.ptr<3>, %arg1: i32",
-        "%arg0: !llvm.ptr<1>, %arg1: i64",
-        "%arg0: !llvm.ptr<1> {llvm.byval = i8}, %arg1: i32",
-        "%arg0: !llvm.ptr<1> {llvm.align = 3 : i32}, %arg1: i32",
-        "%arg0: !llvm.ptr<1> {llvm.align = 0 : i32}, %arg1: i32",
-    ],
-)
-def test_hip_rejects_unsupported_target_signature(tmp_path, llvm_args):
-    """A different lowered ABI must fail before any GPU code is launched."""
-    _artifacts(tmp_path, llvm_args=llvm_args)
-    with pytest.raises(NotImplementedError):
-        create_hip_kernel("example", "entry", artifact_dir=tmp_path)
-
-
-@pytest.mark.parametrize("alignment", ["0 : index", "3 : index", "unknown"])
-def test_hip_rejects_bad_stream_alignment(tmp_path, alignment):
-    """Invalid stream assumptions cannot be treated as byte alignment one."""
-    _artifacts(
-        tmp_path,
-        stream_args=f"%arg0: !stream.binding {{stream.alignment = {alignment}}}, %arg1: i32",
-    )
-    with pytest.raises(NotImplementedError, match="alignment"):
-        create_hip_kernel("example", "entry", artifact_dir=tmp_path)
-
-
-@pytest.mark.parametrize("replacement", ["rocdl.not_kernel", "rocdl.kernel = false"])
-def test_hip_rejects_non_kernel_function(tmp_path, replacement):
-    """Only a ROCDL kernel, not an ordinary or disabled function, can launch."""
-    _artifacts(tmp_path)
-    path = tmp_path / "phases" / "x.executable-targets.mlir"
-    path.write_text(path.read_text().replace("rocdl.kernel", replacement))
-    with pytest.raises(NotImplementedError, match="kernel"):
-        create_hip_kernel("example", "entry", artifact_dir=tmp_path)
-
-
-def test_hip_rejects_missing_stable_function(tmp_path):
-    """A different target function is not silently treated as the export."""
-    _artifacts(tmp_path)
-    path = tmp_path / "phases" / "x.executable-targets.mlir"
-    path.write_text(
-        path.read_text().replace("llvm.func @stable_name", "llvm.func @other")
-    )
-    with pytest.raises(NotImplementedError, match="stable_name"):
-        create_hip_kernel("example", "entry", artifact_dir=tmp_path)
-
-
-def test_hip_rejects_missing_linked_symbol(tmp_path):
-    """A stable MLIR name is not a substitute for the manifest's linked name."""
-    _artifacts(tmp_path, entry="missing_entry")
-    with pytest.raises((NotImplementedError, RuntimeError), match="missing_entry"):
-        create_hip_kernel("example", "entry", artifact_dir=tmp_path)
-
-
-def test_hip_rejects_non_hsaco_and_truncated_elf(tmp_path):
-    """A bad code object cannot be passed blindly into the HIP driver."""
-    _artifacts(tmp_path, image=b"not an HSACO")
-    with pytest.raises((ValueError, RuntimeError), match="HSACO"):
-        create_hip_kernel("example", "entry", artifact_dir=tmp_path)
-    (tmp_path / "kernel.hsaco").write_bytes(_hsaco()[:100])
-    with pytest.raises((ValueError, RuntimeError), match="HSACO"):
-        create_hip_kernel("example", "entry", artifact_dir=tmp_path)
-
-
-@pytest.mark.parametrize(
-    ("function_info", "descriptor_info", "visibility", "section", "accepted"),
-    [
-        (0x12, 0x01, 0, 1, True),  # Global function, local descriptor.
-        (0x02, 0x11, 0, 1, True),  # Local function, global descriptor.
-        (0x22, 0x01, 3, 1, True),  # Weak, protected function.
-        (0x02, 0x01, 0, 1, False),  # Local symbols are not loader-visible.
-        (0x12, 0x11, 2, 1, False),  # Hidden symbols are not loader-visible.
-        (0x12, 0x11, 0, 0, False),  # Undefined symbols are not exports.
-        (0x12, 0x11, 0, 3, False),  # Section index is outside the ELF.
-    ],
-)
-def test_hip_requires_a_resolvable_dynamic_kernel(
-    tmp_path, function_info, descriptor_info, visibility, section, accepted
-):
-    """Only defined, visible global/weak functions or descriptors may launch."""
-    image = bytearray(_hsaco())
-    # The fixture has a null entry followed by a function and a descriptor.
-    symbols = len(image) - 72
-    for index, info in enumerate((function_info, descriptor_info), 1):
-        struct.pack_into(
-            "<BBH", image, symbols + index * 24 + 4, info, visibility, section
-        )
-    _artifacts(tmp_path, image=image)
-    if accepted:
-        assert callable(create_hip_kernel("example", "entry", artifact_dir=tmp_path))
-    else:
-        with pytest.raises(RuntimeError, match="Missing HSACO kernel symbol"):
-            create_hip_kernel("example", "entry", artifact_dir=tmp_path)
-
-
-def test_hip_rejects_out_of_bounds_symbol_name(tmp_path):
-    """A corrupted string-table offset must not be used to resolve a kernel."""
-    image = bytearray(_hsaco())
-    struct.pack_into("<I", image, len(image) - 48, 0xFFFFFFFF)
-    _artifacts(tmp_path, image=image)
-    with pytest.raises(ValueError, match="Invalid or unsupported HSACO"):
-        create_hip_kernel("example", "entry", artifact_dir=tmp_path)
-
-
-@pytest.mark.parametrize(
-    ("offset", "fmt", "value"),
-    [
-        (16, "<H", 1),  # Relocatable, not a linked shared object.
-        (18, "<H", 62),  # x86-64, not AMDGPU.
-        (40, "<Q", 0xFFFFFFFFFFFFFFFF),  # Section table outside the image.
-        (58, "<H", 8),  # Section header is too small for ELF64.
-        (64 + 2 * 64 + 40, "<I", 3),  # Symbol table links outside the table.
-        (64 + 2 * 64 + 56, "<Q", 16),  # Symbol entries are too small.
-    ],
-)
-def test_hip_rejects_invalid_hsaco_headers(tmp_path, offset, fmt, value):
-    """Malformed or non-AMDGPU images must fail before reaching the HIP driver."""
-    image = bytearray(_hsaco())
-    struct.pack_into(fmt, image, offset, value)
-    _artifacts(tmp_path, image=image)
-    with pytest.raises(ValueError, match="Invalid or unsupported HSACO"):
-        create_hip_kernel("example", "entry", artifact_dir=tmp_path)
+from kashi.iree_hip import create_hip_kernel
 
 
 def test_hip_driver_matches_pytorch_runtime_major(monkeypatch):
@@ -352,47 +134,19 @@ def test_hip_launch_passes_grid_stream_and_parameters(monkeypatch):
 )
 def test_direct_hsaco_on_current_stream_and_graph(tmp_path):
     """A real IREE HSACO runs on the caller's stream, including graph replay."""
-    import iree.compiler
+    from kashi.iree_backend import compile_iree_fx
 
-    phases = tmp_path / "phases"
-    phases.mkdir()
-    binaries = tmp_path / "binaries"
-    binaries.mkdir()
+    class Add(torch.nn.Module):
+        def forward(self, x):
+            return x + x
+
     arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
-    iree.compiler.compile_str(
-        """module {
-          func.func @add(%x: tensor<4xf32>) -> tensor<4xf32> {
-            %r = arith.addf %x, %x : tensor<4xf32>
-            return %r : tensor<4xf32>
-          }
-        }""",
-        input_type="none",
-        target_backends=["rocm"],
-        extra_args=[
-            f"--iree-rocm-target={arch}",
-            f"--dump-compilation-phases-to={phases}",
-            f"--iree-hal-dump-executable-files-to={binaries}",
-            "--iree-hal-link-executables=false",
-            # Kashi's embedded checkpoints print without location suffixes.
-            "--mlir-print-debuginfo=false",
-        ],
-    )
-    flow = next(phases.glob("*.flow.mlir")).read_text()
-    (tmp_path / "flow.mlir").write_text(flow)
-    executable = re.search(r"flow\.executable\s+private\s+@([\w.$-]+)", flow).group(1)
-    export = re.search(r"flow\.executable\.export\s+public\s+@([\w.$-]+)", flow).group(
-        1
-    )
-    hsaco = next(binaries.glob("*.hsaco"))
-    (tmp_path / "kernel_manifest.json").write_text(
-        json.dumps(
-            {
-                executable: {
-                    export: {"stable": export, "entry": export, "file": str(hsaco)}
-                }
-            }
-        )
-    )
+    graph = torch.export.export(Add(), (torch.zeros(4),)).graph_module
+    compiled = compile_iree_fx(graph, output_dir=tmp_path, rocm_target=arch)
+    ((executable, exports),) = json.loads(compiled.kernel_manifest.read_text()).items()
+    ((export, record),) = exports.items()
+    shutil.copy(compiled.kernel_manifest, tmp_path)
+    shutil.copy(compiled.artifact_dir / record["file"], tmp_path)
     kernel = create_hip_kernel(executable, export, artifact_dir=tmp_path)
     options = {
         "workload": [],

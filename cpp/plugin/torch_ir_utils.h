@@ -1,6 +1,6 @@
 // Shared matching, scalar construction, and cleanup helpers for compiler
 // passes. Alias and escape proofs also track observable tensor storage and
-// metadata; see [partitioning](../../specs/partitioning.md) for the surrounding
+// metadata; see [partitioning](../../docs/partitioning.md) for the surrounding
 // policy.
 
 #pragma once
@@ -149,6 +149,15 @@ inline std::optional<int64_t> constantInt(mlir::Value value) {
     return constant.getValueAttr().getInt();
   }
   return std::nullopt;
+}
+
+/// Scalar constants dominate every clone; tensor literals are not scalar
+/// leaves.
+inline bool isScalarConstant(mlir::Operation *op) {
+  namespace Torch = mlir::torch::Torch;
+  return op && mlir::isa<Torch::ConstantIntOp, Torch::ConstantFloatOp,
+                         Torch::ConstantBoolOp, Torch::ConstantNoneOp,
+                         Torch::ConstantDeviceOp>(op);
 }
 
 /// Normalize a constant axis and reject indices outside the rank.

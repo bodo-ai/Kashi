@@ -28,11 +28,14 @@
 #include "../plugin/fold_inverse_views.h"
 #include "../plugin/fuse_residual_fp8_quant.h"
 #include "../plugin/fuse_sibling_epilogue.h"
+#include "../plugin/fuse_sibling_pointwise.h"
 #include "../plugin/fuse_whole_head_rope.h"
+#include "../plugin/localize_index_generators.h"
 #include "../plugin/redundant_resize.h"
 #include "../plugin/sink_rotary_normalization.h"
 #include "kashi/iree_partition.h"
 #include "kashi/kernel_manifest.h"
+#include "kernel_manifest_detail.h"
 
 #include <cassert>
 #include <cstdint>
@@ -77,10 +80,12 @@ constexpr Optimization prePartitionOptimizations[] = {
     {"kashi-fold-identity-dtype-casts", createFoldIdentityDtypeCastsPass},
     {"kashi-fuse-residual-fp8-quant", createFuseResidualFp8QuantPass},
     {"kashi-sink-rotary-normalization", createSinkRotaryNormalizationPass},
+    {"kashi-localize-index-generators", createLocalizeIndexGeneratorsPass},
 };
 constexpr Optimization postPartitionOptimizations[] = {
     {"kashi-fuse-whole-head-rope", createFuseWholeHeadRopePass},
     {"kashi-fuse-sibling-epilogue", createFuseSiblingEpiloguePass},
+    {"kashi-fuse-sibling-pointwise", createFuseSiblingPointwisePass},
 };
 // Keys refer to the static descriptors; counters belong to one compilation.
 using OptimizationCounts = std::map<std::string_view, std::uint64_t>;
@@ -513,18 +518,14 @@ void emitNativeManifest(Invocation &invocation, const fs::path &dir,
 }
 
 /// Save a textual checkpoint without changing the current module.
-void capturePhase(Invocation &invocation, const fs::path &path,
+void capturePhase(mlir::ModuleOp module, const fs::path &path,
                   Diagnostics &diagnostics) {
-  auto module = invocation.takeModule();
-  // The launch ABI reader consumes textual operation forms; location suffixes
-  // are not part of that ABI. Keep provenance on partitioned/driver MLIR.
   writeArtifact(path, diagnostics, "write " + path.filename().string(),
                 [&](llvm::raw_ostream &out) {
                   module->print(out);
                   out << '\n';
                   return success();
                 });
-  invocation.putModule(std::move(module), "verify phase checkpoint");
 }
 
 /// Run IREE lowering and capture artifacts at the selected checkpoints.
@@ -559,9 +560,18 @@ void lowerWithCheckpoints(Invocation &invocation, const fs::path &dir,
           identities = captureFlow(invocation, dir, diagnostics);
         }
         if (phaseSnapshot) {
-          capturePhase(invocation,
+          auto module = invocation.takeModule();
+          capturePhase(*module,
                        dir / "phases" / ("module." + name.str() + ".mlir"),
                        diagnostics);
+          auto result =
+              phase == Phase::Stream
+                  ? collectStreamLayout(*module, identities)
+                  : collectTargetLaunchInfo(*module, dir, backend, identities);
+          if (failed(result)) {
+            diagnostics.fail("extract dispatch metadata at " + name);
+          }
+          invocation.putModule(std::move(module), "verify phase checkpoint");
         }
         if (manifest) {
           emitNativeManifest(invocation, dir, backend, identities, diagnostics);

@@ -17,17 +17,15 @@ _ZERO_COUNTS = {
     "kashi-fold-inverse-views": 0,
     "kashi-fuse-residual-fp8-quant": 0,
     "kashi-fuse-sibling-epilogue": 0,
+    "kashi-fuse-sibling-pointwise": 0,
     "kashi-fuse-whole-head-rope": 0,
+    "kashi-localize-index-generators": 0,
     "kashi-sink-rotary-normalization": 0,
 }
-_REWRITE_COUNTS = {
+_REWRITE_COUNTS = _ZERO_COUNTS | {
     "kashi-eliminate-redundant-resize": 1,
     "kashi-fold-identity-dtype-casts": 2,
     "kashi-fold-inverse-views": 1,
-    "kashi-fuse-residual-fp8-quant": 0,
-    "kashi-fuse-sibling-epilogue": 0,
-    "kashi-fuse-whole-head-rope": 0,
-    "kashi-sink-rotary-normalization": 0,
 }
 _REWRITE_MODULE = """module {
   func.func @main(%x: !torch.vtensor<[2,2],f32>) -> !torch.vtensor<[2,2],f32> {
@@ -158,7 +156,9 @@ def test_fx_report_orders_real_counts_and_includes_zeros(tmp_path):
         ("kashi-fold-inverse-views", 1),
         ("kashi-fuse-residual-fp8-quant", 0),
         ("kashi-fuse-sibling-epilogue", 0),
+        ("kashi-fuse-sibling-pointwise", 0),
         ("kashi-fuse-whole-head-rope", 0),
+        ("kashi-localize-index-generators", 0),
         ("kashi-sink-rotary-normalization", 0),
     ]
     match = re.fullmatch(
@@ -180,6 +180,7 @@ def test_fx_report_orders_real_counts_and_includes_zeros(tmp_path):
     )
 
 
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_fx_report_counts_sibling_merges_and_resets(tmp_path):
     def model(x, residual):
         summed = x.float() + residual.float()
@@ -368,6 +369,7 @@ def test_report_write_failure_removes_partial_file(tmp_path, monkeypatch):
     assert {path.name for path in tmp_path.iterdir()} == {"artifacts"}
 
 
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_decomposed_packed_qk_reports_two_real_fusions(tmp_path, monkeypatch):
     """Use the packed CPU parity regression, including its actual decomposition."""
     _check_packed_rms_norm_and_rope(
@@ -376,4 +378,6 @@ def test_decomposed_packed_qk_reports_two_real_fusions(tmp_path, monkeypatch):
     (report,) = _reports(tmp_path)
     counts = dict(_report_rows(report))
     assert counts["kashi-fuse-whole-head-rope"] == 2
+    assert counts["kashi-localize-index-generators"] > 0
+    assert counts["kashi-fuse-sibling-pointwise"] > 0
     assert set(counts) == set(_ZERO_COUNTS)

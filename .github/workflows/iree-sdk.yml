@@ -94,7 +94,8 @@ jobs:
           fi
           # Fail if the archive omits CPU codegen and the test is not discovered.
           ctest --test-dir build/sdk-consumer -R '^LLVM CPU checkpoints' --output-on-failure --no-tests=error
-          ctest --test-dir build/sdk-consumer -E '^LLVM CPU checkpoints' --output-on-failure
+          ctest --test-dir build/sdk-consumer -R '^HAL host grids' --output-on-failure --no-tests=error
+          ctest --test-dir build/sdk-consumer -E '^(LLVM CPU checkpoints|HAL host grids)' --output-on-failure
           PYTHONPATH="$PWD/build/sdk-consumer" python -c 'import _native'
           cmake --install build/sdk-consumer --prefix "$PWD/build/sdk-install"
           if [ "$SDK_BACKEND" = cuda ]; then

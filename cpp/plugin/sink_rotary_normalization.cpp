@@ -102,7 +102,7 @@ SmallVector<Operation *, 10> normChain(Value normalized, Value &shapeSource) {
 /// Computing normalization before an unrelated factor lookup can
 /// put it in a different compiled segment: the lookup can remain in the
 /// Python driver and split the graph. Move the matched producers next to
-/// their rotary readers before partitioning; see specs/partitioning.md.
+/// their rotary readers before partitioning.
 /// Size-only readers use the raw head's identical shape, not its elements.
 /// Unlike an earlier data reader, they need not force normalized storage.
 ///

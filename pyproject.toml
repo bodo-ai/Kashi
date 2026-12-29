@@ -10,7 +10,7 @@ readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
-dependencies = ["iree-base-compiler>=3.14.0", "pyelftools>=0.33"]
+dependencies = ["iree-base-compiler>=3.14.0"]
 
 [tool.scikit-build]
 wheel.packages = ["python/src/kashi"]

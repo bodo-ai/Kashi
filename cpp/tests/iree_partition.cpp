@@ -4,6 +4,7 @@
 #include <utility>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -525,6 +526,7 @@ TEST_CASE_METHOD(PartitionFixture, "An empty graph has no outlined segments",
 TEST_CASE_METHOD(PartitionFixture,
                  "Schema metadata is cached and controls boundaries",
                  "[partition]") {
+  const bool aliases = GENERATE(false, true);
   auto source = parse(R"mlir(
 module {
   func.func @main(%x: !torch.vtensor<[4],f32>) -> !torch.vtensor<[4],f32> {
@@ -539,14 +541,15 @@ module {
       kashi::partitionTorchModule(*source, [&](std::string_view name) {
         CHECK(name == "torch.aten.relu");
         ++queries;
-        return std::optional<bool>(true);
+        return std::optional<bool>(aliases);
       });
   REQUIRE(succeeded(result));
   CHECK(queries == 1);
   // FailureOr hides has_value(); REQUIRE above aborts if the value is absent.
   // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
   auto partition = std::move(*result);
-  CHECK(partition.segments->getBody()->empty());
+  CHECK(llvm::range_size(partition.segments->getOps<func::FuncOp>()) ==
+        (aliases ? 0 : 1));
   CHECK(succeeded(verify(*partition.driver)));
 
   std::string diagnostics;
@@ -559,6 +562,46 @@ module {
       [](std::string_view) -> std::optional<bool> { return std::nullopt; });
   CHECK(failed(unknown));
   CHECK_THAT(diagnostics, ContainsSubstring("unknown ATen schema"));
+}
+
+TEST_CASE_METHOD(PartitionFixture,
+                 "Numeric dtype changes require a supported memory format",
+                 "[partition]") {
+  const auto [format, compiled] =
+      GENERATE(table<const char *, bool>({{"%none", true},
+                                          {"%preserve", true},
+                                          {"%contiguous", false},
+                                          {"%channels_last", false},
+                                          {"%runtime", false}}));
+  CAPTURE(format);
+  auto source = parse(
+      std::string(R"mlir(
+module {
+  func.func @main(%x: !torch.vtensor<[4],f32>, %runtime: !torch.int) -> !torch.vtensor<[4],f64> {
+    %dtype = torch.constant.int 7
+    %preserve = torch.constant.int 1
+    %contiguous = torch.constant.int 0
+    %channels_last = torch.constant.int 2
+    %false = torch.constant.bool false
+    %none = torch.constant.none
+    %base = torch.aten.relu %x : !torch.vtensor<[4],f32> -> !torch.vtensor<[4],f32>
+    %converted = torch.aten.to.dtype %base, %dtype, %false, %false, )mlir") +
+      format +
+      R"mlir( : !torch.vtensor<[4],f32>, !torch.int, !torch.bool, !torch.bool, )mlir" +
+      (StringRef(format) == "%none" ? "!torch.none" : "!torch.int") +
+      R"mlir( -> !torch.vtensor<[4],f64>
+    %out = torch.aten.relu %converted : !torch.vtensor<[4],f64> -> !torch.vtensor<[4],f64>
+    return %out : !torch.vtensor<[4],f64>
+  }
+}
+)mlir");
+  auto result = partition(*source);
+  CHECK(llvm::range_size(result.segments->getOps<func::FuncOp>()) ==
+        (compiled ? 1 : 2));
+  auto driver = result.driver->lookupSymbol<func::FuncOp>("main");
+  CHECK(
+      llvm::range_size(driver.front().getOps<torch::Torch::AtenToDtypeOp>()) ==
+      (compiled ? 0 : 1));
 }
 
 TEST_CASE_METHOD(PartitionFixture, "Clone remains a driver allocation",

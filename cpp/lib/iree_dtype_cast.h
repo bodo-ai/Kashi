@@ -12,10 +12,6 @@
 #include "torch-mlir/Dialect/Torch/Utils/Utils.h"
 #include "llvm/Support/MathExtras.h"
 
-// See [partitioning](../../specs/partitioning.md) and
-// [dtype conversions](../../specs/partitioning.md#dtype-conversions)
-// for the context in which dtype-related optimizations are performed.
-
 namespace kashi {
 
 /// Returns whether a cast is to the given `elementType` is without an explicit

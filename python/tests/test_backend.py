@@ -7,10 +7,7 @@ from backend_spy import BackendSpy
 from fx_test_utils import assert_tree_close, call_targets
 from torch import nn
 
-
-@pytest.fixture(autouse=True)
-def _reset_dynamo():
-    torch._dynamo.reset()
+pytestmark = pytest.mark.usefixtures("isolated_dynamo")
 
 
 class EmbedChunkView(nn.Module):
