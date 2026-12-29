@@ -17,8 +17,9 @@ using namespace mlir::torch::Torch;
 
 TEST_CASE("Index generators stay local without changing observed values",
           "[index-generators]") {
-  const std::string kind = GENERATE("unit", "stepped", "runtime", "observed",
-                                    "zeros", "empty", "new-empty");
+  const std::string kind =
+      GENERATE("unit", "stepped", "runtime", "observed", "zeros", "empty",
+               "new-empty", "dtype", "view");
   const bool runtime = kind == "runtime";
   const bool observed = kind == "observed";
   const bool stepped = kind == "stepped";
@@ -40,6 +41,8 @@ TEST_CASE("Index generators stay local without changing observed values",
                                   : kind == "empty"
                                       ? "torch.aten.empty.memory_format"
                                   : kind == "new-empty" ? "torch.aten.new_empty"
+                                  : kind == "dtype"     ? "torch.aten.to.dtype"
+                                  : kind == "view"      ? "torch.aten.view"
                                                         : "torch.operator";
   const std::string barrierIR =
       kind == "zeros"
@@ -56,6 +59,14 @@ TEST_CASE("Index generators stay local without changing observed values",
             "%none, %none : !torch.vtensor<[2,8],f32>, !torch.list<int>, "
             "!torch.none, !torch.none, !torch.none, !torch.none -> "
             "!torch.vtensor<[1,8],f32>\n"
+      : kind == "dtype"
+          ? "%converted = torch.aten.to.dtype %x, %double, %false, %false, "
+            "%none : !torch.vtensor<[2,8],f32>, !torch.int, !torch.bool, "
+            "!torch.bool, !torch.none -> !torch.vtensor<[2,8],f64>\n"
+      : kind == "view"
+          ? "%view = torch.aten.view %x, %view_shape {kashi.dense_view} : "
+            "!torch.vtensor<[2,8],f32>, !torch.list<int> -> "
+            "!torch.vtensor<[2,8],f32>\n"
           : std::string("torch.operator \"torch.test.barrier\"(") +
                 (observed ? "%indices" : "%q") + ") : (" +
                 (observed ? indicesType : resultType) + ") -> ()\n";
@@ -66,12 +77,17 @@ TEST_CASE("Index generators stay local without changing observed values",
       ") {\n"
       "%zero = torch.constant.int 0\n"
       "%one = torch.constant.int 1\n"
+      "%two = torch.constant.int 2\n"
       "%three = torch.constant.int 3\n"
       "%eight = torch.constant.int 8\n"
       "%dtype = torch.constant.int 4\n"
+      "%double = torch.constant.int 7\n"
+      "%false = torch.constant.bool false\n"
       "%none = torch.constant.none\n"
       "%cpu = torch.constant.device \"cpu\"\n"
       "%shape = torch.prim.ListConstruct %one, %eight : (!torch.int, "
+      "!torch.int) -> !torch.list<int>\n"
+      "%view_shape = torch.prim.ListConstruct %two, %eight : (!torch.int, "
       "!torch.int) -> !torch.list<int>\n"
       "%start = torch.constant.int " +
       std::to_string(start) +
@@ -191,8 +207,10 @@ TEST_CASE("Advanced gather indices stay local without changing escaped lists",
   auto module = parseSourceString<ModuleOp>(source, &context);
   REQUIRE(module);
   PassManager manager(&context);
-  manager.addPass(kashi::createLocalizeIndexGeneratorsPass());
+  std::uint64_t applications = 0;
+  manager.addPass(kashi::createLocalizeIndexGeneratorsPass(&applications));
   REQUIRE(succeeded(manager.run(*module)));
+  REQUIRE(applications == (escaped ? 0 : 1));
   auto function = *module->getOps<func::FuncOp>().begin();
   auto gather = *function.front().getOps<AtenIndexTensorOp>().begin();
   auto list = gather->getOperand(1).getDefiningOp<PrimListConstructOp>();

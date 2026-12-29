@@ -1,4 +1,5 @@
 #include "fuse_sibling_pointwise.h"
+#include "optimization_pass.h"
 
 #include <array>
 
@@ -6,12 +7,11 @@
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Linalg/Transforms/Transforms.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
-#include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/IRMapping.h"
-#include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Transforms/RegionUtils.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SetVector.h"
 
 namespace {
@@ -151,13 +151,13 @@ linalg::GenericOp buildFused(linalg::GenericOp first, linalg::GenericOp second,
 
 struct FuseSiblings final : OpRewritePattern<linalg::GenericOp> {
   DominanceInfo &dominance;
-  std::uint64_t *applications;
+  llvm::function_ref<void()> onApplication;
 
   /// Reuse block dominance across rewrites; this pass never changes the CFG.
   FuseSiblings(MLIRContext *context, DominanceInfo &dominance,
-               std::uint64_t *applications)
+               llvm::function_ref<void()> onApplication)
       : OpRewritePattern(context), dominance(dominance),
-        applications(applications) {}
+        onApplication(onApplication) {}
 
   // Before
   //   %positions = linalg.generic
@@ -216,9 +216,7 @@ struct FuseSiblings final : OpRewritePattern<linalg::GenericOp> {
       auto fused = buildFused(first, second, rewriter);
       rewriter.replaceOp(first, fused->getResult(0));
       rewriter.replaceOp(second, fused->getResult(1));
-      if (applications) {
-        ++*applications;
-      }
+      onApplication();
       return success();
     }
     return failure();
@@ -226,14 +224,12 @@ struct FuseSiblings final : OpRewritePattern<linalg::GenericOp> {
 };
 
 struct FuseSiblingPointwise final
-    : PassWrapper<FuseSiblingPointwise, OperationPass<ModuleOp>> {
+    : kashi::OptimizationPass<FuseSiblingPointwise> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FuseSiblingPointwise)
 
   /// Share the optional counter with the compiler's optimization report.
   explicit FuseSiblingPointwise(std::uint64_t *applications)
-      : applications(applications) {}
-
-  std::uint64_t *applications;
+      : OptimizationPass(applications) {}
 
   /// Identify the post-GlobalOptimization checkpoint transformation.
   StringRef getArgument() const override {
@@ -251,6 +247,7 @@ struct FuseSiblingPointwise final
   /// Inline cheap coordinate recipes, then combine sibling outputs before
   /// IREE chooses separate dispatch roots. Neither step changes the CFG.
   void runOnOperation() override {
+    const auto onApplication = [this] { recordApplication(); };
     RewritePatternSet patterns(&getContext());
     linalg::populateElementwiseOpsFusionPatterns(
         patterns, [](OpOperand *operand) {
@@ -281,7 +278,7 @@ struct FuseSiblingPointwise final
           });
         });
     DominanceInfo dominance(getOperation());
-    patterns.add<FuseSiblings>(&getContext(), dominance, applications);
+    patterns.add<FuseSiblings>(&getContext(), dominance, onApplication);
     GreedyRewriteConfig config;
     config.setUseTopDownTraversal(true);
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns),

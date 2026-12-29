@@ -4,6 +4,7 @@
 #include <utility>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -475,6 +476,7 @@ TEST_CASE_METHOD(PartitionFixture, "An empty graph has no outlined segments",
 TEST_CASE_METHOD(PartitionFixture,
                  "Schema metadata is cached and controls boundaries",
                  "[partition]") {
+  const bool aliases = GENERATE(false, true);
   auto source = parse(R"mlir(
 module {
   func.func @main(%x: !torch.vtensor<[4],f32>) -> !torch.vtensor<[4],f32> {
@@ -489,14 +491,15 @@ module {
       kashi::partitionTorchModule(*source, [&](std::string_view name) {
         CHECK(name == "torch.aten.relu");
         ++queries;
-        return std::optional<bool>(true);
+        return std::optional<bool>(aliases);
       });
   REQUIRE(succeeded(result));
   CHECK(queries == 1);
   // FailureOr hides has_value(); REQUIRE above aborts if the value is absent.
   // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
   auto partition = std::move(*result);
-  CHECK(partition.segments->getBody()->empty());
+  CHECK(llvm::range_size(partition.segments->getOps<func::FuncOp>()) ==
+        (aliases ? 0 : 1));
   CHECK(succeeded(verify(*partition.driver)));
 
   std::string diagnostics;

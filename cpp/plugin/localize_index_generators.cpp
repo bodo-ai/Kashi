@@ -1,10 +1,11 @@
 #include "localize_index_generators.h"
 #include "../lib/iree_boundary.h"
+#include "optimization_pass.h"
 #include "torch_ir_utils.h"
 
 #include "mlir/IR/IRMapping.h"
-#include "mlir/Pass/Pass.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/StringSwitch.h"
 
 namespace {
@@ -128,7 +129,7 @@ private:
 /// This transformation duplicates index generating operations across
 /// segment boundaries so that they no longer need to be exported from
 /// one segment to the next.  IREE can then scalarize these.
-void localize(Block &body, std::uint64_t *applications) {
+LogicalResult localize(Block &body, llvm::function_ref<void()> onApplication) {
   auto observed = findObservedAliases(body);
   Generators generators(body, observed);
   for (Operation &op : llvm::make_early_inc_range(body.without_terminator())) {
@@ -148,11 +149,20 @@ void localize(Block &body, std::uint64_t *applications) {
     bool gatherIndices =
         isa<PrimListConstructOp>(&op) && op.getResult(0).hasOneUse() &&
         isa<AtenIndexTensorOp>(*op.getResult(0).getUsers().begin());
-    if ((!gatherIndices &&
-         !op.hasTrait<mlir::torch::Torch::OpTrait::HasValueSemantics>()) ||
-        kashi::isExplicitBoundary(op.getName().getStringRef())) {
-      generators.endRun();
-      continue;
+    if (!gatherIndices) {
+      if (!op.hasTrait<mlir::torch::Torch::OpTrait::HasValueSemantics>()) {
+        generators.endRun();
+        continue;
+      }
+      auto boundary = kashi::isTentativeBoundary(
+          op, [](Operation *constant) { return isScalarConstant(constant); });
+      if (failed(boundary)) {
+        return failure();
+      }
+      if (*boundary) {
+        generators.endRun();
+        continue;
+      }
     }
     OpBuilder builder(&op);
     bool changed = false;
@@ -163,8 +173,8 @@ void localize(Block &body, std::uint64_t *applications) {
         operand.set(replacement);
       }
     }
-    if (changed && applications) {
-      ++*applications;
+    if (changed) {
+      onApplication();
     }
   }
   // All matched operations are deterministic and non-aliasing. Unlike a blanket
@@ -177,17 +187,16 @@ void localize(Block &body, std::uint64_t *applications) {
       op.erase();
     }
   }
+  return success();
 }
 
 struct LocalizeIndexGenerators final
-    : PassWrapper<LocalizeIndexGenerators, OperationPass<ModuleOp>> {
+    : kashi::OptimizationPass<LocalizeIndexGenerators> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LocalizeIndexGenerators)
 
   /// Share the optional counter with the compiler's optimization report.
   explicit LocalizeIndexGenerators(std::uint64_t *applications)
-      : applications(applications) {}
-
-  std::uint64_t *applications;
+      : OptimizationPass(applications) {}
 
   /// Name the pass selected before segment outlining.
   StringRef getArgument() const override {
@@ -199,9 +208,13 @@ struct LocalizeIndexGenerators final
   }
   /// Straight-line SSA is required to place each clone after its driver cuts.
   void runOnOperation() override {
+    const auto onApplication = [this] { recordApplication(); };
     for (auto function : getOperation().getOps<func::FuncOp>()) {
       if (auto *body = getStraightLineBody(function)) {
-        localize(*body, applications);
+        if (failed(localize(*body, onApplication))) {
+          signalPassFailure();
+          return;
+        }
       }
     }
   }

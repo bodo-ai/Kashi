@@ -17,7 +17,6 @@
 
 #include "kashi/iree_partition.h"
 #include "iree_boundary.h"
-#include "iree_dtype_cast.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
@@ -62,84 +61,12 @@ bool supportsBoundaryType(Type type) {
   return isa<Torch::BaseTensorType, Torch::ListType, Torch::IntType>(type);
 }
 
-/// Recognize opaque Torch operations assigned to the driver.
-bool isCustomOp(Operation &op) {
-  return op.getName().getStringRef() == Torch::OperatorOp::getOperationName();
-}
-
-/// Detect tensors nested inside Torch container types.
-bool containsTensor(Type type) {
-  if (isa<Torch::BaseTensorType>(type)) {
-    return true;
-  }
-  if (auto list = dyn_cast<Torch::ListType>(type)) {
-    return containsTensor(list.getContainedType());
-  }
-  return false;
-}
-
-/// Detect integers nested inside Torch container types.
-bool containsInt(Type type) {
-  if (isa<Torch::IntType>(type)) {
-    return true;
-  }
-  if (auto list = dyn_cast<Torch::ListType>(type)) {
-    return containsInt(list.getContainedType());
-  }
-  return false;
-}
-
-/// Identify list operations that must remain in the driver.
-bool isDriverList(Operation &op, const PartitionPlan &plan) {
-  StringRef name = op.getName().getStringRef();
-  if (name == Torch::PrimListConstructOp::getOperationName()) {
-    auto list = dyn_cast<Torch::ListType>(op.getResult(0).getType());
-    if (!list) {
-      return false;
-    }
-    Type element = list.getContainedType();
-    return containsTensor(element) ||
-           (containsInt(element) &&
-            !llvm::all_of(op.getOperands(), [&](Value value) {
-              return plan.constants.contains(value.getDefiningOp());
-            }));
-  }
-  if (name == Torch::PrimListUnpackOp::getOperationName()) {
-    auto list = dyn_cast<Torch::ListType>(op.getOperand(0).getType());
-    return list && (containsTensor(list.getContainedType()) ||
-                    !plan.constants.contains(op.getOperand(0).getDefiningOp()));
-  }
-  return false;
-}
-
-/// Recognize a dtype change that must produce storage separate from its input.
-/// Generally, real dtype changes like float to int get new storage.
-/// Casts to the same dtype with copy=false don't get new storage.
-/// Layout changes also generate new storage.
-bool isValueDtypeConversion(Operation &op) {
-  auto cast = dyn_cast<Torch::AtenToDtypeOp>(&op);
-  if (!cast) {
-    return false;
-  }
-  auto input = dyn_cast<Torch::ValueTensorType>(cast.getSelf().getType());
-  auto result = dyn_cast<Torch::ValueTensorType>(cast.getType());
-  if (!input || !input.hasDtype() || !result || !result.hasDtype()) {
-    return false;
-  }
-  Type from = input.getDtype();
-  Type to = result.getDtype();
-  return from != to && from.isIntOrFloat() && to.isIntOrFloat() &&
-         isLayoutPreservingDtypeCast(cast, to);
-}
-
-/// Determine whether the PyTorch driver must retain this operation.
 FailureOr<bool> isDriverBoundary(
     Operation &op, const PartitionPlan &plan,
     const std::function<std::optional<bool>(std::string_view)> &schema,
     llvm::StringMap<std::optional<bool>> &schemaCache) {
   StringRef name = op.getName().getStringRef();
-  bool boundary =
-      isCustomOp(op) || isExplicitBoundary(name) || isDriverList(op, plan);
+  std::optional<bool> schemaAliases;
   if (name.starts_with("torch.aten.") && schema) {
     auto [it, inserted] = schemaCache.try_emplace(name);
     if (inserted) {
@@ -148,25 +75,12 @@ FailureOr<bool> isDriverBoundary(
     if (!it->second) {
       return op.emitError("unknown ATen schema: ") << name;
     }
-    boundary = boundary || (*it->second && !isValueDtypeConversion(op));
-  } else if (name.starts_with("torch.aten.")) {
-    if (!op.getName().isRegistered()) {
-      return op.emitError("unknown ATen operation: ") << name;
-    }
-    boundary = boundary || (!op.hasTrait<Torch::OpTrait::HasValueSemantics>() &&
-                            !isValueDtypeConversion(op));
+    schemaAliases = *it->second;
   }
-  if (!boundary && !name.starts_with("torch.aten.") &&
-      !name.starts_with("torch.constant.") &&
-      name != Torch::ValueTensorLiteralOp::getOperationName() &&
-      name != Torch::PrimListConstructOp::getOperationName() &&
-      name != Torch::PrimListUnpackOp::getOperationName()) {
-    if (!op.getName().isRegistered()) {
-      return op.emitError("unknown Torch operation: ") << name;
-    }
-    boundary = !op.hasTrait<Torch::OpTrait::HasValueSemantics>();
-  }
-  return boundary;
+  return isTentativeBoundary(
+      op,
+      [&](Operation *constant) { return plan.constants.contains(constant); },
+      schemaAliases);
 }
 
 /// Recognize supported views with an importer-provided contiguous-layout proof.
