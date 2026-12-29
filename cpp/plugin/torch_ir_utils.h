@@ -153,9 +153,11 @@ inline std::optional<int64_t> constantInt(mlir::Value value) {
 
 /// Scalar constants dominate every clone; tensor literals are not scalar
 /// leaves.
-inline bool isScalarConstant(Operation *op) {
-  return op && isa<ConstantIntOp, ConstantFloatOp, ConstantBoolOp,
-                   ConstantNoneOp, ConstantDeviceOp>(op);
+inline bool isScalarConstant(mlir::Operation *op) {
+  namespace Torch = mlir::torch::Torch;
+  return op && mlir::isa<Torch::ConstantIntOp, Torch::ConstantFloatOp,
+                         Torch::ConstantBoolOp, Torch::ConstantNoneOp,
+                         Torch::ConstantDeviceOp>(op);
 }
 
 /// Normalize a constant axis and reject indices outside the rank.
