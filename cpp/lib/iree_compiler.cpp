@@ -32,6 +32,7 @@
 #include "../plugin/sink_rotary_normalization.h"
 #include "kashi/iree_partition.h"
 #include "kashi/kernel_manifest.h"
+#include "kernel_manifest_detail.h"
 
 #include <cassert>
 #include <cstdint>
@@ -511,18 +512,14 @@ void emitNativeManifest(Invocation &invocation, const fs::path &dir,
 }
 
 /// Save a textual checkpoint without changing the current module.
-void capturePhase(Invocation &invocation, const fs::path &path,
+void capturePhase(mlir::ModuleOp module, const fs::path &path,
                   Diagnostics &diagnostics) {
-  auto module = invocation.takeModule();
-  // The launch ABI reader consumes textual operation forms; location suffixes
-  // are not part of that ABI. Keep provenance on partitioned/driver MLIR.
   writeArtifact(path, diagnostics, "write " + path.filename().string(),
                 [&](llvm::raw_ostream &out) {
                   module->print(out);
                   out << '\n';
                   return success();
                 });
-  invocation.putModule(std::move(module), "verify phase checkpoint");
 }
 
 /// Run IREE lowering and capture artifacts at the selected checkpoints.
@@ -557,9 +554,18 @@ void lowerWithCheckpoints(Invocation &invocation, const fs::path &dir,
           identities = captureFlow(invocation, dir, diagnostics);
         }
         if (phaseSnapshot) {
-          capturePhase(invocation,
+          auto module = invocation.takeModule();
+          capturePhase(*module,
                        dir / "phases" / ("module." + name.str() + ".mlir"),
                        diagnostics);
+          auto result =
+              phase == Phase::Stream
+                  ? collectStreamLayout(*module, identities)
+                  : collectTargetLaunchInfo(*module, dir, backend, identities);
+          if (failed(result)) {
+            diagnostics.fail("extract dispatch metadata at " + name);
+          }
+          invocation.putModule(std::move(module), "verify phase checkpoint");
         }
         if (manifest) {
           emitNativeManifest(invocation, dir, backend, identities, diagnostics);

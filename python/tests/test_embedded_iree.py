@@ -245,6 +245,7 @@ def _packed_attention_reference(inputs, kind, geometry):
 @pytest.mark.parametrize(
     "metadata", ["clean", "full-shape", "constant-dim", "head-dim"]
 )
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_packed_rms_norm_and_rope_share_segments(
     tmp_path, monkeypatch, kind, target, tokens, metadata
 ):
@@ -271,6 +272,7 @@ def test_packed_rms_norm_and_rope_share_segments(
         ),
     ],
 )
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_profile_packed_rms_norm_and_rope_share_dispatches(
     tmp_path, monkeypatch, target, tokens
 ):
@@ -415,7 +417,6 @@ def _check_packed_rms_norm_and_rope(
     for weight in inputs[1:3]:
         torch._dynamo.mark_static(weight)
     captures, compilations, executions = [], [], []
-    torch._dynamo.reset()
     compiled = torch.compile(
         attention_inputs, backend=capture, fullgraph=True, dynamic=True
     )

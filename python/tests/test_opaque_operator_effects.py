@@ -119,7 +119,6 @@ def _capture_normalization(case):
     partners = torch.tensor([2, 3, 0, 1])
     cache = torch.tensor([[0.1, 0.2, 0.3, 0.4], [0.25, 0.5, 0.75, 1.0]]).bfloat16()
     negative = torch.tensor([True, True, False, False])
-    torch._dynamo.reset()
     actual, observed = torch.compile(model, backend=capture, fullgraph=True)(
         x, weight, other, positions, partners, cache, negative
     )
@@ -170,6 +169,7 @@ def _capture_normalization(case):
         ("alias-mutation", 0),
     ],
 )
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_opaque_schema_effects_preserve_normalization_safety(
     tmp_path, case, expected_sinking
 ):

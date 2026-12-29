@@ -1,5 +1,6 @@
 """Shared fixtures for the Python test suite."""
 
+import gc
 import json
 import sys
 from pathlib import Path
@@ -11,6 +12,15 @@ from vllm_test_utils import QWEN_CONFIG, SIMPLE_VLLM_CONFIG, vllm_test_environme
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TEST_MODELS_DIR = Path(__file__).resolve().parent / "models"
+
+
+@pytest.fixture
+def isolated_dynamo():
+    """Dynamo doesn't cleanup until interpreter exit by default. This was keeping references to nanobind modules around longer than necessary"""
+    torch._dynamo.reset()
+    yield
+    torch._dynamo.reset()
+    gc.collect()
 
 
 @pytest.fixture(autouse=True)

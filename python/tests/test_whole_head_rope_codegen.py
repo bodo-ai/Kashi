@@ -123,6 +123,7 @@ def _assert_distributed_epilogues(artifacts):
     ],
 )
 @pytest.mark.parametrize("tokens", [1, 5], ids=["decode", "prefill"])
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_profile_qk_epilogues_distribute_output_channels(
     tmp_path, monkeypatch, target, tokens
 ):

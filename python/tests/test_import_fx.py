@@ -275,6 +275,7 @@ def _main_signature(text):
     return next(line for line in text.splitlines() if "func.func @main" in line)
 
 
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_import_fx_symbolic_size_feeding_empty():
     gm, _ = _captured_ops_model()
     assert gm.graph.find_nodes(op="call_function", target=torch.Size)
@@ -293,6 +294,7 @@ def test_import_fx_symbolic_size_feeding_empty():
     assert "torch.constant.int 3" not in text
 
 
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_import_fx_custom_ops_and_opaque_inputs():
     gm, _ = _captured_ops_model()
 
@@ -369,6 +371,7 @@ def test_import_fx_rejects_multi_overload_packet():
         import_fx(gm)
 
 
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_import_fx_opaque_hook_is_not_global():
     from iree.compiler.extras import fx_importer
 
@@ -410,7 +413,6 @@ def _capture_attention(body, *extra, dynamic=None):
         graphs.append(gm)
         raise _StopCapture
 
-    torch._dynamo.reset()
     q, k, v = (torch.randn(3, 2, 4) for _ in range(3))
     with pytest.raises(Exception, match="_StopCapture"):
         torch.compile(Model(), backend=backend, fullgraph=True, dynamic=dynamic)(
@@ -444,6 +446,7 @@ def _vllm_attention(q, k, v, name):
     return out.view(3, 8)
 
 
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_import_fx_functionalizes_vllm_attention():
     gm = _capture_attention(_vllm_attention)
     result = import_fx(gm)
@@ -462,6 +465,7 @@ def test_import_fx_functionalizes_vllm_attention():
     assert gm.graph.find_nodes(op="call_function", target=ATTENTION)
 
 
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_import_fx_removes_dead_attention_buffer():
     text = str(import_fx(_capture_attention(_vllm_attention)).module)
 
@@ -475,6 +479,7 @@ def _unused_kv_update(q, k, v, name):
     return q
 
 
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_import_fx_keeps_unused_custom_ops():
     text = str(import_fx(_capture_attention(_unused_kv_update)).module)
 
@@ -491,6 +496,7 @@ def _two_layers(q, k, v, name):
     return b
 
 
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_import_fx_functionalizes_each_attention_call():
     text = str(import_fx(_capture_attention(_two_layers)).module)
 
@@ -506,6 +512,7 @@ def _output_as_dep(q, k, v, name):
     return out
 
 
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_import_fx_functionalizes_attention_with_output_as_dep():
     text = str(import_fx(_capture_attention(_output_as_dep)).module)
 
@@ -563,6 +570,7 @@ def _scaled(q, k, v, name):
     ],
     ids=["graph-input", "chunk", "aliased-base", "shape", "strided", "scaled"],
 )
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_import_fx_rejects_unsafe_attention(body, extra, match):
     gm = _capture_attention(body, *extra)
     with pytest.raises(NotImplementedError, match=match):
@@ -592,6 +600,7 @@ def _gdn(op, qkv, b, a, name):
 
 @pytest.mark.parametrize("op_name", GDN_OPS)
 @pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_import_fx_functionalizes_gdn_attention(op_name, dynamic):
     gm = _capture_gdn(op_name, _gdn, dynamic=dynamic)
     result = import_fx(gm)
@@ -623,6 +632,7 @@ def _gdn_empty(op, qkv, b, a, name):
 
 
 @pytest.mark.parametrize("op_name", GDN_OPS)
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_import_fx_functionalizes_gdn_attention_into_empty_buffer(op_name):
     """vLLM's CUDA path leaves the buffer uninitialized; the op records that so
     ``rebuild_fx`` allocates the same way."""
@@ -645,6 +655,7 @@ def _two_gdn_layers(op, qkv, b, a, name):
 
 
 @pytest.mark.parametrize("op_name", GDN_OPS)
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_import_fx_functionalizes_each_gdn_call(op_name):
     text = str(import_fx(_capture_gdn(op_name, _two_gdn_layers)).module)
 
@@ -659,6 +670,7 @@ def _unused_gdn(op, qkv, b, a, name):
 
 
 @pytest.mark.parametrize("op_name", GDN_OPS)
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_import_fx_keeps_unused_gdn_call(op_name):
     text = str(import_fx(_capture_gdn(op_name, _unused_gdn)).module)
 
@@ -717,6 +729,7 @@ def _gdn_wrong_device(op, qkv, b, a, name):
     ],
     ids=["graph-input", "view", "reused", "alias", "dtype", "device"],
 )
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_import_fx_rejects_unsafe_gdn_attention(op_name, body, extra, match):
     gm = _capture_gdn(op_name, body, *extra)
     with pytest.raises(NotImplementedError, match=match):
@@ -729,6 +742,7 @@ def _qwen_gdn_aiter(op, qkvz, ba, unused, name):
     return out, z
 
 
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_import_fx_keeps_aiter_qwen_gdn_attention():
     """With ``use_aiter`` the op writes two buffers. It is not functionalized,
     and is rebuilt as the same call."""
@@ -777,6 +791,7 @@ def _silu_new_empty(x):
 
 @pytest.mark.parametrize("body", [_silu_empty, _silu_new_empty])
 @pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_import_fx_functionalizes_silu_and_mul(body, dynamic):
     gm = _capture(body, torch.randn(3, 8), dynamic=dynamic)
     result = import_fx(gm)
@@ -831,6 +846,7 @@ def _silu_wrong_dtype(x):
     ],
     ids=["graph-input", "view", "used-before", "dtype"],
 )
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_import_fx_rejects_unsafe_silu_and_mul(body, extra, match):
     gm = _capture(body, torch.randn(3, 8), *extra)
     with pytest.raises(NotImplementedError, match=match):
@@ -863,6 +879,7 @@ def _mrope(positions, q, k, cache):
 
 
 @pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_import_fx_functionalizes_mrope(dynamic):
     gm = _capture(_mrope, *_mrope_inputs(), dynamic=dynamic)
     result = import_fx(gm)
@@ -902,6 +919,7 @@ def _mrope_query_only(positions, q, k, cache):
 
 
 @pytest.mark.parametrize("body", [_mrope_unused, _mrope_query_only])
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_import_fx_keeps_mrope_with_unused_results(body):
     text = str(import_fx(_capture(body, *_mrope_inputs())).module)
 
@@ -948,6 +966,7 @@ def _mrope_chunk_views(positions, q, k, cache):
 
 @pytest.mark.parametrize("body", [_mrope_split, _mrope_chunk_views])
 @pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_import_fx_keeps_mrope_of_split_pieces(body, dynamic):
     """Different pieces of one split: the call is not functionalized, and is
     rebuilt as the same call."""
@@ -1022,6 +1041,7 @@ def _mrope_unsafe_split_base_read_after(positions, q, k, cache):
         (_mrope_base_read_after, "alias"),
     ],
 )
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_import_fx_rejects_unsafe_mrope(body, match):
     gm = _capture(body, *_mrope_inputs())
     with pytest.raises(NotImplementedError, match=match):

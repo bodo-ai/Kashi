@@ -1,47 +1,15 @@
 """Launch IREE CUDA PTX exports directly on PyTorch's current stream."""
 
 import ctypes
-import re
 import threading
 from pathlib import Path
 
-from kashi.iree_dispatch import (
-    _balanced,
-    _create_kernel,
-    _metadata,
-    _split,
-    _unsupported,
-)
+from kashi.iree_dispatch import _create_kernel, _KernelManifest
 
 _LOCK = threading.RLock()
 _DRIVER = None
 _MODULES = {}
 _FUNCTIONS = {}
-
-
-def _ptx_image(
-    path, target, stable, stream_args, binding_count, constant_count, export, symbol
-):
-    """Validate the PTX entry ABI and return the image and pointer alignments."""
-    del target, stable, stream_args
-    ptx = path.read_text()
-    match = re.search(rf"(?<![\w.])\.entry\s+{re.escape(symbol)}\s*\(", ptx)
-    if not match:
-        _unsupported(export, f"PTX entry symbol {symbol}")
-    params, _ = _balanced(ptx, match.end() - 1, "(", ")")
-    params = _split(params)
-    if len(params) != binding_count + constant_count:
-        _unsupported(export, "PTX parameter count")
-    if any(
-        not re.search(r"\.param\s+\.u64\s+\.ptr\s+\.global", p)
-        for p in params[:binding_count]
-    ) or any(not re.search(r"\.param\s+\.b32\b", p) for p in params[binding_count:]):
-        _unsupported(export, "PTX pointer or constant parameter types")
-    aligns = []
-    for param in params[:binding_count]:
-        align = re.search(r"\.align\s+(\d+)", param)
-        aligns.append(int(align.group(1)) if align else 1)
-    return ptx, aligns
 
 
 def _driver():
@@ -119,12 +87,11 @@ def _function_handle(lib, context, ptx, symbol, shared):
         key = (context, ptx)
         module = _MODULES.get(key)
         if module is None:
-            image = ctypes.create_string_buffer(ptx.encode() + b"\0")
             module = ctypes.c_void_p()
             _check(
                 lib,
                 "cuModuleLoadData",
-                lib.cuModuleLoadData(ctypes.byref(module), image),
+                lib.cuModuleLoadData(ctypes.byref(module), ptx),
             )
             _MODULES[key] = module
         fkey = (key, symbol)
@@ -148,7 +115,13 @@ def _function_handle(lib, context, ptx, symbol, shared):
         return function
 
 
-def create_cuda_kernel(executable: str, export: str, *, artifact_dir: Path):
+def create_cuda_kernel(
+    executable: str,
+    export: str,
+    *,
+    artifact_dir: Path,
+    manifest: _KernelManifest | None = None,
+):
     """Create a stable FX-compatible callable for one IREE CUDA PTX export.
 
     The returned callable accepts flow arguments plus workload, argument_dims,
@@ -157,10 +130,14 @@ def create_cuda_kernel(executable: str, export: str, *, artifact_dir: Path):
     All tensors must be CUDA tensors on one device; unsupported layouts and ABI
     forms raise instead of silently changing the computation.
     """
-    metadata = _metadata(
-        Path(artifact_dir), executable, export, image_loader=_ptx_image, backend="CUDA"
+    manifest = manifest or _KernelManifest(artifact_dir, "cuda")
+    record = manifest.record(executable, export)
+    return _create_kernel(
+        record,
+        manifest.grid(record),
+        manifest.image(record),
+        _launch_cuda,
     )
-    return _create_kernel(executable, export, metadata, _launch_cuda, "cuda", __name__)
 
 
 def _launch_cuda(ptx, symbol, shared, grid, block, stream, params, export):

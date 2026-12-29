@@ -292,6 +292,7 @@ def test_integer_tensor_index_remains_a_view():
     assert values[-1, 0].item() == 123
 
 
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_cpu_multimodal_rotary_embedding_round_trip():
     """The real CPU MRoPE path preserves interleaved query and key rotations."""
     from vllm.config import VllmConfig, set_current_vllm_config
@@ -313,12 +314,12 @@ def test_cpu_multimodal_rotary_embedding_round_trip():
     query = torch.linspace(-1, 1, 48, dtype=torch.bfloat16).reshape(3, 16)
     key = torch.linspace(-2, 2, 24, dtype=torch.bfloat16).reshape(3, 8)
     expected = rotary.forward_native(positions, query, key)
-    torch._dynamo.reset()
     compiled = torch.compile(rotary.forward_native, backend=compile_fx, fullgraph=True)
     assert_tree_close(compiled(positions, query, key), expected)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_mrope_kernel_round_trip():
     """vLLM's real in-place MRoPE kernel gives the same result when rebuilt."""
     import vllm.model_executor.layers.rotary_embedding.mrope  # noqa: F401
@@ -337,7 +338,6 @@ def test_mrope_kernel_round_trip():
     inputs = positions, q, k, cache
     expected = rotate(*inputs)
     assert not torch.equal(expected[1], q * 2)  # the kernel rotated its input
-    torch._dynamo.reset()
     compiled = torch.compile(rotate, backend=compile_fx, fullgraph=True)
 
     saved = q.clone(), k.clone()
@@ -349,6 +349,7 @@ def test_mrope_kernel_round_trip():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
 @pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_split_mrope_kernel_round_trip(dynamic):
     """Attention without query/key norms rotates two pieces of one split. The
     third piece, which shares their storage, is read afterwards."""
@@ -368,7 +369,6 @@ def test_split_mrope_kernel_round_trip(dynamic):
     inputs = positions, hidden, cache
     expected = rotate(*inputs)
     assert not torch.equal(expected[0], hidden[:, :16] * 2)
-    torch._dynamo.reset()
     compiled = torch.compile(
         rotate, backend=compile_fx, fullgraph=True, dynamic=dynamic
     )
@@ -377,6 +377,7 @@ def test_split_mrope_kernel_round_trip(dynamic):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_silu_and_mul_kernel_round_trip():
     """vLLM's real silu_and_mul kernel gives the same result when rebuilt."""
     import vllm._custom_ops  # noqa: F401
@@ -388,7 +389,6 @@ def test_silu_and_mul_kernel_round_trip():
 
     x = torch.randn(3, 8, dtype=torch.bfloat16, device="cuda")
     expected = silu_and_mul(x)
-    torch._dynamo.reset()
     compiled = torch.compile(silu_and_mul, backend=compile_fx, fullgraph=True)
     torch.testing.assert_close(compiled(x), expected, rtol=0, atol=0)
 

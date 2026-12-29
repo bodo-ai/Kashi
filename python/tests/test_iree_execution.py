@@ -86,6 +86,7 @@ def test_rocm_target_uses_the_graph_device(monkeypatch):
 @pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
 @pytest.mark.parametrize("mode", [None, _NATIVE_MODE], ids=["default", "native"])
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_iree_graph_executes_dynamic_tensors_on_current_stream(
     tmp_path, monkeypatch, mode
 ):
@@ -96,7 +97,6 @@ def test_iree_graph_executes_dynamic_tensors_on_current_stream(
         monkeypatch.delenv("KASHI_IREE_EXECUTION", raising=False)
     else:
         monkeypatch.setenv("KASHI_IREE_EXECUTION", mode)
-    torch._dynamo.reset()
 
     def backend(gm, example_inputs):
         """Compile the captured graph and return its executable forward method."""
@@ -119,11 +119,10 @@ def test_iree_graph_executes_dynamic_tensors_on_current_stream(
 @pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_iree_reduced_precision_sigmoid_matches_torch(tmp_path, dtype):
     """Sigmoid's intermediate rounding must match PyTorch when fused with a gate."""
     from kashi.iree_backend import compile_iree_fx
-
-    torch._dynamo.reset()
 
     def backend(gm, example_inputs):
         return compile_iree_fx(gm, output_dir=tmp_path).graph.forward
@@ -147,11 +146,10 @@ def test_iree_reduced_precision_sigmoid_matches_torch(tmp_path, dtype):
 
 @pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_iree_graph_preserves_mutating_custom_boundary(tmp_path):
     """Preserve writes consumed by later compiled segments."""
     from kashi.iree_backend import compile_iree_fx
-
-    torch._dynamo.reset()
 
     def backend(gm, example_inputs):
         """Compile the captured graph and return its executable forward method."""
@@ -174,11 +172,10 @@ def test_iree_graph_preserves_mutating_custom_boundary(tmp_path):
 @pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_iree_graph_matmul_matches_torch(tmp_path, dtype):
     """Reproduce matrix multiplication for real model dtypes."""
     from kashi.iree_backend import compile_iree_fx
-
-    torch._dynamo.reset()
 
     def backend(gm, example_inputs):
         """Compile the captured graph and return its executable forward method."""
@@ -198,11 +195,11 @@ def test_iree_graph_matmul_matches_torch(tmp_path, dtype):
 @pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
 @pytest.mark.parametrize("destination", ["cuda", "cpu"])
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_iree_to_copy_preserves_noncontiguous_input(tmp_path, destination):
     """Device/dtype copies must keep PyTorch's storage and device semantics."""
     from kashi.iree_backend import compile_iree_fx
 
-    torch._dynamo.reset()
     device = torch.device(destination)
 
     def backend(gm, example_inputs):
@@ -221,11 +218,10 @@ def test_iree_to_copy_preserves_noncontiguous_input(tmp_path, destination):
 
 @pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_iree_graph_preserves_split_view_mutation(tmp_path):
     """A custom mutation of a split view must update its original tensor."""
     from kashi.iree_backend import compile_iree_fx
-
-    torch._dynamo.reset()
 
     def backend(gm, example_inputs):
         """Compile the captured graph and return its executable forward method."""
@@ -250,11 +246,10 @@ def test_iree_graph_preserves_split_view_mutation(tmp_path):
 
 @pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_iree_graph_keeps_distinct_outputs_independent(tmp_path):
     """IREE common-subexpression elimination must not create new aliases."""
     from kashi.iree_backend import compile_iree_fx
-
-    torch._dynamo.reset()
 
     def backend(gm, example_inputs):
         """Compile the captured graph and return its executable forward method."""
@@ -275,13 +270,12 @@ def test_iree_graph_keeps_distinct_outputs_independent(tmp_path):
 
 @pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_torch_compile_iree_backend_keeps_artifacts_alive():
     """The public backend can execute repeatedly without a caller-owned directory."""
     import gc
 
     from kashi.iree_backend import compile_iree_backend
-
-    torch._dynamo.reset()
 
     def model(x):
         """Run an operation lowered to an IREE dispatch."""
@@ -296,12 +290,12 @@ def test_torch_compile_iree_backend_keeps_artifacts_alive():
 
 @pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_direct_gpu_backend_supports_graph_replay(monkeypatch):
     """Direct launches participate in CUDA graph capture and replay."""
     from kashi.iree_backend import compile_iree_backend
 
     monkeypatch.setenv("KASHI_IREE_EXECUTION", _NATIVE_MODE)
-    torch._dynamo.reset()
 
     def model(x):
         """Run a kernel with stable input and output buffers."""
@@ -321,11 +315,10 @@ def test_direct_gpu_backend_supports_graph_replay(monkeypatch):
 
 @pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_iree_graph_preserves_unsigned_dtype():
     """IREE's signless integer types must retain PyTorch's unsigned dtype."""
     from kashi.iree_backend import compile_iree_backend
-
-    torch._dynamo.reset()
 
     def model(x):
         """Exercise unsigned arithmetic with values crossing the sign bit."""
@@ -338,11 +331,10 @@ def test_iree_graph_preserves_unsigned_dtype():
 
 @pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
+@pytest.mark.usefixtures("isolated_dynamo")
 def test_iree_zero_buffer_preserves_partial_mutation():
     """A GDN-like custom op writes only part of its zero-initialized buffer."""
     from kashi.iree_backend import compile_iree_backend
-
-    torch._dynamo.reset()
 
     def model(source):
         output = torch.zeros(
