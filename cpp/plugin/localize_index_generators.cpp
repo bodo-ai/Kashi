@@ -159,7 +159,7 @@ LogicalResult localize(Block &body, llvm::function_ref<void()> onApplication) {
       if (failed(boundary)) {
         return failure();
       }
-      if (*boundary) {
+      if (boundary == true) {
         generators.endRun();
         continue;
       }

@@ -75,7 +75,7 @@ FailureOr<bool> isDriverBoundary(
     if (!it->second) {
       return op.emitError("unknown ATen schema: ") << name;
     }
-    schemaAliases = *it->second;
+    schemaAliases = it->second;
   }
   return isTentativeBoundary(
       op,

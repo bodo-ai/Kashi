@@ -12,6 +12,7 @@
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchDialect.h"
+#include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -512,6 +513,46 @@ module {
       [](std::string_view) -> std::optional<bool> { return std::nullopt; });
   CHECK(failed(unknown));
   CHECK_THAT(diagnostics, ContainsSubstring("unknown ATen schema"));
+}
+
+TEST_CASE_METHOD(PartitionFixture,
+                 "Numeric dtype changes require a supported memory format",
+                 "[partition]") {
+  const auto [format, compiled] =
+      GENERATE(table<const char *, bool>({{"%none", true},
+                                          {"%preserve", true},
+                                          {"%contiguous", false},
+                                          {"%channels_last", false},
+                                          {"%runtime", false}}));
+  CAPTURE(format);
+  auto source = parse(
+      std::string(R"mlir(
+module {
+  func.func @main(%x: !torch.vtensor<[4],f32>, %runtime: !torch.int) -> !torch.vtensor<[4],f64> {
+    %dtype = torch.constant.int 7
+    %preserve = torch.constant.int 1
+    %contiguous = torch.constant.int 0
+    %channels_last = torch.constant.int 2
+    %false = torch.constant.bool false
+    %none = torch.constant.none
+    %base = torch.aten.relu %x : !torch.vtensor<[4],f32> -> !torch.vtensor<[4],f32>
+    %converted = torch.aten.to.dtype %base, %dtype, %false, %false, )mlir") +
+      format +
+      R"mlir( : !torch.vtensor<[4],f32>, !torch.int, !torch.bool, !torch.bool, )mlir" +
+      (StringRef(format) == "%none" ? "!torch.none" : "!torch.int") +
+      R"mlir( -> !torch.vtensor<[4],f64>
+    %out = torch.aten.relu %converted : !torch.vtensor<[4],f64> -> !torch.vtensor<[4],f64>
+    return %out : !torch.vtensor<[4],f64>
+  }
+}
+)mlir");
+  auto result = partition(*source);
+  CHECK(llvm::range_size(result.segments->getOps<func::FuncOp>()) ==
+        (compiled ? 1 : 2));
+  auto driver = result.driver->lookupSymbol<func::FuncOp>("main");
+  CHECK(
+      llvm::range_size(driver.front().getOps<torch::Torch::AtenToDtypeOp>()) ==
+      (compiled ? 0 : 1));
 }
 
 TEST_CASE_METHOD(PartitionFixture, "Clone remains a driver allocation",
