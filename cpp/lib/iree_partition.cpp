@@ -13,7 +13,7 @@
 // layout constraint and the driver's observable shared-storage behavior.
 //
 // Complete algorithm, boundary rules, and layout/storage constraints:
-// [Partitioning Torch graphs](../../specs/partitioning.md).
+// [Partitioning Torch graphs](../../docs/partitioning.md).
 
 #include "kashi/iree_partition.h"
 #include "iree_dtype_cast.h"
