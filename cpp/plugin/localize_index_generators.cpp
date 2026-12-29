@@ -12,13 +12,6 @@ using namespace mlir;
 using namespace mlir::torch::Torch;
 using namespace kashi::torch_ir;
 
-/// Scalar constants dominate every clone; tensor literals are not scalar
-/// leaves.
-bool isScalarConstant(Operation *op) {
-  return op && isa<ConstantIntOp, ConstantFloatOp, ConstantBoolOp,
-                   ConstantNoneOp, ConstantDeviceOp>(op);
-}
-
 /// Only deterministic, non-aliasing recipes qualify. ReadOnly alone would also
 /// admit random factories and reads of runtime tensors, which cannot be copied.
 bool isGeneratorOperation(Operation *op) {
