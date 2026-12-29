@@ -122,7 +122,10 @@ TEST_CASE("GPU exports validate the lowered LLVM definition before linking") {
   bool declaration = false;
   bool variadic = false;
   SECTION("CUDA needs no kernel marker") { accepted = true; }
-  SECTION("CUDA rejects HIP's inreg attribute") { attribute = "llvm.inreg"; }
+  SECTION("register hints do not change launch argument packing") {
+    attribute = "llvm.inreg";
+    accepted = true;
+  }
   SECTION("unused binding") {
     attribute = "llvm.readnone";
     accepted = true;
@@ -138,7 +141,8 @@ TEST_CASE("GPU exports validate the lowered LLVM definition before linking") {
   }
   SECTION("constant before binding") { std::swap(params[0], params[2]); }
   SECTION("wrong constant type") { params[2] = builder.getI64Type(); }
-  SECTION("unsupported attribute") { attribute = "llvm.byval"; }
+  SECTION("by-value parameter") { attribute = "llvm.byval"; }
+  SECTION("indirect return parameter") { attribute = "llvm.sret"; }
   SECTION("zero alignment") { alignment = builder.getI32IntegerAttr(0); }
   SECTION("largest power-of-two alignment representable in uint64_t") {
     alignment = builder.getIntegerAttr(builder.getIntegerType(128),
@@ -180,7 +184,11 @@ TEST_CASE("GPU exports validate the lowered LLVM definition before linking") {
   if (marker) {
     kernel->setAttr("rocdl.kernel", marker);
   }
-  kernel.setArgAttr(0, attribute, builder.getUnitAttr());
+  Attribute value = builder.getUnitAttr();
+  if (attribute == "llvm.byval" || attribute == "llvm.sret") {
+    value = TypeAttr::get(builder.getI32Type());
+  }
+  kernel.setArgAttr(0, attribute, value);
   kernel.setArgAttr(index, "llvm.align", alignment);
   kernel.setArgAttr(1, "llvm.align", builder.getI32IntegerAttr(16));
   REQUIRE(succeeded(grids.compile(backend)) == accepted);

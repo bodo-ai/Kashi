@@ -86,6 +86,33 @@ LogicalResult extractGridFunction(ModuleOp host,
   return success();
 }
 
+/// Take a grid function with a variable number of index arguments and rewrite
+/// it to a fixed signature that can be called from the host. Before:
+///
+/// func.func @kashi_grid_0(%n: index) -> (index, index, index) {
+///  %c1 = arith.constant 1 : index
+///  return %n, %c1, %c1 : index, index, index
+///}
+///
+/// After:
+/// func.func @kashi_grid_0(%workload: !llvm.ptr, %xyz: !llvm.ptr) {
+///  %p0 = llvm.getelementptr %workload[0] : (!llvm.ptr) -> !llvm.ptr, i64
+///  %n64 = llvm.load %p0 : !llvm.ptr -> i64
+///  %n = arith.index_cast %n64 : i64 to index
+///  %c1 = arith.constant 1 : index
+///
+///  %x = arith.index_cast %n : index to i64
+///  %y = arith.index_cast %c1 : index to i64
+///  %z = arith.index_cast %c1 : index to i64
+///
+///  %px = llvm.getelementptr %xyz[0] : (!llvm.ptr) -> !llvm.ptr, i64
+///  %py = llvm.getelementptr %xyz[1] : (!llvm.ptr) -> !llvm.ptr, i64
+///  %pz = llvm.getelementptr %xyz[2] : (!llvm.ptr) -> !llvm.ptr, i64
+///  llvm.store %x, %px : i64, !llvm.ptr
+///  llvm.store %y, %py : i64, !llvm.ptr
+///  llvm.store %z, %pz : i64, !llvm.ptr
+///  return
+///}
 void exposeGridABI(func::FuncOp fn) {
   auto *context = fn.getContext();
   context->loadDialect<LLVM::LLVMDialect>();

@@ -56,6 +56,8 @@ struct KernelIdentity {
 /// if the symbols cannot be resolved, renamed, or retargeted.
 /// Save flow.mlir first: FX reassembly uses the original references as
 /// manifest keys. Only the in-memory IR is renamed.
+/// Kernel arguments are extracted from the Flow ABI and the Flow export's type
+/// signature.
 mlir::FailureOr<std::vector<KernelIdentity>>
 identifyKernels(mlir::ModuleOp module);
 

@@ -79,14 +79,9 @@ Build a wheel with `pixi run python -m build --wheel`. Standard Python build too
 
 ### IDE Configuration
 
-To enable clangd in VS Code for C/C++ development, symlink `compile_commands.json` in `build` directory if it doesn't exist.
-For example:
+Run `pixi run build` to create or refresh `build/compile_commands.json` for clangd.
 
-```sh
-ln -sfn build/scikit/cp314-cp314-macosx_15_0_arm64-iree-5332c68/compile_commands.json build/compile_commands.json
-```
-
-Also, add these settings to `.vscode/settings.json`:
+For VS Code, add these settings to `.vscode/settings.json`:
 
 ```
 {

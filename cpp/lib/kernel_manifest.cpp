@@ -100,8 +100,12 @@ FailureOr<std::vector<KernelIdentity>> identifyKernels(ModuleOp module) {
 }
 
 namespace {
-LogicalResult validateGpuParameter(LLVM::LLVMFuncOp kernel, IreeBackend backend,
-                                   unsigned index, bool isBinding,
+/// Validate that a GPU Kernel matches the expected ABI for its backend and
+/// collect binding alignments. The ABI is determined by IREE, this validation
+/// is primarily to catch ABI mismatches between IREE's LLVMGPU lowering and
+/// Kashi's expectation.
+LogicalResult validateGpuParameter(LLVM::LLVMFuncOp kernel, unsigned index,
+                                   bool isBinding,
                                    uint64_t &requiredAlignment) {
   using Dialect = LLVM::LLVMDialect;
   constexpr unsigned globalAddressSpace = 1;
@@ -127,16 +131,15 @@ LogicalResult validateGpuParameter(LLVM::LLVMFuncOp kernel, IreeBackend backend,
       requiredAlignment = alignment.getValue().getZExtValue();
       continue;
     }
-    bool allowed =
-        name == Dialect::getNoUndefAttrName() ||
-        (backend == IreeBackend::ROCM && name == Dialect::getInRegAttrName()) ||
-        (ptr && (name == Dialect::getNoAliasAttrName() ||
-                 name == Dialect::getNonNullAttrName() ||
-                 name == Dialect::getReadnoneAttrName() ||
-                 name == Dialect::getReadonlyAttrName() ||
-                 name == Dialect::getWriteOnlyAttrName() ||
-                 name == Dialect::getNoCaptureAttrName()));
-    if (!allowed || !isa<UnitAttr>(attr.getValue())) {
+    if (name == Dialect::getByValAttrName() ||
+        name == Dialect::getByRefAttrName() ||
+        name == Dialect::getStructRetAttrName() ||
+        name == Dialect::getInAllocaAttrName() ||
+        name == Dialect::getPreallocatedAttrName() ||
+        name == Dialect::getNestAttrName() ||
+        name == Dialect::getStackAlignmentAttrName() ||
+        name == Dialect::getSExtAttrName() ||
+        name == Dialect::getZExtAttrName()) {
       return kernel.emitError("unsupported GPU parameter attribute ") << name;
     }
   }
@@ -172,8 +175,7 @@ LogicalResult collectGpuKernelAbi(IREE::HAL::ExecutableExportOp op,
   for (unsigned index = 0; index < type.getNumParams(); ++index) {
     bool isBinding = index < bindings;
     uint64_t alignment = 0;
-    if (failed(validateGpuParameter(kernel, backend, index, isBinding,
-                                    alignment))) {
+    if (failed(validateGpuParameter(kernel, index, isBinding, alignment))) {
       return failure();
     }
     if (isBinding) {

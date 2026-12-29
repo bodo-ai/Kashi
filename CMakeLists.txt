@@ -6,6 +6,15 @@ project(kashi LANGUAGES C CXX)
 # Export compile_commands.json for ClangD
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+if(SKBUILD)
+  file(MAKE_DIRECTORY "${CMAKE_SOURCE_DIR}/build")
+  file(CREATE_LINK
+    "${CMAKE_BINARY_DIR}/compile_commands.json"
+    "${CMAKE_SOURCE_DIR}/build/compile_commands.json"
+    SYMBOLIC
+  )
+endif()
+
 include(cmake/KashiBuildOptions.cmake)
 
 find_package(Python REQUIRED COMPONENTS Interpreter Development.Module)
