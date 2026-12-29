@@ -56,6 +56,9 @@ docker create --tty --name "$name" --platform linux/amd64 \
     "$name" -euo pipefail -c '
         printf "Installing Kashi from the current checkout...\n" >&2
         pixi install --locked --platform "$PIXI_PLATFORM"
+        # Keep model weights from exhausting host RAM on either simulator backend.
+        export VGPU_MEMORY_DIR
+        VGPU_MEMORY_DIR=$(mktemp -d /tmp/pantheonsim-memory.XXXXXX)
         status=0
         if [[ $PIXI_PLATFORM == linux-64-rocm ]]; then
             printf "Running ROCm pytest on the simulated MI300X...\n" >&2
@@ -66,8 +69,6 @@ docker create --tty --name "$name" --platform linux/amd64 \
             export PATH="/opt/pantheonsim/bin:$PATH:/usr/local/cuda-13.0/bin"
             export CPATH="/usr/local/cuda-13.0/include${CPATH:+:$CPATH}"
             export LIBRARY_PATH="$VGPU_SHIM_DIR${LIBRARY_PATH:+:$LIBRARY_PATH}"
-            VGPU_MEMORY_DIR=$(mktemp -d /tmp/pantheonsim-memory.XXXXXX)
-            export VGPU_MEMORY_DIR
             printf "Running CUDA pytest on the simulated H100...\n" >&2
             pixi run --locked --no-install --platform "$PIXI_PLATFORM" vgpu run --preload \
                 env -u TRITON_PTXAS_PATH python -u -X faulthandler -m pytest -m cuda "$@" || status=$?

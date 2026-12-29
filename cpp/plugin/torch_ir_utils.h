@@ -151,6 +151,15 @@ inline std::optional<int64_t> constantInt(mlir::Value value) {
   return std::nullopt;
 }
 
+/// Scalar constants dominate every clone; tensor literals are not scalar
+/// leaves.
+inline bool isScalarConstant(mlir::Operation *op) {
+  namespace Torch = mlir::torch::Torch;
+  return op && mlir::isa<Torch::ConstantIntOp, Torch::ConstantFloatOp,
+                         Torch::ConstantBoolOp, Torch::ConstantNoneOp,
+                         Torch::ConstantDeviceOp>(op);
+}
+
 /// Normalize a constant axis and reject indices outside the rank.
 inline std::optional<int64_t> normalizeAxis(mlir::Value value, int64_t rank) {
   auto dim = constantInt(value);

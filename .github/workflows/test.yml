@@ -245,9 +245,35 @@ jobs:
           if-no-files-found: error
 
   pantheonsim-rocm:
-    name: PantheonSim ROCm (MI300X)
+    name: PantheonSim ROCm (MI300X, ${{ matrix.shard }})
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: fx
+            pytest-args: >-
+              'python/tests/test_qwen38_integration.py::test_qwen38_fp8_gpu_matches_uncompiled[fx]'
+          - shard: hip
+            pytest-args: >-
+              --deselect='python/tests/test_qwen38_integration.py::test_qwen38_fp8_gpu_matches_uncompiled[fx]'
+              --deselect='python/tests/test_qwen38_integration.py::test_qwen38_fp8_gpu_matches_uncompiled[hip-decomposed]'
+              --deselect='python/tests/test_qwen38_integration.py::test_qwen38_fp8_gpu_matches_uncompiled[hip-aiter]'
+              --deselect='python/tests/test_qwen38_integration.py::test_qwen38_fp8_gpu_matches_uncompiled[hip-aiter-decomposed]'
+              --deselect='python/tests/test_qwen38_integration.py::test_qwen38_fp8_gpu_matches_uncompiled[hip-aiter-decomposed-decode-graph]'
+          - shard: hip-decomposed
+            pytest-args: >-
+              'python/tests/test_qwen38_integration.py::test_qwen38_fp8_gpu_matches_uncompiled[hip-decomposed]'
+          - shard: hip-aiter
+            pytest-args: >-
+              'python/tests/test_qwen38_integration.py::test_qwen38_fp8_gpu_matches_uncompiled[hip-aiter]'
+          - shard: hip-aiter-decomposed
+            pytest-args: >-
+              'python/tests/test_qwen38_integration.py::test_qwen38_fp8_gpu_matches_uncompiled[hip-aiter-decomposed]'
+          - shard: hip-aiter-decomposed-decode-graph
+            pytest-args: >-
+              'python/tests/test_qwen38_integration.py::test_qwen38_fp8_gpu_matches_uncompiled[hip-aiter-decomposed-decode-graph]'
     container:
       # PantheonSim 0.2.2 includes HIPK support in the CUDA 13.0 image's HIP shims.
       image: ghcr.io/pantheongpu/pantheonsim@sha256:7e18765c3717163f0cf1ff12b0e68485ca27ad87532e0b6fe79ea365db7c86c3
@@ -261,7 +287,7 @@ jobs:
       KASHI_DISABLE_CUDA: '1'
       CMAKE_LINKER_TYPE: MOLD
       SCCACHE_GHA_ENABLED: 'false'
-      COVERAGE_FILE: build/coverage/python.rocm
+      COVERAGE_FILE: build/coverage/python.rocm-${{ matrix.shard }}
       KASHI_TEST_ROCM_COMPILER: '1'
     steps:
       - name: Install checkout and build tools
@@ -282,25 +308,33 @@ jobs:
       - name: Build the standalone PantheonSim rocminfo tool
         # The release image omits this tool. AITER needs it to discover the simulated GPU.
         run: |
-          src=https://raw.githubusercontent.com/pantheongpu/pantheonsim/efbcca2590ed62c4b4741ff1395ab673102265bd # v0.2.2
+          revision=efbcca2590ed62c4b4741ff1395ab673102265bd # v0.2.2
           dir=$(mktemp -d)
           trap 'rm -rf "$dir"' EXIT
-          mkdir "$dir/vgpu"
           curl --fail --silent --show-error --location --retry 3 \
-            "$src/amd/include/vgpu/hsa_abi.h" --output "$dir/vgpu/hsa_abi.h"
-          curl --fail --silent --show-error --location --retry 3 \
-            "$src/amd/src/rocminfo.cpp" --output "$dir/rocminfo.cpp"
+            "https://codeload.github.com/pantheongpu/pantheonsim/tar.gz/$revision" \
+            --output "$dir/source.tar.gz"
+          tar -xzf "$dir/source.tar.gz" --strip-components=3 -C "$dir" \
+            "pantheonsim-$revision/amd/include/vgpu/hsa_abi.h" \
+            "pantheonsim-$revision/amd/src/rocminfo.cpp"
           g++ -std=c++17 -I"$dir" "$dir/rocminfo.cpp" -L"$VGPU_SHIM_DIR" -lhsa-runtime64 \
             -o "${VGPU_SHIM_DIR%/*}/vgpu-rocminfo"
       - name: Python ROCm tests with coverage
-        run: >-
-          pixi run --locked --no-install vgpu run
-          python -u .github/scripts/test-rocm-python.py
+        env:
+          VGPU_MEMORY_RAM_MB: '4096'
+        run: |
+          # Full-width Qwen weights exceed the simulator's in-memory budget.
+          export VGPU_MEMORY_DIR
+          VGPU_MEMORY_DIR=$(mktemp -d "$RUNNER_TEMP/pantheonsim-memory.XXXXXX")
+          trap 'rm -rf "$VGPU_MEMORY_DIR"' EXIT
+          pixi run --locked --no-install vgpu run \
+            python -u .github/scripts/test-rocm-python.py \
+              -v -m rocm --cov --cov-report= --durations=20 ${{ matrix.pytest-args }}
       - name: Upload ROCm coverage data
         uses: actions/upload-artifact@v4
         with:
-          name: rocm-coverage-data
-          path: build/coverage/python.rocm
+          name: rocm-coverage-data-${{ matrix.shard }}
+          path: build/coverage/python.rocm-${{ matrix.shard }}
           if-no-files-found: error
 
   coverage:
@@ -328,21 +362,26 @@ jobs:
           path: build/coverage
       - uses: actions/download-artifact@v4
         with:
-          name: rocm-coverage-data
+          pattern: rocm-coverage-data-*
+          merge-multiple: true
           path: build/coverage
       - name: Combine Python coverage and summarize
         run: |
           pixi run --locked --no-install python - <<'PY'
+          from pathlib import Path
+
           from coverage import CoverageData
 
-          for name in ('cpu', 'cuda', 'rocm'):
-              path = f'build/coverage/python.{name}'
-              data = CoverageData(basename=path)
+          rocm_paths = list(Path('build/coverage').glob('python.rocm-*'))
+          if len(rocm_paths) != 6:
+              raise SystemExit('Expected coverage from all six ROCm shards')
+          for path in ('build/coverage/python.cpu', 'build/coverage/python.cuda', *rocm_paths):
+              data = CoverageData(basename=str(path))
               data.read()
               if not data.has_arcs() or not data.measured_files():
                   raise SystemExit(f'{path} has no branch coverage data')
           PY
-          pixi run --locked --no-install coverage combine build/coverage/python.cpu build/coverage/python.cuda build/coverage/python.rocm
+          pixi run --locked --no-install coverage combine build/coverage/python.cpu build/coverage/python.cuda build/coverage/python.rocm-*
           pixi run --locked --no-install coverage xml -o build/coverage/python.xml
           pixi run --locked --no-install coverage report --format=markdown > build/coverage/python.md
           {

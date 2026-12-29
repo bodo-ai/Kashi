@@ -3,6 +3,8 @@ set(_kashi_plugin_sources
   "${CMAKE_CURRENT_LIST_DIR}/fold_inverse_views.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/fuse_whole_head_rope.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/fuse_sibling_epilogue.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/fuse_sibling_pointwise.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/localize_index_generators.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/registration.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/redundant_resize.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/sink_rotary_normalization.cpp"
@@ -25,6 +27,12 @@ endif()
 # every pass source: locally emitted exception type information can otherwise
 # shadow the C++ runtime's definitions when Python loads the _native extension.
 target_compile_options(kashi_iree_plugin PRIVATE -fno-rtti -fno-exceptions)
+if(KASHI_MUTATION)
+  target_compile_options(kashi_iree_plugin PRIVATE
+    -O0 -g -UNDEBUG -grecord-command-line "-fpass-plugin=${KASHI_MULL_PLUGIN}")
+  set_property(SOURCE ${_kashi_plugin_sources} APPEND PROPERTY OBJECT_DEPENDS
+    "${KASHI_MULL_CONFIG};${KASHI_MULL_PLUGIN}")
+endif()
 if(TARGET KashiIree::plugin)
   target_link_libraries(kashi_iree_plugin PRIVATE KashiIree::plugin)
   return()

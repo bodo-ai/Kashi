@@ -26,14 +26,15 @@ RUN set -eu; \
         apt-get update -qq; \
         apt-get install -y --no-install-recommends g++; \
         rm -rf /var/lib/apt/lists/*; \
-        src=https://raw.githubusercontent.com/pantheongpu/pantheonsim/efbcca2590ed62c4b4741ff1395ab673102265bd; \
+        revision=efbcca2590ed62c4b4741ff1395ab673102265bd; \
         dir=$(mktemp -d); \
         trap 'rm -rf "$dir"' EXIT; \
-        mkdir "$dir/vgpu"; \
         curl --fail --silent --show-error --location --retry 3 \
-            "$src/amd/include/vgpu/hsa_abi.h" --output "$dir/vgpu/hsa_abi.h"; \
-        curl --fail --silent --show-error --location --retry 3 \
-            "$src/amd/src/rocminfo.cpp" --output "$dir/rocminfo.cpp"; \
+            "https://codeload.github.com/pantheongpu/pantheonsim/tar.gz/$revision" \
+            --output "$dir/source.tar.gz"; \
+        tar -xzf "$dir/source.tar.gz" --strip-components=3 -C "$dir" \
+            "pantheonsim-$revision/amd/include/vgpu/hsa_abi.h" \
+            "pantheonsim-$revision/amd/src/rocminfo.cpp"; \
         g++ -std=c++17 -I"$dir" "$dir/rocminfo.cpp" -L"$VGPU_SHIM_DIR" -lhsa-runtime64 \
             -o "${VGPU_SHIM_DIR%/*}/vgpu-rocminfo"; \
     fi
