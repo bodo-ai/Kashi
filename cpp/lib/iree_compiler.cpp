@@ -26,6 +26,7 @@
 #include "kashi/iree_compiler.h"
 #include "../plugin/fold_identity_dtype_casts.h"
 #include "../plugin/fold_inverse_views.h"
+#include "../plugin/fuse_residual_fp8_quant.h"
 #include "../plugin/fuse_sibling_epilogue.h"
 #include "../plugin/fuse_whole_head_rope.h"
 #include "../plugin/redundant_resize.h"
@@ -74,6 +75,7 @@ constexpr Optimization prePartitionOptimizations[] = {
     {"kashi-fold-inverse-views", createFoldInverseViewsPass},
     {"kashi-eliminate-redundant-resize", createRedundantResizePass},
     {"kashi-fold-identity-dtype-casts", createFoldIdentityDtypeCastsPass},
+    {"kashi-fuse-residual-fp8-quant", createFuseResidualFp8QuantPass},
     {"kashi-sink-rotary-normalization", createSinkRotaryNormalizationPass},
 };
 constexpr Optimization postPartitionOptimizations[] = {

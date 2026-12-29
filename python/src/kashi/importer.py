@@ -3,6 +3,7 @@
 import operator
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 from iree.compiler import ir
@@ -145,9 +146,16 @@ def _import_fx(
     # IREE's graph importer flattens only the outermost container. Flatten all
     # output pytrees here so reconstruction can restore nested structures.
     output.args = (tuple(leaves),)
-    importer = FxImporter(graph_node_importer_cls=_LayoutNodeImporter)
+    residual_fp8 = decompose_custom_ops and bool(torch.version.hip)
+    importer = FxImporter(
+        graph_node_importer_cls=partial(_LayoutNodeImporter, residual_fp8=residual_fp8)
+    )
     _use_opaque_types(importer)
     importer.import_graph_module(normalized)
+    if residual_fp8:
+        importer.module.operation.attributes["kashi.enable_residual_fp8_quant"] = (
+            ir.UnitAttr.get(context=importer.module.context)
+        )
     return ImportedModule(importer.module, out_spec)
 
 
@@ -171,6 +179,36 @@ class _LayoutNodeImporter(GraphNodeImporter):
             torch.ops.aten.unsqueeze.default,
         }
     )
+
+    def __init__(self, *args, residual_fp8=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._residual_fp8 = residual_fp8
+        self._row_ids = {} if residual_fp8 else None
+
+    def _mark_dense_widening(self, node, value):
+        """Keep the BF16 source's layout and unknown-row identity for native passes."""
+        source = node.args[0] if node.args else node.kwargs["self"]
+        tensor = source.meta.get("val")
+        if (
+            not isinstance(tensor, torch.Tensor)
+            or tensor.device.type != "cuda"
+            or tensor.layout != torch.strided
+            or tensor.dtype != torch.bfloat16
+            or tensor.ndim not in (1, 2)
+            or not tensor.is_contiguous()
+        ):
+            return
+        context = value.type.context
+        value.owner.attributes["kashi.dense_cast_source_device"] = ir.StringAttr.get(
+            str(tensor.device), context=context
+        )
+        if tensor.ndim == 2 and isinstance(rows := tensor.shape[0], torch.SymInt):
+            # Equal expressions in the same ShapeEnv prove equal runtime rows.
+            key = (rows.node.shape_env, rows.node.expr)
+            row_id = self._row_ids.setdefault(key, len(self._row_ids))
+            value.owner.attributes["kashi.source_row_id"] = ir.IntegerAttr.get(
+                ir.IntegerType.get_signless(64, context=context), row_id
+            )
 
     def _import_torch_op_overload(self, loc, node, concrete_target=None):
         """Import a call and preserve schema-proven writes and fresh results.
@@ -221,6 +259,8 @@ class _LayoutNodeImporter(GraphNodeImporter):
         super().bind_node_value(node, value, result_index)
         if node.op != "call_function":
             return
+        if self._residual_fp8 and node.target == torch.ops.aten.to.dtype:
+            self._mark_dense_widening(node, value)
         is_slice = node.target == torch.ops.aten.slice.Tensor
         if not is_slice and node.target not in self._VIEWS:
             return
