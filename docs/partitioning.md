@@ -79,6 +79,11 @@ A tensor's **strides** specify the storage step for advancing one index along ea
 
 Torch IR does not preserve arbitrary PyTorch strides. The importer uses [`_LayoutNodeImporter`](../python/src/kashi/importer.py) to preserve layout evidence from FX metadata. For `view`, `reshape`, `select`, and `unsqueeze`, it adds `kashi.dense_view` when both the input and result are contiguous. For `aten.slice.Tensor`, it adds `kashi.dense_slice_input` when the input is contiguous, even if the result is strided.
 
+The current [kernel dispatch interface](../python/src/kashi/iree_dispatch.py)
+requires contiguous tensor bindings. During [executable reassembly](../python/src/kashi/iree_reassembly.py), noncontiguous segment inputs are materialized into contiguous storage as necessary (see: [_tensor_import](../python/src/kashi/iree_reassembly.py)). This preserves logical element values but can change strides and storage relationships.
+
+Materializing a noncontiguous tensor into contiguous storage preserves its logical element values but can change observable strides, contiguity, aliasing, and the layout of subsequent results. Partitioning must account for these differences whenever they affect program semantics.
+
 ## Dtype conversions
 
 A conversion to a different numeric dtype requires fresh storage, so its result cannot alias its input. The partitioner can therefore allow `aten.to.dtype` inside a compiled segment when all of the following hold:
@@ -87,7 +92,7 @@ A conversion to a different numeric dtype requires fresh storage, so its result 
 - The literal destination dtype matches the result element type.
 - Memory format is `None` or literal `Preserve`.
 
-Fresh storage alone does not establish layout safety. A noncontiguous input requires stride-aware reads, and the conversion may preserve the input's noncontiguous layout.
+PyTorch dtype conversions can preserve noncontiguous input strides. Kashi conservatively keeps known dtype changes on noncontiguous inputs in the driver to preserve the resulting layout.
 
 Before MLIR import, [_keep_strided_dtype_changes_in_driver](python/src/kashi/importer.py) rewrites known dtype changes on noncontiguous inputs to `aten._to_copy`, an explicit driver boundary.
 
