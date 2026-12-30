@@ -791,7 +791,8 @@ TEST_CASE("CPU manifest rejects a library without an IREE query") {
 }
 
 #ifdef KASHI_TEST_ROCM_CODEGEN
-TEST_CASE("ROCm residual FP8 fusion links one three-result dispatch") {
+TEST_CASE(
+    "ROCm residual FP8 fusion links one three-result dispatch on gfx942 only") {
   constexpr auto source = R"mlir(
 module attributes {kashi.enable_residual_fp8_quant} {
   func.func @main(%x: !torch.vtensor<[?,384],bf16>, %r: !torch.vtensor<[?,384],bf16>, %w: !torch.vtensor<[384],bf16>) -> (!torch.vtensor<[?,384],f8E4M3FNUZ>, !torch.vtensor<[?,3],f32>, !torch.vtensor<[?,384],bf16>) {
@@ -826,8 +827,16 @@ module attributes {kashi.enable_residual_fp8_quant} {
 )mlir";
   Artifacts artifacts;
   kashi::IreeCompileOptions options{artifacts.directory, IreeBackend::ROCM, {}};
-  options.rocmTarget = "gfx942";
   options.collectOptimizationCounts = true;
+  SECTION("gfx950 keeps the vLLM quantizer") {
+    options.rocmTarget = "gfx950";
+    kashi::compileIree(source, options);
+    CHECK_THAT(artifacts.read("driver.mlir"),
+               Catch::Matchers::ContainsSubstring(
+                   "torch.vllm.rocm_aiter_group_fp8_quant"));
+    return;
+  }
+  SECTION("gfx942 links the fused kernel") { options.rocmTarget = "gfx942"; }
   kashi::compileIree(source, options);
   checkOptimizationCounts(artifacts, {0, 0, 0, 1});
   REQUIRE(fs::exists(artifacts.directory / "kernel_manifest.json"));
