@@ -11,6 +11,7 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #ifdef __linux__
 #include <signal.h>
@@ -60,16 +61,17 @@ struct Artifacts {
 
 /// Check the report against hand-derived totals for every enabled pass.
 void checkOptimizationCounts(const Artifacts &artifacts,
-                             const std::array<int64_t, 8> &expected) {
+                             const std::array<int64_t, 9> &expected) {
   auto report = llvm::json::parse(artifacts.read("optimization-counts.json"));
   REQUIRE(static_cast<bool>(report));
   const auto *counts = report->getAsObject();
   REQUIRE(counts);
   constexpr std::array names = {
       "kashi-eliminate-redundant-resize", "kashi-fold-identity-dtype-casts",
-      "kashi-fold-inverse-views",         "kashi-fuse-sibling-epilogue",
-      "kashi-fuse-sibling-pointwise",     "kashi-fuse-whole-head-rope",
-      "kashi-localize-index-generators",  "kashi-sink-rotary-normalization"};
+      "kashi-fold-inverse-views",         "kashi-fuse-residual-fp8-quant",
+      "kashi-fuse-sibling-epilogue",      "kashi-fuse-sibling-pointwise",
+      "kashi-fuse-whole-head-rope",       "kashi-localize-index-generators",
+      "kashi-sink-rotary-normalization"};
   for (std::size_t index = 0; index < names.size(); ++index) {
     CAPTURE(names[index]);
     CHECK(counts->getInteger(names[index]) == expected[index]);
@@ -277,10 +279,10 @@ TEST_CASE("Optimization counts do not leak between compilations",
           "[optimization-counts]") {
   struct Case {
     const char *assembly;
-    std::array<int64_t, 8> counts;
+    std::array<int64_t, 9> counts;
   };
-  for (const auto &test : {Case{optimizationFixture, {1, 2, 1, 0, 0, 0, 0, 0}},
-                           Case{fixture, {}}}) {
+  for (const auto &test :
+       {Case{optimizationFixture, {1, 2, 1}}, Case{fixture, {}}}) {
     Artifacts artifacts;
     kashi::IreeCompileOptions options{
         artifacts.directory, IreeBackend::LLVMCPU, {}};
@@ -401,7 +403,7 @@ module {
       artifacts.directory, IreeBackend::LLVMCPU, {}};
   options.collectOptimizationCounts = true;
   kashi::compileIree(residualRmsNorm, options);
-  checkOptimizationCounts(artifacts, {0, 0, 0, 1, 0, 0, 0, 0});
+  checkOptimizationCounts(artifacts, {0, 0, 0, 0, 1});
   Artifacts next;
   kashi::IreeCompileOptions nextOptions{
       next.directory, IreeBackend::LLVMCPU, {}};
@@ -787,6 +789,79 @@ TEST_CASE("CPU manifest rejects a library without an IREE query") {
   CHECK(cpuManifestFailure(*module, artifacts) ==
         "CPU executable is missing its library query");
 }
+
+#ifdef KASHI_TEST_ROCM_CODEGEN
+TEST_CASE(
+    "ROCm residual FP8 fusion links one three-result dispatch on gfx942 only") {
+  constexpr auto source = R"mlir(
+module attributes {kashi.enable_residual_fp8_quant} {
+  func.func @main(%x: !torch.vtensor<[?,384],bf16>, %r: !torch.vtensor<[?,384],bf16>, %w: !torch.vtensor<[384],bf16>) -> (!torch.vtensor<[?,384],f8E4M3FNUZ>, !torch.vtensor<[?,3],f32>, !torch.vtensor<[?,384],bf16>) {
+    %f32 = torch.constant.int 6
+    %bf16 = torch.constant.int 15
+    %false = torch.constant.bool false
+    %true = torch.constant.bool true
+    %none = torch.constant.none
+    %one = torch.constant.int 1
+    %two = torch.constant.int 2
+    %axis = torch.constant.int -1
+    %group = torch.constant.int 128
+    %eps = torch.constant.float 1.0e-5
+    %dims = torch.prim.ListConstruct %axis : (!torch.int) -> !torch.list<int>
+    %xf = torch.aten.to.dtype %x, %f32, %false, %false, %none {kashi.dense_cast_source_device = "cuda:0", kashi.source_row_id = 0 : i64} : !torch.vtensor<[?,384],bf16>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[?,384],f32>
+    %rf = torch.aten.to.dtype %r, %f32, %false, %false, %none {kashi.dense_cast_source_device = "cuda:0", kashi.source_row_id = 0 : i64} : !torch.vtensor<[?,384],bf16>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[?,384],f32>
+    %wf = torch.aten.to.dtype %w, %f32, %false, %false, %none {kashi.dense_cast_source_device = "cuda:0"} : !torch.vtensor<[384],bf16>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[384],f32>
+    %sum = torch.aten.add.Tensor %xf, %rf, %one : !torch.vtensor<[?,384],f32>, !torch.vtensor<[?,384],f32>, !torch.int -> !torch.vtensor<[?,384],f32>
+    %res = torch.aten.to.dtype %sum, %bf16, %false, %false, %none : !torch.vtensor<[?,384],f32>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[?,384],bf16>
+    %sq = torch.aten.pow.Tensor_Scalar %sum, %two : !torch.vtensor<[?,384],f32>, !torch.int -> !torch.vtensor<[?,384],f32>
+    %mean = torch.aten.mean.dim %sq, %dims, %true, %none : !torch.vtensor<[?,384],f32>, !torch.list<int>, !torch.bool, !torch.none -> !torch.vtensor<[?,1],f32>
+    %stable = torch.aten.add.Scalar %mean, %eps, %one : !torch.vtensor<[?,1],f32>, !torch.float, !torch.int -> !torch.vtensor<[?,1],f32>
+    %inv = torch.aten.rsqrt %stable : !torch.vtensor<[?,1],f32> -> !torch.vtensor<[?,1],f32>
+    %unit = torch.aten.mul.Tensor %sum, %inv : !torch.vtensor<[?,384],f32>, !torch.vtensor<[?,1],f32> -> !torch.vtensor<[?,384],f32>
+    %gamma = torch.aten.add.Scalar %wf, %one, %one : !torch.vtensor<[384],f32>, !torch.int, !torch.int -> !torch.vtensor<[384],f32>
+    %weighted = torch.aten.mul.Tensor %unit, %gamma : !torch.vtensor<[?,384],f32>, !torch.vtensor<[384],f32> -> !torch.vtensor<[?,384],f32>
+    %norm = torch.aten.to.dtype %weighted, %bf16, %false, %false, %none : !torch.vtensor<[?,384],f32>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[?,384],bf16>
+    %q, %s = torch.operator "torch.vllm.rocm_aiter_group_fp8_quant"(%norm, %group, %false) : (!torch.vtensor<[?,384],bf16>, !torch.int, !torch.bool) -> (!torch.vtensor<[?,384],f8E4M3FNUZ>, !torch.vtensor<[?,3],f32>)
+    return %q, %s, %res : !torch.vtensor<[?,384],f8E4M3FNUZ>, !torch.vtensor<[?,3],f32>, !torch.vtensor<[?,384],bf16>
+  }
+}
+)mlir";
+  Artifacts artifacts;
+  kashi::IreeCompileOptions options{artifacts.directory, IreeBackend::ROCM, {}};
+  options.collectOptimizationCounts = true;
+  SECTION("gfx950 keeps the vLLM quantizer") {
+    options.rocmTarget = "gfx950";
+    kashi::compileIree(source, options);
+    CHECK_THAT(artifacts.read("driver.mlir"),
+               Catch::Matchers::ContainsSubstring(
+                   "torch.vllm.rocm_aiter_group_fp8_quant"));
+    return;
+  }
+  SECTION("gfx942 links the fused kernel") { options.rocmTarget = "gfx942"; }
+  kashi::compileIree(source, options);
+  checkOptimizationCounts(artifacts, {0, 0, 0, 1});
+  REQUIRE(fs::exists(artifacts.directory / "kernel_manifest.json"));
+  auto manifest = llvm::json::parse(artifacts.read("kernel_manifest.json"));
+  REQUIRE(manifest);
+  const auto *executables = manifest->getAsObject();
+  REQUIRE(executables);
+  REQUIRE(executables->size() == 1);
+  const auto *exports = executables->begin()->second.getAsObject();
+  REQUIRE(exports);
+  REQUIRE(exports->size() == 1);
+  const auto *kernel = exports->begin()->second.getAsObject();
+  REQUIRE(kernel);
+  const auto *args = kernel->getArray("arguments");
+  REQUIRE(args);
+  std::vector<std::string_view> writable;
+  for (const auto &arg : *args) {
+    if (const auto *binding = arg.getAsObject();
+        binding && binding->getString("access") == "writeonly") {
+      writable.push_back(binding->getString("element").value());
+    }
+  }
+  CHECK(writable == std::vector<std::string_view>{"f8E4M3FNUZ", "f32", "bf16"});
+}
+#endif
 
 TEST_CASE("Native manifests map Flow exports to target images") {
   kashi::IreeCompileOptions options{{}, IreeBackend::LLVMCPU, {}};

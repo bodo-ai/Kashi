@@ -3,6 +3,7 @@
 
 #include <optional>
 
+#include "../plugin/fuse_residual_fp8_quant.h"
 #include "iree_dtype_cast.h"
 #include "mlir/IR/Diagnostics.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
@@ -131,6 +132,9 @@ isTentativeBoundary(mlir::Operation &op,
   using namespace mlir;
   namespace Torch = torch::Torch;
   StringRef name = op.getName().getStringRef();
+  if (isFusedResidualFp8Quant(op)) {
+    return false;
+  }
   bool boundary = detail::isCustomOp(op) || isExplicitBoundary(name) ||
                   detail::isDriverList(op, isConstant);
   if (name.starts_with("torch.aten.")) {

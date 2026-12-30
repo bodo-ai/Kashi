@@ -109,6 +109,9 @@ std::optional<StringRef> elementKind(Type type) {
   if (type.isBF16()) {
     return "bf16";
   }
+  if (isa<Float8E4M3FNUZType>(type)) {
+    return "f8E4M3FNUZ";
+  }
   if (type.isF32()) {
     return "f32";
   }
