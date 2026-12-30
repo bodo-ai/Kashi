@@ -26,6 +26,7 @@
 #include "kashi/iree_compiler.h"
 #include "../plugin/fold_identity_dtype_casts.h"
 #include "../plugin/fold_inverse_views.h"
+#include "../plugin/fuse_residual_fp8_quant.h"
 #include "../plugin/fuse_sibling_epilogue.h"
 #include "../plugin/fuse_sibling_pointwise.h"
 #include "../plugin/fuse_whole_head_rope.h"
@@ -53,6 +54,7 @@
 #include "mlir/Pass/Pass.h" // IWYU pragma: keep
 #include "mlir/Pass/PassManager.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
@@ -77,6 +79,7 @@ constexpr Optimization prePartitionOptimizations[] = {
     {"kashi-fold-inverse-views", createFoldInverseViewsPass},
     {"kashi-eliminate-redundant-resize", createRedundantResizePass},
     {"kashi-fold-identity-dtype-casts", createFoldIdentityDtypeCastsPass},
+    {"kashi-fuse-residual-fp8-quant", createFuseResidualFp8QuantPass},
     {"kashi-sink-rotary-normalization", createSinkRotaryNormalizationPass},
     {"kashi-localize-index-generators", createLocalizeIndexGeneratorsPass},
 };
@@ -440,7 +443,7 @@ using Phase = mlir::iree_compiler::IREEVMPipelinePhase;
 /// phase's IR. These hooks act on already outlined segments, unlike the
 /// pre-partition optimizations that can still prevent driver boundaries.
 std::optional<StringLiteral>
-checkpointPasses(Phase phase, IreeBackend backend,
+checkpointPasses(Phase phase, IreeBackend backend, bool enableResidualFp8Quant,
                  std::optional<IreeTestPipeline> testPipeline) {
   const bool probes = testPipeline == IreeTestPipeline::Checkpoints;
   const bool cuda = backend == IreeBackend::CUDA;
@@ -448,6 +451,10 @@ checkpointPasses(Phase phase, IreeBackend backend,
   case Phase::Start:
     if (probes) {
       return StringLiteral("kashi-verify-segments,kashi-probe-torch");
+    }
+    if (enableResidualFp8Quant) {
+      return StringLiteral(
+          "kashi-verify-segments,func.func(kashi-lower-residual-fp8-quant)");
     }
     return StringLiteral("kashi-verify-segments");
   case Phase::Flow:
@@ -461,6 +468,11 @@ checkpointPasses(Phase phase, IreeBackend backend,
   case Phase::ExecutableConfigurations:
     if (probes && cuda) {
       return StringLiteral("kashi-probe-configurations");
+    }
+    if (enableResidualFp8Quant) {
+      return StringLiteral(
+          "hal.executable(hal.executable.variant(builtin.module("
+          "func.func(kashi-tile-residual-fp8-quant))))");
     }
     break;
   case Phase::ExecutableTargets:
@@ -528,53 +540,54 @@ void capturePhase(mlir::ModuleOp module, const fs::path &path,
 
 /// Run IREE lowering and capture artifacts at the selected checkpoints.
 void lowerWithCheckpoints(Invocation &invocation, const fs::path &dir,
-                          IreeBackend backend,
+                          IreeBackend backend, bool enableResidualFp8Quant,
                           std::optional<IreeTestPipeline> testPipeline,
                           OptimizationCounts *counts,
                           Diagnostics &diagnostics) {
   std::vector<KernelIdentity> identities;
-  mlir::iree_compiler::enumerateIREEVMPipelinePhases(
-      [&](Phase phase, llvm::StringRef name, llvm::StringRef) {
-        if (phase == Phase::GlobalOptimization) {
-          invocation.lowerTo(name);
-          invocation.runOptimizations(name, postPartitionOptimizations, counts);
-          return;
-        }
-        const auto pipeline = checkpointPasses(phase, backend, testPipeline);
-        const bool flowSnapshot = phase == Phase::Flow;
-        const bool phaseSnapshot =
-            phase == Phase::Stream || phase == Phase::ExecutableTargets;
-        const bool manifest = phase == Phase::HAL;
-        if (!pipeline && !flowSnapshot && !phaseSnapshot && !manifest) {
-          return;
-        }
-        if (phase != Phase::Start) {
-          invocation.lowerTo(name);
-        }
-        if (pipeline) {
-          invocation.runPasses(name, *pipeline);
-        }
-        if (flowSnapshot) {
-          identities = captureFlow(invocation, dir, diagnostics);
-        }
-        if (phaseSnapshot) {
-          auto module = invocation.takeModule();
-          capturePhase(*module,
-                       dir / "phases" / ("module." + name.str() + ".mlir"),
-                       diagnostics);
-          auto result =
-              phase == Phase::Stream
-                  ? collectStreamLayout(*module, identities)
-                  : collectTargetLaunchInfo(*module, dir, backend, identities);
-          if (failed(result)) {
-            diagnostics.fail("extract dispatch metadata at " + name);
-          }
-          invocation.putModule(std::move(module), "verify phase checkpoint");
-        }
-        if (manifest) {
-          emitNativeManifest(invocation, dir, backend, identities, diagnostics);
-        }
-      });
+  mlir::iree_compiler::enumerateIREEVMPipelinePhases([&](Phase phase,
+                                                         llvm::StringRef name,
+                                                         llvm::StringRef) {
+    if (phase == Phase::GlobalOptimization) {
+      invocation.lowerTo(name);
+      invocation.runOptimizations(name, postPartitionOptimizations, counts);
+      return;
+    }
+    const auto pipeline =
+        checkpointPasses(phase, backend, enableResidualFp8Quant, testPipeline);
+    const bool flowSnapshot = phase == Phase::Flow;
+    const bool phaseSnapshot =
+        phase == Phase::Stream || phase == Phase::ExecutableTargets;
+    const bool manifest = phase == Phase::HAL;
+    if (!pipeline && !flowSnapshot && !phaseSnapshot && !manifest) {
+      return;
+    }
+    if (phase != Phase::Start) {
+      invocation.lowerTo(name);
+    }
+    if (pipeline) {
+      invocation.runPasses(name, *pipeline);
+    }
+    if (flowSnapshot) {
+      identities = captureFlow(invocation, dir, diagnostics);
+    }
+    if (phaseSnapshot) {
+      auto module = invocation.takeModule();
+      capturePhase(*module, dir / "phases" / ("module." + name.str() + ".mlir"),
+                   diagnostics);
+      auto result =
+          phase == Phase::Stream
+              ? collectStreamLayout(*module, identities)
+              : collectTargetLaunchInfo(*module, dir, backend, identities);
+      if (failed(result)) {
+        diagnostics.fail("extract dispatch metadata at " + name);
+      }
+      invocation.putModule(std::move(module), "verify phase checkpoint");
+    }
+    if (manifest) {
+      emitNativeManifest(invocation, dir, backend, identities, diagnostics);
+    }
+  });
 }
 
 /// Partition and lower a Torch module in one private IREE invocation.
@@ -614,8 +627,14 @@ compile(const std::string &assembly, const IreeCompileOptions &options,
     optimizationCounts.emplace(makeOptimizationCounts());
   }
   auto *counts = optimizationCounts ? &*optimizationCounts : nullptr;
-  invocation.runOptimizations("imported Torch", prePartitionOptimizations,
-                              counts);
+  const bool enableResidualFp8Quant = options.rocmTarget == "gfx942";
+  const auto supportedOptimizations = llvm::make_filter_range(
+      prePartitionOptimizations, [&](const Optimization &optimization) {
+        return enableResidualFp8Quant ||
+               optimization.create != createFuseResidualFp8QuantPass;
+      });
+  invocation.runOptimizations("imported Torch",
+                              llvm::to_vector(supportedOptimizations), counts);
   auto partition = partitionInput(invocation, dir, options, diagnostics);
   if (partition.empty) {
     writeOptimizationCounts(dir, counts, diagnostics);
@@ -636,8 +655,8 @@ compile(const std::string &assembly, const IreeCompileOptions &options,
   if (error) {
     diagnostics.fail("create phase directory", error.message());
   }
-  lowerWithCheckpoints(invocation, dir, backend.backend, testPipeline, counts,
-                       diagnostics);
+  lowerWithCheckpoints(invocation, dir, backend.backend, enableResidualFp8Quant,
+                       testPipeline, counts, diagnostics);
   writeOptimizationCounts(dir, counts, diagnostics);
   return std::move(partition.sourceDevice);
 }

@@ -12,16 +12,16 @@ Passes operate on the imported module's `@main` function, which consists primari
 
 ### Post-partition
 
-Passes operate on the module containing the compiled segments produced by partitioning. The goal is to optimize individual segments, for example by fusing operations so that IREE can place them in a single dispatch.
+Passes operate on the module containing the segments produced by partitioning. The goal is to optimize individual segments, for example by fusing operations so that IREE can place them in a single dispatch.
 
 Post-partition passes can run at different points in IREE's compilation pipeline, so the IR available to each pass depends on where it is scheduled. Currently, all post-partition optimization passes run after IREE's [Global Optimization Phase](https://iree.dev/reference/mlir-passes/GlobalOptimization) and before [Dispatch Creation](https://iree.dev/reference/mlir-passes/DispatchCreation/). At this point, computation is expressed primarily as Linalg operations on immutable tensors, with scalar arithmetic represented by `arith` and `math` ops inside `linalg.generic` bodies.
 
 ## Pipeline Invocation
 
-The [compile()](../cpp/lib/iree_compiler.cpp) (public interface: `compileIree()`) function orchestrates the compilation pipeline:
+The [`compile()`](../cpp/lib/iree_compiler.cpp) (public native interface: `compileIree()`) function orchestrates the compilation pipeline:
 1. Run the passes in `prePartitionOptimizations` on the imported Torch module.
 2. Call `partitionInput()` to partition the optimized module into a driver module (`driver.mlir`) and a segments module (`partitioned.mlir`).
-3. If any compiled segments were produced, `lowerWithCheckpoints()` runs [kashi-verify-segments](../cpp/plugin/registration.cpp) to verify that each function in the segments module is a public definition whose name begins with "segment_".
+3. If any segments were produced, `lowerWithCheckpoints()` runs [kashi-verify-segments](../cpp/plugin/registration.cpp) to verify that each function in the segments module is a public definition whose name begins with "segment_".
 4. `lowerWithCheckpoints()` then lowers the segments module through IREE's compilation pipeline, invoking `postPartitionOptimizations` and emitting the compiled bytecode (`module.vmfb`).
 
 ## Optimization Pass Summary
@@ -44,11 +44,11 @@ Kashi implements the following pre-partition and post-partition optimization pas
 
 ### Optimization reporting and IR artifacts
 
-Kashi's optimization passes inherit from [OptimizationPass](../cpp/plugin/optimization_pass.h), which provides optional application counting through `recordApplication()`. Passes should record an application whenever they successfully transform the IR (see [`FoldIdentityDtypeCasts::runOnOperation`](../cpp/plugin/fold_identity_dtype_casts.cpp) as an example).
+Kashi's optimization passes inherit from [`OptimizationPass`](../cpp/plugin/optimization_pass.h), which provides optional application counting through `recordApplication()`. Passes should record an application whenever they successfully transform the IR (see [`FoldIdentityDtypeCasts::runOnOperation`](../cpp/plugin/fold_identity_dtype_casts.cpp) as an example).
 
 When `KASHI_OPTIMIZATION_REPORT=1`, the compiler writes per-pass application counts to `optimization-counts.json` in the compilation artifact directory. The Python IREE backend also generates a human-readable `kashi-optimization-report-*.md` report in the current working directory.
 
-The Python backend's [compile_iree_fx()](../python/src/kashi/iree_backend.py) retains intermediate IR at several points in the compilation pipeline and writes them to the compilation artifact directory specified by the `output_dir` parameter.
+The Python backend's [`compile_iree_fx()`](../python/src/kashi/iree_backend.py) retains intermediate IR at several points in the compilation pipeline and writes them to the compilation artifact directory specified by the `output_dir` parameter.
 
 | Artifact | Contents |
 |---|---|

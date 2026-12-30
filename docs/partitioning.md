@@ -96,6 +96,10 @@ Before MLIR import, [_keep_strided_dtype_changes_in_driver](python/src/kashi/imp
 
 The native [isValueDtypeConversion](cpp/lib/iree_boundary.h) check does not inspect strides. Layout safety depends on the importer and the dense execution interface. Missing layout metadata does not establish contiguity.
 
+### Dense BF16 cast sources
+
+For residual RMSNorm and FP8 quantization fusion, the importer adds `kashi.dense_cast_source_device` to dtype casts whose source is a contiguous BF16 GPU tensor. The [fusion matcher](../cpp/plugin/fuse_residual_fp8_quant.cpp) bypasses those casts and passes the original activation, residual, and weight to a kernel that reads them as dense BF16 buffers on one device. The attribute's presence proves contiguity, and its value identifies the source device. If a cast lacks the attribute or the devices differ, the matcher leaves the sequence unfused.
+
 ## Internal dense views
 
 Operations such as `view`, `reshape`, `select`, and `unsqueeze` can return tensors that share storage with their input, so the partitioner initially treats them as tentative boundaries unless it can establish that both the input and result are contiguous (using the `kashi.dense_view` attribute) and that the result can safely remain internal to a compiled segment.

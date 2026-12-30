@@ -1,6 +1,7 @@
 """Exercise one full-width Qwen3.8-27B GDN and full-attention layer end to end."""
 
 import json
+import operator
 import re
 import sys
 from pathlib import Path
@@ -291,58 +292,28 @@ def _native_aiter_calls(graph):
     return calls
 
 
-def _assert_fused_residual_rms_norm(compilation):
-    """Require a real multi-result epilogue and RMS reduction in one Flow dispatch."""
-    from iree.compiler import ir
+def _assert_fused_residual_fp8_quant(compilation, gemms):
+    """Require CK to consume reported fusions in the real dynamic-row graph."""
+    from kashi.iree_reassembly import IreeKernel, _view_root
 
-    def operations(operation):
-        yield operation
-        for region in operation.regions:
-            for block in region.blocks:
-                for child in block.operations:
-                    yield from operations(child.operation)
-
-    with ir.Context():
-        flow = ir.Module.parse(compilation.flow_ir.read_text())
-        all_ops = list(operations(flow.operation))
-        dispatches = [
-            operation
-            for operation in all_ops
-            if operation.name == "flow.dispatch" and len(operation.results) >= 2
-        ]
-        for executable in all_ops:
-            if executable.name != "flow.executable":
-                continue
-            name = ir.StringAttr(executable.attributes["sym_name"]).value
-            if not any(
-                f"@{name}::@" in str(dispatch.attributes["entry_points"])
-                for dispatch in dispatches
-            ):
-                continue
-            for function in operations(executable):
-                if function.name != "func.func":
-                    continue
-                body = list(operations(function))
-                epilogues = [
-                    operation
-                    for operation in body
-                    if operation.name == "linalg.generic"
-                    and len(operation.results) >= 2
-                    and all(
-                        "5120xbf16>" in str(result.type) for result in operation.results
-                    )
-                ]
-                if (
-                    epilogues
-                    and any(
-                        operation.name == "linalg.generic"
-                        and "reduction" in str(operation.attributes["iterator_types"])
-                        for operation in body
-                    )
-                    and any(operation.name == "math.rsqrt" for operation in body)
-                ):
-                    return
-        raise AssertionError("no fused full-width residual/RMSNorm Flow dispatch")
+    count = 0
+    for gemm in gemms:
+        activation, scale = (_view_root(gemm.args[i]) for i in (0, 2))
+        if (
+            activation.target is operator.getitem
+            and scale.target is operator.getitem
+            and activation.args[1] == 0
+            and scale.args == (activation.args[0], 1)
+            and isinstance(activation.args[0].target, IreeKernel)
+            and activation.args[0].kwargs["result_dtypes"]
+            == [torch.float8_e4m3fnuz, torch.float32, torch.bfloat16]
+        ):
+            count += 1
+    assert count, "no CK FP8 GEMM consumes fused residual RMSNorm and quantization"
+    counts = json.loads(
+        (compilation.artifact_dir / "optimization-counts.json").read_text()
+    )
+    assert counts["kashi-fuse-residual-fp8-quant"] == count
 
 
 def _assert_qk_fusions(compilation, source_graph, report_dir):
@@ -602,9 +573,10 @@ def test_qwen38_fp8_gpu_matches_uncompiled(
             assert not (result.artifact_dir / "module.vmfb").exists()
             _assert_silu_decomposition(result, decompose=decompose)
             if fp8_gemm_backend == "aiter":
-                assert len(_native_aiter_calls(result.graph)) == len(native_calls)
+                compiled_calls = _native_aiter_calls(result.graph)
+                assert len(compiled_calls) == len(native_calls)
                 if decompose:
-                    _assert_fused_residual_rms_norm(result)
+                    _assert_fused_residual_fp8_quant(result, compiled_calls)
             if decompose:
                 _assert_qk_fusions(result, gm, tmp_path)
 

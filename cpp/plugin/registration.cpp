@@ -3,6 +3,7 @@
 
 #include "fold_identity_dtype_casts.h"
 #include "fold_inverse_views.h"
+#include "fuse_residual_fp8_quant.h"
 #include "fuse_sibling_epilogue.h"
 #include "fuse_sibling_pointwise.h"
 #include "fuse_whole_head_rope.h"
@@ -198,6 +199,8 @@ struct KashiSession : PluginSession<KashiSession> {
   static void registerPasses() {
     PassRegistration<VerifySegments>();
     registerPass([] { return kashi::createFoldInverseViewsPass(); });
+    registerPass([] { return kashi::createFuseResidualFp8QuantPass(); });
+    kashi::registerResidualFp8QuantLoweringPasses();
     registerPass([] { return kashi::createFuseSiblingEpiloguePass(); });
     registerPass([] { return kashi::createFuseSiblingPointwisePass(); });
     registerPass([] { return kashi::createLocalizeIndexGeneratorsPass(); });
