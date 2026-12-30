@@ -60,6 +60,7 @@ ValueTensorType ranked(Value value, Type dtype, size_t rank) {
 
 // Torch MLIR uses '?' for any symbolic extent, not just equal extents.
 // Compare importer-supplied row identities rather than equating two '?'.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
 bool sameRows(AtenToDtypeOp x, AtenToDtypeOp residual, int64_t rows) {
   if (rows != kUnknownSize) {
     return true;
