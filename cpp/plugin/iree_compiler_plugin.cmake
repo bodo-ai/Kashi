@@ -41,6 +41,8 @@ if(TARGET KashiIree::plugin)
 endif()
 target_link_libraries(kashi_iree_plugin PRIVATE
   iree::compiler::PluginAPI iree::compiler::PluginAPI::PluginEntryPoint
+  iree::compiler::Codegen::Dialect::Codegen::IR::IREECodegenDialect
+  iree::compiler::Codegen::Dialect::GPU::IR::IREEGPUDialect
   iree::compiler::Dialect::Flow::IR iree::compiler::Dialect::HAL::IR
   iree::compiler::Dialect::LinalgExt::IR iree::compiler::Dialect::TensorExt::IR
   iree::compiler::plugins::input::Torch::torch-mlir::TorchDialectIR

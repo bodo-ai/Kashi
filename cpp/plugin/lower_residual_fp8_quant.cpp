@@ -3,8 +3,14 @@
 #include <string>
 #include <string_view>
 
+#include "iree/compiler/Codegen/Dialect/Codegen/IR/IREECodegenDialect.h"
+#include "iree/compiler/Codegen/Dialect/GPU/IR/IREEGPUDialect.h"
+#include "iree/compiler/Dialect/LinalgExt/IR/LinalgExtDialect.h"
 #include "iree/compiler/Dialect/LinalgExt/IR/LinalgExtOps.h"
+#include "mlir/Dialect/Arith/IR/ArithDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Linalg/IR/LinalgDialect.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/IRMapping.h"
@@ -102,7 +108,12 @@ struct LowerResidualFp8Quant final
     return "Lower the outlined residual FP8 epilogue to IREE LinalgExt";
   }
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<TorchConversion::TorchConversionDialect>();
+    using namespace iree_compiler::IREE;
+    registry.insert<
+        arith::ArithDialect, func::FuncDialect, linalg::LinalgDialect,
+        math::MathDialect, tensor::TensorDialect,
+        TorchConversion::TorchConversionDialect, Codegen::IREECodegenDialect,
+        GPU::IREEGPUDialect, LinalgExt::IREELinalgExtDialect>();
   }
   void runOnOperation() override {
     for (auto op : llvm::make_early_inc_range(
