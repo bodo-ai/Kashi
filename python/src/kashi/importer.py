@@ -186,7 +186,12 @@ class _LayoutNodeImporter(GraphNodeImporter):
         self._row_ids = {} if residual_fp8 else None
 
     def _mark_dense_widening(self, node, value):
-        """Keep the BF16 source's layout and unknown-row identity for native passes."""
+        """Keep BF16 source layout and symbolic row identity for residual FP8 fusion.
+
+        The fused kernel bypasses these casts and reads the original buffers
+        directly, so they must be contiguous and on the same GPU. See the
+        [layout contract](../../../docs/partitioning.md#dense-bf16-cast-sources).
+        """
         source = node.args[0] if node.args else node.kwargs["self"]
         tensor = source.meta.get("val")
         if (

@@ -87,6 +87,10 @@ A tensor's **strides** specify the storage step for advancing one index along ea
 
 Torch IR does not preserve arbitrary PyTorch strides. The importer uses [`_LayoutNodeImporter`](../python/src/kashi/importer.py) to preserve layout evidence from FX metadata. For `view`, `reshape`, `select`, and `unsqueeze`, it adds `kashi.dense_view` when both the input and result are contiguous. For `aten.slice.Tensor`, it adds `kashi.dense_slice_input` when the input is contiguous, even if the result is strided.
 
+### Dense BF16 cast sources
+
+For residual RMSNorm and FP8 quantization fusion, the importer adds `kashi.dense_cast_source_device` to dtype casts whose source is a contiguous BF16 GPU tensor. The [fusion matcher](../cpp/plugin/fuse_residual_fp8_quant.cpp) bypasses those casts and passes the original activation, residual, and weight to a kernel that reads them as dense BF16 buffers on one device. The attribute's presence proves contiguity, and its value identifies the source device. If a cast lacks the attribute or the devices differ, the matcher leaves the sequence unfused.
+
 ## Internal dense views
 
 Operations such as `view`, `reshape`, `select`, and `unsqueeze` can return tensors that share storage with their input, so the partitioner initially treats them as tentative boundaries. It can remove a view’s boundary when the importer marked it with `kashi.dense_view` and the partitioner confirms that its result is used only by accepted readers in the same run. The table shows why the operation and result shape alone don’t establish the required layout:
