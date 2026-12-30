@@ -136,7 +136,6 @@ bool fuse(OperatorOp quant) {
   }
   auto [rows, width] =
       std::pair{xType.getSizes().front(), xType.getSizes().back()};
-  // One Triton program owns the whole row. CK consumes groups of 128 channels.
   auto quantType =
       ranked(quant->getResult(0), Float8E4M3FNUZType::get(context), 2);
   auto scaleType = ranked(quant->getResult(1), f32, 2);
@@ -277,6 +276,11 @@ struct FuseResidualFp8Quant final
   }
 };
 } // namespace
+
+bool kashi::isFusedResidualFp8Quant(mlir::Operation &op) {
+  auto marker = mlir::dyn_cast<OperatorOp>(&op);
+  return marker && marker.getName() == fusedName;
+}
 
 std::unique_ptr<mlir::Pass>
 kashi::createFuseResidualFp8QuantPass(std::uint64_t *applications) {

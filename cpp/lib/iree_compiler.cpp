@@ -54,6 +54,7 @@
 #include "mlir/Pass/Pass.h" // IWYU pragma: keep
 #include "mlir/Pass/PassManager.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
@@ -451,6 +452,10 @@ checkpointPasses(Phase phase, IreeBackend backend,
     if (probes) {
       return StringLiteral("kashi-verify-segments,kashi-probe-torch");
     }
+    if (backend == IreeBackend::ROCM) {
+      return StringLiteral(
+          "kashi-verify-segments,func.func(kashi-lower-residual-fp8-quant)");
+    }
     return StringLiteral("kashi-verify-segments");
   case Phase::Flow:
     if (testPipeline == IreeTestPipeline::FailAtFlow) {
@@ -463,6 +468,11 @@ checkpointPasses(Phase phase, IreeBackend backend,
   case Phase::ExecutableConfigurations:
     if (probes && cuda) {
       return StringLiteral("kashi-probe-configurations");
+    }
+    if (backend == IreeBackend::ROCM) {
+      return StringLiteral(
+          "hal.executable(hal.executable.variant(builtin.module("
+          "func.func(kashi-tile-residual-fp8-quant))))");
     }
     break;
   case Phase::ExecutableTargets:
@@ -616,8 +626,14 @@ compile(const std::string &assembly, const IreeCompileOptions &options,
     optimizationCounts.emplace(makeOptimizationCounts());
   }
   auto *counts = optimizationCounts ? &*optimizationCounts : nullptr;
-  invocation.runOptimizations("imported Torch", prePartitionOptimizations,
-                              counts);
+  const auto supportedOptimizations = llvm::make_filter_range(
+      prePartitionOptimizations, [&](const Optimization &optimization) {
+        return optimization.create != createFuseResidualFp8QuantPass ||
+               (backend.backend == IreeBackend::ROCM &&
+                options.rocmTarget == "gfx942");
+      });
+  invocation.runOptimizations("imported Torch",
+                              llvm::to_vector(supportedOptimizations), counts);
   auto partition = partitionInput(invocation, dir, options, diagnostics);
   if (partition.empty) {
     writeOptimizationCounts(dir, counts, diagnostics);

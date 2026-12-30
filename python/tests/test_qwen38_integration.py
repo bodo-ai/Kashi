@@ -294,16 +294,19 @@ def _native_aiter_calls(graph):
 
 def _assert_fused_residual_fp8_quant(compilation, gemms):
     """Require CK to consume reported fusions in the real dynamic-row graph."""
-    fused = torch.ops.kashi.residual_rms_fp8_quant.default
+    from kashi.iree_reassembly import IreeKernel, _view_root
+
     count = 0
     for gemm in gemms:
-        activation, scale = gemm.args[0], gemm.args[2]
+        activation, scale = (_view_root(gemm.args[i]) for i in (0, 2))
         if (
             activation.target is operator.getitem
             and scale.target is operator.getitem
             and activation.args[1] == 0
             and scale.args == (activation.args[0], 1)
-            and activation.args[0].target is fused
+            and isinstance(activation.args[0].target, IreeKernel)
+            and activation.args[0].kwargs["result_dtypes"]
+            == [torch.float8_e4m3fnuz, torch.float32, torch.bfloat16]
         ):
             count += 1
     assert count, "no CK FP8 GEMM consumes fused residual RMSNorm and quantization"
@@ -590,11 +593,6 @@ def test_qwen38_fp8_gpu_matches_uncompiled(
                         event.name == "vllm::rocm_aiter_gemm_a8w8_blockscale"
                         for event in events
                     ) >= len(native_calls), "native AITER ops did not actually execute"
-                    if decompose:
-                        assert any(
-                            event.name == "kashi::residual_rms_fp8_quant"
-                            for event in events
-                        ), "the fused residual/FP8 kernel did not execute"
                     assert_no_weight_sized_copies(events, weight_shapes)
                 else:
                     outputs = result.graph(*args)

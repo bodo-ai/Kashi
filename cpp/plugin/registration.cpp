@@ -200,6 +200,7 @@ struct KashiSession : PluginSession<KashiSession> {
     PassRegistration<VerifySegments>();
     registerPass([] { return kashi::createFoldInverseViewsPass(); });
     registerPass([] { return kashi::createFuseResidualFp8QuantPass(); });
+    kashi::registerResidualFp8QuantLoweringPasses();
     registerPass([] { return kashi::createFuseSiblingEpiloguePass(); });
     registerPass([] { return kashi::createFuseSiblingPointwisePass(); });
     registerPass([] { return kashi::createLocalizeIndexGeneratorsPass(); });

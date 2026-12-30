@@ -4,10 +4,13 @@
 #include <memory>
 
 namespace mlir {
+class Operation;
 class Pass;
-}
+} // namespace mlir
 
 namespace kashi {
+bool isFusedResidualFp8Quant(mlir::Operation &op);
+void registerResidualFp8QuantLoweringPasses();
 /// Fuse an eligible ROCm residual RMSNorm and row-major group quantizer.
 /// If provided, applications counts replaced quantizers and must outlive the
 /// pass.

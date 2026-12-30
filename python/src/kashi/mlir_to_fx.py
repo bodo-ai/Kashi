@@ -11,7 +11,7 @@ from iree.compiler.extras.fx_importer import (
 )
 from torch.utils import _pytree as pytree
 
-from kashi import importer, residual_fp8_quant, triton  # noqa: F401 (register torch.ops.kashi)
+from kashi import importer, triton  # noqa: F401 (register torch.ops.kashi)
 from kashi.aliasing import check_in_place
 
 # --- Adapter: private PyTorch APIs used for schema-driven binding. ----------

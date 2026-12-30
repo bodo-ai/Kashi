@@ -6,6 +6,7 @@ set(_kashi_plugin_sources
   "${CMAKE_CURRENT_LIST_DIR}/fuse_sibling_epilogue.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/fuse_sibling_pointwise.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/localize_index_generators.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/lower_residual_fp8_quant.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/registration.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/redundant_resize.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/sink_rotary_normalization.cpp"
@@ -41,8 +42,9 @@ endif()
 target_link_libraries(kashi_iree_plugin PRIVATE
   iree::compiler::PluginAPI iree::compiler::PluginAPI::PluginEntryPoint
   iree::compiler::Dialect::Flow::IR iree::compiler::Dialect::HAL::IR
-  iree::compiler::Dialect::TensorExt::IR
+  iree::compiler::Dialect::LinalgExt::IR iree::compiler::Dialect::TensorExt::IR
   iree::compiler::plugins::input::Torch::torch-mlir::TorchDialectIR
+  iree::compiler::plugins::input::Torch::torch-mlir::TorchConversionDialectIR
   MLIRArithDialect MLIRFuncDialect MLIRLinalgDialect MLIRMathDialect
-  MLIRNVVMDialect MLIRPass MLIRSCFDialect MLIRTensorDialect MLIRTransformUtils)
+  MLIRNVVMDialect MLIRParser MLIRPass MLIRSCFDialect MLIRTensorDialect MLIRTransformUtils)
 iree_compiler_register_plugin(PLUGIN_ID kashi TARGET kashi_iree_plugin)

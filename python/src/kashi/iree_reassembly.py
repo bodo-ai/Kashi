@@ -21,6 +21,7 @@ _ELEMENT_TYPE_TO_DTYPE = {
     "f32": torch.float32,
     "f16": torch.float16,
     "bf16": torch.bfloat16,
+    "f8E4M3FNUZ": torch.float8_e4m3fnuz,
     "i1": torch.bool,
     "i8": torch.int8,
     "i16": torch.int16,
