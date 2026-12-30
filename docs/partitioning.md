@@ -16,9 +16,9 @@ A segment is not a GPU kernel. IREE subsequently decides how many kernel dispatc
 ## Pipeline order
 
 1. **Normalize and import FX.** [`importer.py`](../python/src/kashi/importer.py) normalizes the FX graph and converts it to Torch dialect MLIR. It also records tensor layout information that the partitioner uses to decide which views can stay inside a compiled segment.
-2. **Simplify imported Torch IR before partitioning.** [`prePartitionPasses`](../cpp/lib/iree_compiler.cpp) runs compiler passes on the unpartitioned Torch IR in order to decrease the number of partitions created in the following `partitionTorchModule`.
+2. **Simplify imported Torch IR before partitioning.** [Pre-partition compiler passes](compiler-passes.md#pre-partition-passes) run on the unpartitioned Torch IR in order to decrease the number of partitions created in the following `partitionTorchModule`.
 3. **Classify and outline.** The native partitioner produces `partitioned.mlir` with segment definitions and `driver.mlir` with their calls and retained operations.
-4. **Lower segments and rebuild execution.** IREE lowers only the segment module. [`iree_backend.py`](../python/src/kashi/iree_backend.py) and [`iree_reassembly.py`](../python/src/kashi/iree_reassembly.py) splice the resulting dispatches into the reconstructed FX driver. The importer's saved output tree description restores the original nested Python result structure.
+4. **Lower segments and rebuild execution.** IREE lowers only the segment module and [post-partition compiler passes](compiler-passes.md#post-partition) optimize the segments. [`iree_backend.py`](../python/src/kashi/iree_backend.py) and [`iree_reassembly.py`](../python/src/kashi/iree_reassembly.py) splice the resulting dispatches into the reconstructed FX driver. The importer's saved output tree description restores the original nested Python result structure.
 
 ## Partitioning algorithm
 
