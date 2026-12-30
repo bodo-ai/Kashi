@@ -6,6 +6,54 @@ import operator
 import pytest
 import torch
 from kashi.iree_backend import compile_iree_fx
+from torch._subclasses.fake_tensor import FakeTensorMode
+
+
+def test_residual_fp8_quant_fake_output_contract():
+    with FakeTensorMode():
+        x = torch.empty((2, 384), dtype=torch.bfloat16)
+        weight = torch.empty(384, dtype=x.dtype)
+        values, scales, residual = torch.ops.kashi.residual_rms_fp8_quant(
+            x, torch.empty_like(x), weight, 1e-6
+        )
+
+    assert values.shape == x.shape
+    assert values.dtype == torch.float8_e4m3fnuz
+    assert scales.shape == (2, 3)
+    assert scales.dtype == torch.float32
+    assert scales.stride() == (3, 1)
+    assert residual.shape == x.shape
+    assert residual.dtype == x.dtype
+
+
+def test_interpreted_residual_fp8_quant_with_padded_and_zero_groups():
+    triton = pytest.importorskip("triton")
+    if not triton.knobs.runtime.interpret:
+        pytest.skip("Triton interpreter required")
+    from kashi._residual_fp8_kernel import launch
+
+    summed = torch.tensor(
+        [[3, -1.5, 6, -3, 0, 0], [6, 3, 0, 0, -3, 1.5]], dtype=torch.bfloat16
+    ).repeat_interleave(64, dim=-1)
+    weight = torch.tensor([0.25, -0.5, 0.125], dtype=summed.dtype).repeat_interleave(
+        128
+    )
+    epsilon = 4.0**2 - summed[0].float().square().mean().item()
+    values, scales, residual_out = launch(summed / 4, summed * 0.75, weight, epsilon)
+
+    expected_scales = (
+        torch.tensor([[0.9375, 0.75, 1e-10], [1.875, 1e-10, 0.84375]]) / 240
+    )
+    expected_values = torch.tensor(
+        [
+            [240.0, -120.0, 240.0, -120.0, 0.0, 0.0],
+            [240.0, 120.0, 0.0, 0.0, -240.0, 120.0],
+        ]
+    ).repeat_interleave(64, dim=-1)
+    assert values.dtype == torch.float8_e4m3fnuz
+    torch.testing.assert_close(values.float(), expected_values, rtol=0, atol=0)
+    torch.testing.assert_close(scales, expected_scales, rtol=1e-6, atol=0)
+    torch.testing.assert_close(residual_out, summed, rtol=0, atol=0)
 
 
 @pytest.mark.rocm
