@@ -60,15 +60,7 @@ For ATen operations (`torch.aten.*`), the partitioner uses one of two checks to 
 
 For other Torch operations, the partitioner skips this check for operations already marked as boundaries, constants, value-tensor literals, and list construction or unpacking. All remaining operations must be registered in Torch-MLIR. The partitioner keeps them in the driver unless they have the `HasValueSemantics` trait.
 
-#### Exceptions to these checks
-
-The partitioner can allow a numeric dtype change inside a segment despite the schema or trait check when all of the following hold (see [`isValueDtypeConversion`](../cpp/lib/iree_partition.cpp)):
-
-- The input and result are Torch value tensors with known, different integer or floating-point element types.
-- The literal destination dtype matches the result element type.
-- Memory format is `None` or literal `Preserve`.
-
-A real dtype change requires new storage, so the conversion cannot alias its input. This exception does not apply to `aten._to_copy`, which remains an explicit driver boundary. Same-dtype, unknown-dtype, and nonnumeric conversions do not qualify. The partitioner also revisits tentative boundaries for [internal dense views](#internal-dense-views) and [internal slices of dense inputs](#internal-slices-of-dense-inputs) to see whether each view can stay in the same segment as its consumers.
+The partitioner can relax these restrictions for certain [dtype conversions](), [internal dense views](#internal-dense-views), and [internal slices of dense inputs](#internal-slices-of-dense-inputs).
 
 ### Lists and runtime shapes
 
@@ -87,20 +79,25 @@ A tensor's **strides** specify the storage step for advancing one index along ea
 
 Torch IR does not preserve arbitrary PyTorch strides. The importer uses [`_LayoutNodeImporter`](../python/src/kashi/importer.py) to preserve layout evidence from FX metadata. For `view`, `reshape`, `select`, and `unsqueeze`, it adds `kashi.dense_view` when both the input and result are contiguous. For `aten.slice.Tensor`, it adds `kashi.dense_slice_input` when the input is contiguous, even if the result is strided.
 
+## Dtype conversions
+
+A conversion to a different numeric dtype requires fresh storage, so its result cannot alias its input. The partitioner can therefore allow `aten.to.dtype` inside a compiled segment when all of the following hold:
+
+- The input and result are Torch value tensors with known, different integer or floating-point element types.
+- The literal destination dtype matches the result element type.
+- Memory format is `None` or literal `Preserve`.
+
+Fresh storage alone does not establish layout safety. A noncontiguous input requires stride-aware reads, and the conversion may preserve the input's noncontiguous layout.
+
+Before MLIR import, [_keep_strided_dtype_changes_in_driver](python/src/kashi/importer.py) rewrites known dtype changes on noncontiguous inputs to `aten._to_copy`, an explicit driver boundary.
+
+The native [isValueDtypeConversion](cpp/lib/iree_boundary.h) check does not inspect strides. Layout safety depends on the importer and the dense execution interface. Missing layout metadata does not establish contiguity.
+
 ## Internal dense views
 
-Operations such as `view`, `reshape`, `select`, and `unsqueeze` can return tensors that share storage with their input, so the partitioner initially treats them as tentative boundaries. It can remove a view’s boundary when the importer marked it with `kashi.dense_view` and the partitioner confirms that its result is used only by accepted readers in the same run. The table shows why the operation and result shape alone don’t establish the required layout:
+Operations such as `view`, `reshape`, `select`, and `unsqueeze` can return tensors that share storage with their input, so the partitioner initially treats them as tentative boundaries unless it can establish that both the input and result are contiguous (using the `kashi.dense_view` attribute) and that the result can safely remain internal to a compiled segment.
 
-| Operation | Why shape alone is insufficient | Example satisfying the layout check | Example lacking the layout proof |
-|---|---|---|---|
-| `view` | A no-copy shape reinterpretation must follow the actual input strides. | Contiguous `[T, 8]` to `[T, 2, 4]`. | A shape-compatible view retaining gaps or transposed strides. |
-| `reshape` | PyTorch may return an alias or allocate a copy depending on layout. | Contiguous `[T, 2, 4]` to `[T, 8]`. | Reshaping a transpose, even if its result becomes contiguous. |
-| `select` | Dropping an axis retains the remaining axes' strides. | Selecting a whole row of contiguous `[N, M]`. | Selecting a column with stride `M`, generally noncontiguous. |
-| `unsqueeze` | Adding a size-one axis does not remove existing gaps or reorder storage. | Inserting an axis into a contiguous tensor. | Inserting an axis into a transpose. |
-
-`T`, `N`, and `M` are arbitrary extents; in `[T, 2, 4]`, each of the `T` rows contains two consecutive groups of four elements.
-
-Passing the default contiguity check is necessary but not sufficient. [`isDenseView`, `hasConstantViewParameters`, and `keepInternalViews`](../cpp/lib/iree_partition.cpp) require all of the following before removing a tentative view boundary:
+[`isDenseView`, `hasConstantViewParameters`, and `keepInternalViews`](../cpp/lib/iree_partition.cpp) require all of the following before removing a tentative view boundary:
 
 - One of the four supported operation kinds, with `kashi.dense_view` and value-tensor input and result types.
 - Every operand after the input tensor is a recorded constant: shape lists, selected axes/indices, or the inserted axis. A constant `-1` can still infer a runtime extent.
@@ -126,21 +123,7 @@ A segment’s interface consists of the live values it needs from outside its ru
 
 `supportsBoundaryType` allows Torch tensor types (`BaseTensorType`), lists, and integers as segment inputs and outputs. This is a preliminary type-family check: values in these families can pass it but may still fail during lowering or execution because of their dtype or list element types. Runtime booleans, floats, `None`, tuples, and opaque objects fail this interface check. Constants of those types may still be cloned inside a segment when supported, and values used only by driver operations are outside this check.
 
-Device literals must agree within the native source module; conflicting literals reject partitioning. Segment-local clones of `cuda*` device constants are rewritten to `cpu` for the compiler's tensor lowering, while driver constants and returned source-device provenance remain unchanged. This is an IR representation change, not a tensor transfer or a request to execute GPU work on the CPU. Executable reassembly separately requires one source tensor device when compiled segments exist, and direct dispatch rejects mixed-device tensor bindings. Partitioning does not automatically create a device-transfer plan.
-
-## Rejection versus partitioning
-
-The following table gives examples where compilation currently fails at different stages in the pipeline rather than adding a new partition boundary/segment:
-
-| Stage | Example |
-|---|---|
-| Native input structure | Extra top-level operations/functions, missing or multi-block `@main`, no `func.return`, nested regions, or non-Torch source operations. |
-| Native classification | Missing ATen schema when a callback is supplied; unregistered ATen operations without a callback; other unrecognized/unregistered operations outside the recognized cases; constants with operands; conflicting device literals. |
-| Segment construction | Unsupported live-in/live-out types or an invalid reconstructed driver. |
-| Later IREE lowering/reassembly | An operation selected for compilation that IREE cannot lower, an unsupported Flow-to-FX reconstruction, or unsupported tensor/container representations. |
-| Direct execution | Noncontiguous kernel bindings, mixed devices, incompatible shape/dtype metadata, or insufficient binding alignment. |
-
-Native partition failures surface as `NotImplementedError`; IREE lowering and execution failures surface through their own diagnostics. See [embedded-iree-compiler.md](../specs/embedded-iree-compiler.md) for the surrounding compiler architecture.
+Compiled execution currently requires all tensors to reside on a single device. Partitioning preserves source-device information for reassembly and does not introduce implicit device transfers. Multi-device execution is unsupported.
 
 ## Relevant tests
 
