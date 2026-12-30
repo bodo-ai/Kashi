@@ -55,7 +55,7 @@ Opaque custom calls represented by `torch.operator` also remain in the driver, i
 
 For ATen operations (`torch.aten.*`), the partitioner uses one of two checks to decide whether an operation should stay in the driver:
 
-- When called through Kashi’s Python bindings, the partitioner uses [`schemaBoundary`](cpp/bindings/module.cpp) to look up the operation’s PyTorch schema. The schema describes the types of its arguments and results and whether they may share storage or be modified. Any alias annotation on an argument or result makes the operation a tentative boundary. The partitioner caches the lookup result by operation name. If it can’t find the schema, compilation fails even for an explicit boundary.
+- When called through Kashi’s Python bindings, the partitioner uses [`schemaBoundary`](../cpp/bindings/module.cpp) to look up the operation’s PyTorch schema. The schema describes the types of its arguments and results and whether they may share storage or be modified. Any alias annotation on an argument or result makes the operation a tentative boundary. The partitioner caches the lookup result by operation name. If it can’t find the schema, compilation fails even for an explicit boundary.
 - When a C++ caller supplies no schema callback, the partitioner uses Torch-MLIR’s `HasValueSemantics` trait instead. If the operation lacks the trait, the partitioner marks it as a tentative boundary. If the operation isn’t registered in Torch-MLIR, compilation fails.
 
 For other Torch operations, the partitioner skips this check for operations already marked as boundaries, constants, value-tensor literals, and list construction or unpacking. All remaining operations must be registered in Torch-MLIR. The partitioner keeps them in the driver unless they have the `HasValueSemantics` trait.
@@ -92,9 +92,9 @@ A conversion to a different numeric dtype requires fresh storage, so its result 
 
 PyTorch dtype conversions can preserve noncontiguous input strides. Kashi conservatively keeps known dtype changes on noncontiguous inputs in the driver to preserve the resulting layout.
 
-Before MLIR import, [`_keep_strided_dtype_changes_in_driver`](python/src/kashi/importer.py) rewrites known dtype changes on noncontiguous inputs to `aten._to_copy`, an explicit driver boundary.
+Before MLIR import, [`_keep_strided_dtype_changes_in_driver`](../python/src/kashi/importer.py) rewrites known dtype changes on noncontiguous inputs to `aten._to_copy`, an explicit driver boundary.
 
-The native [isValueDtypeConversion](cpp/lib/iree_boundary.h) check does not inspect strides. Layout safety depends on the importer and the dense execution interface. Missing layout metadata does not establish contiguity.
+The native [`isValueDtypeConversion`](../cpp/lib/iree_boundary.h) check does not inspect strides. Layout safety depends on the importer and the dense execution interface. Missing layout metadata does not establish contiguity.
 
 ### Dense BF16 cast sources
 
