@@ -60,7 +60,7 @@ For ATen operations (`torch.aten.*`), the partitioner uses one of two checks to 
 
 For other Torch operations, the partitioner skips this check for operations already marked as boundaries, constants, value-tensor literals, and list construction or unpacking. All remaining operations must be registered in Torch-MLIR. The partitioner keeps them in the driver unless they have the `HasValueSemantics` trait.
 
-The partitioner can relax these restrictions for certain [dtype conversions](), [internal dense views](#internal-dense-views), and [internal slices of dense inputs](#internal-slices-of-dense-inputs).
+The partitioner can relax these restrictions for certain [dtype conversions](#dtype-conversions), [internal dense views](#internal-dense-views), and [internal slices of dense inputs](#internal-slices-of-dense-inputs).
 
 ### Lists and runtime shapes
 
@@ -80,9 +80,7 @@ A tensor's **strides** specify the storage step for advancing one index along ea
 Torch IR does not preserve arbitrary PyTorch strides. The importer uses [`_LayoutNodeImporter`](../python/src/kashi/importer.py) to preserve layout evidence from FX metadata. For `view`, `reshape`, `select`, and `unsqueeze`, it adds `kashi.dense_view` when both the input and result are contiguous. For `aten.slice.Tensor`, it adds `kashi.dense_slice_input` when the input is contiguous, even if the result is strided.
 
 The current [kernel dispatch interface](../python/src/kashi/iree_dispatch.py)
-requires contiguous tensor bindings. During [executable reassembly](../python/src/kashi/iree_reassembly.py), noncontiguous segment inputs are materialized into contiguous storage as necessary (see: [_tensor_import](../python/src/kashi/iree_reassembly.py)). This preserves logical element values but can change strides and storage relationships.
-
-Materializing a noncontiguous tensor into contiguous storage preserves its logical element values but can change observable strides, contiguity, aliasing, and the layout of subsequent results. Partitioning must account for these differences whenever they affect program semantics.
+requires contiguous tensor bindings. During [executable reassembly](../python/src/kashi/iree_reassembly.py), noncontiguous segment inputs are materialized into contiguous storage as necessary (see: [_tensor_import](../python/src/kashi/iree_reassembly.py)). Materializing a noncontiguous tensor into contiguous storage preserves its logical element values but can change observable strides, contiguity, aliasing, and the layout of subsequent results. Partitioning must account for these differences whenever they affect program semantics.
 
 ## Dtype conversions
 
