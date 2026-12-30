@@ -50,11 +50,10 @@ LogicalResult lower(Torch::OperatorOp op) {
                    .back();
   OpBuilder builder(op);
   auto epsilon = op->getOperand(3).getDefiningOp<Torch::ConstantFloatOp>();
-  auto epsilonBits =
-      builder.getF32FloatAttr(epsilon.getValueAttr().getValueAsDouble())
-          .getValue()
-          .bitcastToAPInt()
-          .getZExtValue();
+  auto epsilonF32 =
+      static_cast<float>(epsilon.getValueAttr().getValueAsDouble());
+  auto epsilonAttr = builder.getF32FloatAttr(epsilonF32);
+  auto epsilonBits = epsilonAttr.getValue().bitcastToAPInt().getZExtValue();
   std::string assembly(epilogueTemplate);
   substitute(assembly, "$width", std::to_string(width));
   substitute(assembly, "$groups", std::to_string(width / 128));
